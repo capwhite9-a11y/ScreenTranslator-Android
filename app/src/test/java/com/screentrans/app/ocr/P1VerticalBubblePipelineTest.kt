@@ -2,6 +2,7 @@ package com.screentrans.app.ocr
 
 import com.screentrans.app.model.ArgbImage
 import com.screentrans.app.model.OcrBlockInfo
+import com.screentrans.app.model.OcrElementInfo
 import com.screentrans.app.model.OcrLineInfo
 import com.screentrans.app.model.OcrScript
 import com.screentrans.app.model.PixelBox
@@ -380,6 +381,133 @@ class P1VerticalBubblePipelineTest {
 
         val narration = regions.first { it.mergedSourceText == "その夜、風が吹いた。" }
         assertEquals(RegionRole.NARRATION, narration.role)
+    }
+
+    @Test
+    fun structured_threeColumnVerticalBubble_allSixPermutationsProduceIdenticalOrder() {
+        val colRight = PixelBox(620, 120, 650, 290)
+        val colMid = PixelBox(580, 118, 610, 305)
+        val colLeft = PixelBox(540, 124, 570, 285)
+        val baseColumns = listOf(
+            OcrBlockInfo(1, "記憶力しか", colRight, lines = listOf(OcrLineInfo("記憶力しか", colRight, confidence = 0.92f)), confidence = 0.92f),
+            OcrBlockInfo(2, "取り柄のない", colMid, lines = listOf(OcrLineInfo("取り柄のない", colMid, confidence = 0.91f)), confidence = 0.91f),
+            OcrBlockInfo(3, "私ですが…", colLeft, lines = listOf(OcrLineInfo("私ですが…", colLeft, confidence = 0.90f)), confidence = 0.90f)
+        )
+        val permutations = listOf(
+            listOf(0, 1, 2),
+            listOf(0, 2, 1),
+            listOf(1, 0, 2),
+            listOf(1, 2, 0),
+            listOf(2, 0, 1),
+            listOf(2, 1, 0)
+        )
+        val expectedText = "記憶力しか取り柄のない私ですが…"
+        val expectedColBoxes = listOf(colRight, colMid, colLeft)
+        val expectedColTexts = listOf("記憶力しか", "取り柄のない", "私ですが…")
+
+        for (perm in permutations) {
+            val input = perm.mapIndexed { idx, colIdx -> baseColumns[colIdx].copy(id = idx + 1) }
+            val regions = TextBlockMerger.groupStructuredBlocks(
+                blocks = input,
+                frameId = 100L,
+                screenWidth = 1080,
+                screenHeight = 1920,
+                script = OcrScript.JAPANESE
+            )
+            assertEquals("排列 $perm 必须归为同一气泡", 1, regions.size)
+            val region = regions.single()
+            assertEquals("排列 $perm 合并送译文本必须一致", expectedText, region.mergedSourceText)
+            assertEquals("排列 $perm 逐列坐标必须严格从右到左", expectedColBoxes, region.columnBoxesInOrder)
+            assertEquals("排列 $perm 逐列文本必须严格从右到左", expectedColTexts, region.columnTextsInOrder)
+            assertEquals(TextOrientation.VERTICAL, region.orientation)
+        }
+    }
+
+    @Test
+    fun structured_unevenTopsAndViewportTruncatedVerticalColumns_preserveRightToLeftOrder() {
+        // 顶部高低错落 + 贴近画面顶部/底部截断的竖排三列
+        val c1 = PixelBox(720, 0, 750, 150)     // 贴上边缘截断
+        val c2 = PixelBox(680, 38, 710, 210)    // 顶部更低
+        val c3 = PixelBox(640, 22, 670, 230)
+        val blocks = listOf(
+            OcrBlockInfo(1, "味なら", c3),
+            OcrBlockInfo(2, "好まれている", c2),
+            OcrBlockInfo(3, "それでも先生が", c1)
+        )
+        val regions = TextBlockMerger.groupStructuredBlocks(
+            blocks = blocks,
+            frameId = 101L,
+            screenWidth = 1080,
+            screenHeight = 1920,
+            script = OcrScript.JAPANESE
+        )
+        assertEquals(1, regions.size)
+        val r = regions.single()
+        assertEquals("それでも先生が好まれている味なら", r.mergedSourceText)
+        assertEquals(listOf(c1, c2, c3), r.columnBoxesInOrder)
+        assertEquals(listOf("それでも先生が", "好まれている", "味なら"), r.columnTextsInOrder)
+    }
+
+    @Test
+    fun structured_twoColumnsMergedIntoSingleWideLineBox_splitByElementsRightToLeft() {
+        val leftColTop = PixelBox(420, 100, 448, 175)
+        val leftColBot = PixelBox(420, 180, 448, 260)
+        val rightColTop = PixelBox(462, 102, 490, 180)
+        val rightColBot = PixelBox(462, 185, 490, 262)
+        val mergedWideBox = PixelBox(420, 100, 490, 262)
+        val wideLine = OcrLineInfo(
+            text = "淹れたコーヒーですが…所詮コーヒーメーカーで",
+            box = mergedWideBox,
+            confidence = 0.86f,
+            elements = listOf(
+                OcrElementInfo("淹れた", leftColTop, confidence = 0.85f),
+                OcrElementInfo("コーヒーですが…", leftColBot, confidence = 0.87f),
+                OcrElementInfo("所詮コーヒー", rightColTop, confidence = 0.86f),
+                OcrElementInfo("メーカーで", rightColBot, confidence = 0.86f)
+            )
+        )
+        val regions = TextBlockMerger.groupStructuredBlocks(
+            blocks = listOf(OcrBlockInfo(1, wideLine.text, mergedWideBox, lines = listOf(wideLine), confidence = 0.86f)),
+            frameId = 102L,
+            screenWidth = 1080,
+            screenHeight = 1920,
+            script = OcrScript.JAPANESE
+        )
+        assertEquals(1, regions.size)
+        val r = regions.single()
+        assertEquals("所詮コーヒーメーカーで淹れたコーヒーですが…", r.mergedSourceText)
+        assertEquals(2, r.columnBoxesInOrder.size)
+        assertTrue("首列应在右、次列应在左", r.columnBoxesInOrder[0].centerX > r.columnBoxesInOrder[1].centerX)
+    }
+
+    @Test
+    fun structured_mixedHorizontalAndVerticalAndNoiseArtifactFiltering() {
+        val col1 = PixelBox(800, 160, 830, 320)
+        val col2 = PixelBox(760, 165, 790, 325)
+        val strayNoise = PixelBox(730, 170, 748, 198) // 边缘极小低置信度单字母噪声 T
+        val horizLine1 = PixelBox(120, 620, 420, 650)
+        val horizLine2 = PixelBox(120, 658, 390, 688)
+
+        val blocks = listOf(
+            OcrBlockInfo(1, "コーヒーでも", col1, lines = listOf(OcrLineInfo("コーヒーでも", col1, confidence = 0.94f)), confidence = 0.94f),
+            OcrBlockInfo(2, "淹れましょうか", col2, lines = listOf(OcrLineInfo("淹れましょうか", col2, confidence = 0.92f)), confidence = 0.92f),
+            OcrBlockInfo(3, "T", strayNoise, lines = listOf(OcrLineInfo("T", strayNoise, confidence = 0.42f)), confidence = 0.42f),
+            OcrBlockInfo(4, "第一行横排说明", horizLine1, lines = listOf(OcrLineInfo("第一行横排说明", horizLine1, confidence = 0.95f)), confidence = 0.95f),
+            OcrBlockInfo(5, "第二行继续。", horizLine2, lines = listOf(OcrLineInfo("第二行继续。", horizLine2, confidence = 0.95f)), confidence = 0.95f)
+        )
+        val regions = TextBlockMerger.groupStructuredBlocks(
+            blocks = blocks,
+            frameId = 103L,
+            screenWidth = 1080,
+            screenHeight = 1920,
+            script = OcrScript.JAPANESE
+        )
+        val vertical = regions.first { it.orientation == TextOrientation.VERTICAL }
+        val horizontal = regions.first { it.orientation == TextOrientation.HORIZONTAL }
+        assertEquals("コーヒーでも淹れましょうか", vertical.mergedSourceText)
+        assertEquals(listOf("コーヒーでも", "淹れましょうか"), vertical.columnTextsInOrder)
+        assertEquals("第一行横排说明第二行继续。", horizontal.mergedSourceText)
+        assertEquals(listOf(horizLine1, horizLine2), horizontal.columnBoxesInOrder)
     }
 
     private fun solidImage(width: Int, height: Int, argb: Int): ArgbImage =

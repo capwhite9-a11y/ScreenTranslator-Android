@@ -17,13 +17,24 @@ data class PipelineEvent(
     val reason: String,
     val mad: Double? = null,
     val blockCount: Int? = null,
-    val overlayVisible: Boolean = false
+    val overlayVisible: Boolean = false,
+    val monotonicNanos: Long = 0L,
+    val contentVersion: Long = generation,
+    val frameId: Long = 0L,
+    val geometryVersion: Long = 0L
+)
+
+data class LatencyStatsMs(
+    val sampleCount: Int,
+    val medianMs: Double,
+    val maxMs: Double
 )
 
 class PipelineDiagnostics(
-    private val maxEntries: Int = 200,
+    private val maxEntries: Int = 300,
     private val logToLogcat: Boolean = true,
-    private val clockMs: () -> Long = { System.currentTimeMillis() }
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val nanoClock: () -> Long = { System.nanoTime() }
 ) {
     private val buffer = ArrayDeque<PipelineEvent>(maxEntries.coerceAtLeast(16))
 
@@ -35,7 +46,11 @@ class PipelineDiagnostics(
         reason: String = "",
         mad: Double? = null,
         blockCount: Int? = null,
-        overlayVisible: Boolean = false
+        overlayVisible: Boolean = false,
+        contentVersion: Long = generation,
+        frameId: Long = 0L,
+        geometryVersion: Long = 0L,
+        monotonicNanos: Long = nanoClock()
     ): PipelineEvent {
         val event = PipelineEvent(
             timestampMs = clockMs(),
@@ -45,7 +60,11 @@ class PipelineDiagnostics(
             reason = reason,
             mad = mad,
             blockCount = blockCount,
-            overlayVisible = overlayVisible
+            overlayVisible = overlayVisible,
+            monotonicNanos = monotonicNanos,
+            contentVersion = contentVersion,
+            frameId = frameId,
+            geometryVersion = geometryVersion
         )
         if (buffer.size >= maxEntries) buffer.removeFirst()
         buffer.addLast(event)
@@ -53,14 +72,48 @@ class PipelineDiagnostics(
             val madText = mad?.let { String.format(Locale.US, " mad=%.4f", it) }.orEmpty()
             val blocksText = blockCount?.let { " blocks=$it" }.orEmpty()
             val reasonText = if (reason.isNotEmpty()) " reason=$reason" else ""
+            val frameText = if (frameId > 0L) " frame=$frameId" else ""
+            val geomText = if (geometryVersion > 0L) " geom=$geometryVersion" else ""
             runCatching {
                 Log.d(
                     TAG,
-                    "event=$kind task=$taskId gen=$generation visible=$overlayVisible$madText$blocksText$reasonText"
+                    "event=$kind task=$taskId ver=$contentVersion$geomText$frameText visible=$overlayVisible monoNs=$monotonicNanos$madText$blocksText$reasonText"
                 )
             }
         }
         return event
+    }
+
+    @Synchronized
+    fun computeStageLatencyMs(startKind: String, endKind: String): LatencyStatsMs {
+        val startsByVersion = HashMap<Long, Long>()
+        val samples = mutableListOf<Double>()
+        for (event in buffer) {
+            when (event.kind) {
+                startKind -> if (event.monotonicNanos > 0L) {
+                    startsByVersion.putIfAbsent(event.contentVersion, event.monotonicNanos)
+                }
+                endKind -> {
+                    val startNs = startsByVersion.remove(event.contentVersion)
+                    if (startNs != null && event.monotonicNanos >= startNs) {
+                        samples.add((event.monotonicNanos - startNs) / 1_000_000.0)
+                    }
+                }
+            }
+        }
+        if (samples.isEmpty()) return LatencyStatsMs(0, 0.0, 0.0)
+        samples.sort()
+        val mid = samples.size / 2
+        val median = if (samples.size % 2 == 1) {
+            samples[mid]
+        } else {
+            (samples[mid - 1] + samples[mid]) / 2.0
+        }
+        return LatencyStatsMs(
+            sampleCount = samples.size,
+            medianMs = median,
+            maxMs = samples.last()
+        )
     }
 
     @Synchronized

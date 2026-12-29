@@ -10,6 +10,8 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -656,6 +658,152 @@ class OnlineApiVerificationTest {
             ).toString()
         )
         assertEquals("你好，世界！", online.testConnection(custom.copy(enabled = false)).getOrThrow())
+    }
+
+    @Test
+    fun testOpenAiAdjacentDialogueContextPrompt_preservesStrictRegionIdMapping() = runBlocking {
+        val items = listOf(
+            TranslationItem("f10_r0", "では"),
+            TranslationItem("f10_r1", "それでも、先生が好まれている味なら"),
+            TranslationItem("f10_r2", "心ばかり記憶しているつもりです")
+        )
+        val request = TranslationRequest(
+            texts = items.map { it.text },
+            sourceLang = LangCode.JA,
+            targetLang = LangCode.ZH_CN,
+            items = items
+        )
+        val shuffled = JSONArray()
+            .put(JSONObject().put("id", "f10_r2").put("translation", "多少还是记在心里的"))
+            .put(JSONObject().put("id", "f10_r0").put("translation", "那么"))
+            .put(JSONObject().put("id", "f10_r1").put("translation", "不过，如果是老师喜欢的口味"))
+        reply = Reply(200, openAiContentReply(shuffled.toString()))
+
+        val result = online.translateBatch(request, config(path = "/v1/chat/completions")).getOrThrow()
+        assertEquals(
+            listOf("那么", "不过，如果是老师喜欢的口味", "多少还是记在心里的"),
+            result
+        )
+        val systemContent = requests.single().body.getJSONArray("messages").getJSONObject(0).getString("content")
+        assertTrue(systemContent.contains("sequential manga dialogue"))
+        assertTrue(systemContent.contains("regionId"))
+    }
+
+    @Test
+    fun testDelayedOnlineCallbackAndCacheHit_rejectedWhenPageVersionInvalidated() = runBlocking {
+        val cache = TranslationMemoryCache()
+        val offline = DynamicOfflineDouble()
+        val cfg = config(path = "/v1/chat/completions")
+        val items = listOf(
+            TranslationItem("f20_r0", "おはよう。"),
+            TranslationItem("f20_r1", "またね。")
+        )
+        reply = Reply(
+            code = 200,
+            body = openAiContentReply(
+                JSONArray()
+                    .put(JSONObject().put("id", "f20_r0").put("translation", "早上好。"))
+                    .put(JSONObject().put("id", "f20_r1").put("translation", "再见。"))
+                    .toString()
+            ),
+            delayMillis = 120L
+        )
+
+        // 1. 慢请求在途时页面版本失效，必须抛出 CancellationException 且不写入缓存
+        val valid = AtomicBoolean(true)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                // 模拟请求已到达服务器期间，用户翻页导致版本作废
+                valid.set(false)
+                return MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "application/json; charset=utf-8")
+                    .setBody(reply.body)
+                    .setHeadersDelay(60L, TimeUnit.MILLISECONDS)
+            }
+        }
+        var cancelled = false
+        try {
+            TranslatorRegistry.translateRegionsWithCache(
+                items = items,
+                sourceLang = LangCode.JA,
+                targetLang = LangCode.ZH_CN,
+                onlineConfig = cfg,
+                offline = offline,
+                online = online,
+                providerId = TranslatorRegistry.PROVIDER_AUTO,
+                cache = cache,
+                isStillValid = { valid.get() }
+            )
+        } catch (_: CancellationException) {
+            cancelled = true
+        }
+        assertTrue("过期迟到回调必须被版本校验拒绝", cancelled)
+
+        // 2. 先正常写入缓存，随后在版本已失效状态下命中缓存也必须被拒绝
+        val valid2 = AtomicBoolean(true)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "application/json; charset=utf-8")
+                    .setBody(reply.body)
+        }
+        val fresh = TranslatorRegistry.translateRegionsWithCache(
+            items = items,
+            sourceLang = LangCode.JA,
+            targetLang = LangCode.ZH_CN,
+            onlineConfig = cfg,
+            offline = offline,
+            online = online,
+            providerId = TranslatorRegistry.PROVIDER_AUTO,
+            cache = cache,
+            isStillValid = { valid2.get() }
+        ).getOrThrow()
+        assertEquals("早上好。", fresh.translationsById["f20_r0"])
+
+        var cacheCancelled = false
+        try {
+            TranslatorRegistry.translateRegionsWithCache(
+                items = items,
+                sourceLang = LangCode.JA,
+                targetLang = LangCode.ZH_CN,
+                onlineConfig = cfg,
+                offline = offline,
+                online = online,
+                providerId = TranslatorRegistry.PROVIDER_AUTO,
+                cache = cache,
+                isStillValid = { false }
+            )
+        } catch (_: CancellationException) {
+            cacheCancelled = true
+        }
+        assertTrue("版本失效时连缓存命中也必须拒绝提交", cacheCancelled)
+    }
+
+    @Test
+    fun testOnlineAuthFailure401_fallsBackToOfflineWithExplicitLabelAndZeroKeyLeak() = runBlocking {
+        val offline = DynamicOfflineDouble()
+        val cfg = config(path = "/v1/chat/completions")
+        reply = Reply(401, "Unauthorized Bearer $TEST_KEY $TEST_HEADER")
+
+        val outcome = TranslatorRegistry.translateRegionsWithCache(
+            items = listOf(TranslationItem("f30_r0", "おはよう。")),
+            sourceLang = LangCode.JA,
+            targetLang = LangCode.ZH_CN,
+            onlineConfig = cfg,
+            offline = offline,
+            online = online,
+            providerId = TranslatorRegistry.PROVIDER_AUTO,
+            cache = TranslationMemoryCache()
+        ).getOrThrow()
+
+        assertTrue(outcome.usedOfflineFallback)
+        assertEquals(TranslatorRegistry.PROVIDER_OFFLINE, outcome.engineId)
+        assertTrue("引擎标识必须明确体现失败回退", outcome.engineLabel.contains("失败") && outcome.engineLabel.contains("回退"))
+        assertFalse(outcome.engineLabel.contains(TEST_KEY))
+        assertFalse(outcome.engineLabel.contains(TEST_HEADER))
+        assertEquals("offline[ja->zh-CN]:おはよう。", outcome.translationsById["f30_r0"])
     }
 
     private fun config(protocol: ApiProtocol = ApiProtocol.OPENAI_COMPAT, path: String = "/translate") =

@@ -225,7 +225,8 @@ object TranslatorRegistry {
         sourceLang: LangCode,
         targetLang: LangCode,
         providerId: String = PROVIDER_AUTO,
-        glossary: Map<String, String> = emptyMap()
+        glossary: Map<String, String> = emptyMap(),
+        isStillValid: () -> Boolean = { true }
     ): Result<RegionTranslationOutcome> {
         val (engine, config) = withContext(Dispatchers.IO) {
             resolveActiveEngine(context, providerId)
@@ -245,7 +246,9 @@ object TranslatorRegistry {
             providerId = providerId,
             engine = engine,
             config = config,
-            cache = cache
+            cache = cache,
+            offline = offlineEngine,
+            isStillValid = isStillValid
         )
     }
 
@@ -259,7 +262,8 @@ object TranslatorRegistry {
         online: TranslationEngine,
         providerId: String = PROVIDER_AUTO,
         glossary: Map<String, String> = emptyMap(),
-        cache: TranslationMemoryCache = TranslationMemoryCache()
+        cache: TranslationMemoryCache = TranslationMemoryCache(),
+        isStillValid: () -> Boolean = { true }
     ): Result<RegionTranslationOutcome> {
         val (engine, config) = resolveBuiltInEngine(providerId, onlineConfig, offline, online)
         return translateRegionsResolved(
@@ -270,7 +274,9 @@ object TranslatorRegistry {
             providerId = providerId,
             engine = engine,
             config = config,
-            cache = cache
+            cache = cache,
+            offline = offline,
+            isStillValid = isStillValid
         )
     }
 
@@ -282,20 +288,28 @@ object TranslatorRegistry {
         }
 
     private fun buildCacheScope(
+        providerId: String,
         engine: TranslationEngine,
         config: TranslatorConfig,
         glossary: Map<String, String>
     ): String {
-        val baseScope = if (engine.id == PROVIDER_ONLINE) {
-            "${engine.id}:${config.protocol.id}:${config.endpointUrl.trim()}:${config.modelOrAppId.trim()}"
-        } else {
-            engine.id
+        // 语言对由 cache.get/put 单独传入。长度前缀避免术语或 URL 中的分隔符产生歧义。
+        return buildString {
+            fun field(value: String) {
+                append(value.length).append(':').append(value)
+            }
+            field(providerId)
+            field(engine.id)
+            field(config.protocol.id)
+            field(config.endpointUrl)
+            field(config.modelOrAppId)
+            field(config.systemPrompt.hashCode().toString())
+            field(config.systemPrompt)
+            glossary.toSortedMap().forEach { (key, value) ->
+                field(key)
+                field(value)
+            }
         }
-        if (glossary.isEmpty()) return baseScope
-        val glossaryPart = glossary.entries
-            .sortedBy { it.key }
-            .joinToString("|") { "${it.key}=${it.value}" }
-        return "$baseScope:glossary=$glossaryPart"
     }
 
     private suspend fun translateRegionsResolved(
@@ -306,8 +320,14 @@ object TranslatorRegistry {
         providerId: String,
         engine: TranslationEngine,
         config: TranslatorConfig,
-        cache: TranslationMemoryCache
+        cache: TranslationMemoryCache,
+        offline: TranslationEngine,
+        isStillValid: () -> Boolean
     ): Result<RegionTranslationOutcome> {
+        fun checkVersion() {
+            if (!isStillValid()) throw CancellationException("stale_translation_version")
+        }
+        checkVersion()
         val engineLabel = formatEngineLabel(engine, config)
         val usedOfflineFallback = engine.id == PROVIDER_OFFLINE && providerId != PROVIDER_OFFLINE
         if (items.isEmpty()) {
@@ -321,7 +341,7 @@ object TranslatorRegistry {
             )
         }
 
-        val cacheScope = buildCacheScope(engine, config, glossary)
+        val cacheScope = buildCacheScope(providerId, engine, config, glossary)
         val source = sourceLang.code
         val target = targetLang.code
 
@@ -349,10 +369,22 @@ object TranslatorRegistry {
                 glossary = glossary,
                 items = pendingItems
             )
-            val batch = engine.translateBatch(pendingRequest, config).getOrElse {
-                if (it is CancellationException) throw it
-                return Result.failure(it)
+            val result = engine.translateBatch(pendingRequest, config)
+            checkVersion()
+            val error = result.exceptionOrNull()
+            if (error is CancellationException) throw error
+            if (engine.id == PROVIDER_ONLINE && result.getOrNull()?.size != pendingItems.size) {
+                // 整页重译，避免混用在线缓存与离线结果。
+                val fallback = translateRegionsResolved(
+                    items, sourceLang, targetLang, glossary, providerId, offline,
+                    TranslatorConfig(providerId = PROVIDER_OFFLINE), cache, offline, isStillValid
+                )
+                checkVersion()
+                return fallback.map {
+                    it.copy(engineLabel = "$engineLabel 失败，已回退至 ${it.engineLabel}", usedOfflineFallback = true)
+                }
             }
+            val batch = result.getOrElse { return Result.failure(it) }
             if (batch.size != pendingItems.size) {
                 return Result.failure(
                     TranslationException.ParseError(
@@ -363,7 +395,6 @@ object TranslatorRegistry {
             missingByNorm.keys.forEachIndexed { index, key ->
                 val translated = batch[index]
                 translationsByNorm[key] = translated
-                cache.put(cacheScope, source, target, key, translated)
             }
         }
 
@@ -371,6 +402,11 @@ object TranslatorRegistry {
         items.forEachIndexed { index, item ->
             translationsById[item.regionId] = translationsByNorm.getValue(normalizedKeys[index])
         }
+        checkVersion()
+        missingByNorm.keys.forEach { key ->
+            cache.put(cacheScope, source, target, key, translationsByNorm.getValue(key))
+        }
+        checkVersion()
         return Result.success(
             RegionTranslationOutcome(
                 translationsById = translationsById,
@@ -392,7 +428,7 @@ object TranslatorRegistry {
         // AUTO 仅在在线配置未启用或不完整时由路由选中离线引擎。
         val usedOfflineFallback = engine.id == PROVIDER_OFFLINE && providerId != PROVIDER_OFFLINE
 
-        val cacheScope = buildCacheScope(engine, config, request.glossary)
+        val cacheScope = buildCacheScope(providerId, engine, config, request.glossary)
         val source = request.sourceLang.code
         val target = request.targetLang.code
         val alignedItems = request.items.takeIf { it.size == request.texts.size }

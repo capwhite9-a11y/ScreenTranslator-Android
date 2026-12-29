@@ -331,6 +331,10 @@ object BubbleMaskDetector {
         val histG = IntArray(256)
         val histB = IntArray(256)
         val histL = IntArray(256)
+        val outerR = IntArray(256)
+        val outerG = IntArray(256)
+        val outerB = IntArray(256)
+        var cleanCount = 0
         var bgCount = 0
         var lumaSum = 0.0
         var lumaSqSum = 0.0
@@ -355,6 +359,12 @@ object BubbleMaskDetector {
                 val l = roiLuma[idx]
 
                 if (bgVisited[idx]) {
+                    if (!textZone[idx] && maxChannelDiff(c, seedColor) <= 16) {
+                        outerR[argbRed(c)]++
+                        outerG[argbGreen(c)]++
+                        outerB[argbBlue(c)]++
+                        cleanCount++
+                    }
                     histR[argbRed(c)]++
                     histG[argbGreen(c)]++
                     histB[argbBlue(c)]++
@@ -564,7 +574,8 @@ object BubbleMaskDetector {
             ?: return unsafe(finalBgColor, finalIsDark, "unreliable_bubble:empty_interior_mask")
 
         // 6. 对有效 interiorMask 执行 2~3px 形态学腐蚀得到 erodedMask，100% 保护气泡外框与相邻线稿
-        val erodeRadius = if (minOf(interiorMask.width, interiorMask.height) >= 80) 3 else 2
+        val smallSide = minOf(interiorMask.width, interiorMask.height)
+        val erodeRadius = if (smallSide >= (if (isSolid) 128 else 80)) 3 else 2
         val erodedBool = erodeDisk(effectiveInterior, roiW, roiH, erodeRadius)
         val filteredEroded = keepComponentsOverlapping(erodedBool, roiW, roiH, srcLeft, srcTop, srcRight, srcBottom)
         val erodedMask = toTightMask(filteredEroded, roiW, roiH, roi.left, roi.top)
@@ -577,7 +588,14 @@ object BubbleMaskDetector {
             bubbleBounds = interiorMask.bounds,
             interiorMask = interiorMask,
             erodedMask = erodedMask,
-            bgColor = finalBgColor,
+            bgColor = if (isSolid && cleanCount >= 16) {
+                packArgb(
+                    255,
+                    histogramPercentile(outerR, cleanCount, 0.50),
+                    histogramPercentile(outerG, cleanCount, 0.50),
+                    histogramPercentile(outerB, cleanCount, 0.50)
+                )
+            } else finalBgColor,
             isDarkBackground = finalIsDark,
             reason = "ok:${backgroundKind.name.lowercase()}"
         )

@@ -15,7 +15,8 @@ data class FrameProbeResult(
     val changed: Boolean,
     val mad: Double,
     val activePixelRatio: Double,
-    val reason: String
+    val reason: String,
+    val maxTileMad: Double = 0.0
 )
 
 /**
@@ -27,6 +28,20 @@ class GrayscaleSample(
     val gridSize: Int,
     val luma: IntArray
 )
+
+// Bitmap baselines and direct RGBA probes must sample exactly the same pixel centers.
+internal inline fun sampleLumaGrid(width: Int, height: Int, readLuma: (Int, Int) -> Int): GrayscaleSample {
+    val size = FrameDiffEngine.DEFAULT_GRID_SIZE
+    val luma = IntArray(size * size)
+    for (gy in 0 until size) {
+        val y = ((2L * gy + 1) * height / (2 * size)).toInt()
+        for (gx in 0 until size) {
+            val x = ((2L * gx + 1) * width / (2 * size)).toInt()
+            luma[gy * size + gx] = readLuma(x, y)
+        }
+    }
+    return GrayscaleSample(width, height, size, luma)
+}
 
 /**
  * 纯 Kotlin 帧差引擎：
@@ -55,6 +70,16 @@ class FrameDiffEngine(private val gridSize: Int = DEFAULT_GRID_SIZE) {
                 activePixelRatio = 1.0,
                 reason = "no_baseline"
             )
+        return probeAgainst(base, sample, contentBounds, excludedBoxes, changeThreshold)
+    }
+
+    internal fun probeAgainst(
+        base: GrayscaleSample,
+        sample: GrayscaleSample,
+        contentBounds: PixelBox,
+        excludedBoxes: List<PixelBox>,
+        changeThreshold: Double
+    ): FrameProbeResult {
         if (base.width != sample.width || base.height != sample.height || base.gridSize != sample.gridSize) {
             return FrameProbeResult(
                 changed = true,
@@ -69,25 +94,23 @@ class FrameDiffEngine(private val gridSize: Int = DEFAULT_GRID_SIZE) {
                 changed = false,
                 mad = diff.mad,
                 activePixelRatio = diff.activeRatio,
-                reason = "insufficient_unmasked_area"
+                reason = "insufficient_unmasked_area",
+                maxTileMad = diff.maxTileMad
             )
         }
-        return if (diff.mad >= changeThreshold) {
-            FrameProbeResult(
-                changed = true,
-                mad = diff.mad,
-                activePixelRatio = diff.activeRatio,
-                reason = "content_changed"
-            )
-        } else {
-            pendingProbe = null
-            FrameProbeResult(
-                changed = false,
-                mad = diff.mad,
-                activePixelRatio = diff.activeRatio,
-                reason = "below_threshold"
-            )
-        }
+        val global = diff.mad >= changeThreshold
+        val local = diff.hasLocalChange(changeThreshold)
+        return FrameProbeResult(
+            changed = global || local,
+            mad = diff.mad,
+            activePixelRatio = diff.activeRatio,
+            reason = when {
+                global -> "content_changed"
+                local -> "local_content_changed"
+                else -> "below_threshold"
+            },
+            maxTileMad = diff.maxTileMad
+        )
     }
 
     /**
@@ -103,7 +126,9 @@ class FrameDiffEngine(private val gridSize: Int = DEFAULT_GRID_SIZE) {
     ): FrameProbeResult {
         val prev = pendingProbe
         pendingProbe = sample
-        if (prev == null || prev.width != sample.width || prev.height != sample.height) {
+        if (prev == null || prev.width != sample.width || prev.height != sample.height ||
+            prev.gridSize != sample.gridSize
+        ) {
             return FrameProbeResult(
                 changed = false,
                 mad = 1.0,
@@ -117,15 +142,17 @@ class FrameDiffEngine(private val gridSize: Int = DEFAULT_GRID_SIZE) {
                 changed = false,
                 mad = diff.mad,
                 activePixelRatio = diff.activeRatio,
-                reason = "insufficient_unmasked_area"
+                reason = "insufficient_unmasked_area",
+                maxTileMad = diff.maxTileMad
             )
         }
-        val stable = diff.mad <= stabilityThreshold
+        val stable = diff.mad <= stabilityThreshold && !diff.hasLocalChange(stabilityThreshold)
         return FrameProbeResult(
             changed = stable,
             mad = diff.mad,
             activePixelRatio = diff.activeRatio,
-            reason = if (stable) "page_stabilized" else "still_animating"
+            reason = if (stable) "page_stabilized" else "still_animating",
+            maxTileMad = diff.maxTileMad
         )
     }
 
@@ -146,7 +173,17 @@ class FrameDiffEngine(private val gridSize: Int = DEFAULT_GRID_SIZE) {
         pendingProbe = null
     }
 
-    private data class MaskedDiff(val mad: Double, val activeRatio: Double)
+    private data class MaskedDiff(
+        val mad: Double,
+        val activeRatio: Double,
+        val maxTileMad: Double = 0.0,
+        val secondTileMad: Double = 0.0
+    ) {
+        fun hasLocalChange(threshold: Double): Boolean {
+            val localThreshold = maxOf(threshold * 2.4, 0.085)
+            return maxTileMad >= localThreshold && (secondTileMad >= localThreshold || maxTileMad >= 0.11)
+        }
+    }
 
     private fun computeMaskedMad(
         a: GrayscaleSample,
@@ -156,17 +193,20 @@ class FrameDiffEngine(private val gridSize: Int = DEFAULT_GRID_SIZE) {
     ): MaskedDiff {
         val g = gridSize
         val safe = contentBounds.intersect(PixelBox(0, 0, a.width, a.height))
-            ?: PixelBox(0, 0, a.width, a.height)
-        if (safe.isEmpty || a.width <= 0 || a.height <= 0) {
+            ?: return MaskedDiff(0.0, 0.0)
+        if (g <= 0 || a.gridSize != g || b.gridSize != g ||
+            g.toLong() * g > minOf(a.luma.size, b.luma.size)
+        ) {
             return MaskedDiff(0.0, 0.0)
         }
 
-        val minGx = floor(safe.left.toDouble() * g / a.width).toInt().coerceIn(0, g - 1)
-        val maxGx = (ceil(safe.right.toDouble() * g / a.width).toInt() - 1).coerceIn(minGx, g - 1)
-        val minGy = floor(safe.top.toDouble() * g / a.height).toInt().coerceIn(0, g - 1)
-        val maxGy = (ceil(safe.bottom.toDouble() * g / a.height).toInt() - 1).coerceIn(minGy, g - 1)
+        // Only include cells entirely inside content, even for fractional system bar boundaries.
+        val minGx = ceil(safe.left.toDouble() * g / a.width).toInt()
+        val maxGx = floor(safe.right.toDouble() * g / a.width).toInt() - 1
+        val minGy = ceil(safe.top.toDouble() * g / a.height).toInt()
+        val maxGy = floor(safe.bottom.toDouble() * g / a.height).toInt() - 1
 
-        // 把自有覆盖层外扩 1 个网格单元，防止 64×64 双线性缩放把覆盖层边缘渗入相邻格子。
+        // 保留一格的边缘余量，避免浮层边缘和坐标取整误差触发翻页。
         val maskedGridBoxes = excludedBoxes.mapNotNull { raw ->
             val clipped = raw.intersect(safe) ?: return@mapNotNull null
             val gx0 = (floor(clipped.left.toDouble() * g / a.width).toInt() - 1).coerceIn(0, g - 1)
@@ -179,8 +219,11 @@ class FrameDiffEngine(private val gridSize: Int = DEFAULT_GRID_SIZE) {
         var contentCells = 0
         var activeCells = 0
         var diffSum = 0L
+        val tileCounts = IntArray(TILES_PER_AXIS * TILES_PER_AXIS)
+        val tileSums = LongArray(tileCounts.size)
         for (gy in minGy..maxGy) {
             val rowOffset = gy * g
+            val tileRow = (gy * TILES_PER_AXIS / g) * TILES_PER_AXIS
             for (gx in minGx..maxGx) {
                 contentCells++
                 var excluded = false
@@ -193,7 +236,11 @@ class FrameDiffEngine(private val gridSize: Int = DEFAULT_GRID_SIZE) {
                 if (excluded) continue
                 activeCells++
                 val idx = rowOffset + gx
-                diffSum += abs(a.luma[idx] - b.luma[idx])
+                val delta = abs(a.luma[idx] - b.luma[idx])
+                diffSum += delta
+                val tile = tileRow + gx * TILES_PER_AXIS / g
+                tileCounts[tile]++
+                tileSums[tile] += delta.toLong()
             }
         }
         if (contentCells == 0 || activeCells == 0) {
@@ -201,10 +248,24 @@ class FrameDiffEngine(private val gridSize: Int = DEFAULT_GRID_SIZE) {
         }
         val mad = diffSum.toDouble() / (activeCells * 255.0)
         val ratio = activeCells.toDouble() / contentCells.toDouble()
-        return MaskedDiff(mad, ratio)
+        var largest = 0.0
+        var second = 0.0
+        for (tile in tileCounts.indices) {
+            if (tileCounts[tile] < MIN_ACTIVE_CELLS_PER_TILE) continue
+            val localMad = tileSums[tile] / (255.0 * tileCounts[tile])
+            if (localMad >= largest) {
+                second = largest
+                largest = localMad
+            } else if (localMad > second) {
+                second = localMad
+            }
+        }
+        return MaskedDiff(mad, ratio, largest, second)
     }
 
     companion object {
+        private const val TILES_PER_AXIS = 4
+        private const val MIN_ACTIVE_CELLS_PER_TILE = 12
         const val DEFAULT_GRID_SIZE = 64
         const val DEFAULT_CHANGE_THRESHOLD = 0.035
         const val DEFAULT_STABILITY_THRESHOLD = 0.012
@@ -220,22 +281,12 @@ class FrameChangeDetector {
 
     fun extractSample(bitmap: Bitmap): GrayscaleSample {
         require(!bitmap.isRecycled) { "无法采样已回收的位图" }
-        val size = FrameDiffEngine.DEFAULT_GRID_SIZE
-        val pixels = IntArray(size * size)
-        val scaled = Bitmap.createScaledBitmap(bitmap, size, size, true)
-        try {
-            scaled.withReadablePixels {
-                it.getPixels(pixels, 0, size, 0, 0, size, size)
+        return bitmap.withReadablePixels { readable ->
+            sampleLumaGrid(bitmap.width, bitmap.height) { x, y ->
+                val p = readable.getPixel(x, y)
+                (77 * Color.red(p) + 150 * Color.green(p) + 29 * Color.blue(p) + 128) shr 8
             }
-        } finally {
-            if (scaled !== bitmap) scaled.recycle()
         }
-        val luma = IntArray(size * size)
-        for (i in pixels.indices) {
-            val p = pixels[i]
-            luma[i] = (77 * Color.red(p) + 150 * Color.green(p) + 29 * Color.blue(p) + 128) shr 8
-        }
-        return GrayscaleSample(bitmap.width, bitmap.height, size, luma)
     }
 
     fun hasBaseline(): Boolean = engine.hasBaseline()

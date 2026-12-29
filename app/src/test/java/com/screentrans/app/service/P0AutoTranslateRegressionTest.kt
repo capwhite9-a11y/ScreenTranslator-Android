@@ -1,10 +1,14 @@
 package com.screentrans.app.service
 
+import com.screentrans.app.capture.sampleRgbaPlane
 import com.screentrans.app.model.PixelBox
 import com.screentrans.app.ocr.FrameDiffEngine
 import com.screentrans.app.ocr.GrayscaleSample
 import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_CLEAN_CAPTURE_START
+import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_CLEAR_RENDERED
+import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_CLEAR_REQUESTED
 import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_COMMIT_REJECTED
+import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_FAST_CHANGE_DETECTED
 import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_OVERLAY_HIDE
 import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_OVERLAY_SHOW
 import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_OVERLAY_SKIP_SAME
@@ -12,6 +16,8 @@ import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_PROBE_
 import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_PROBE_SKIP
 import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_PROBE_STABILIZING
 import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_USER_DISMISS
+import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_VERSION_INVALIDATED
+import java.nio.ByteBuffer
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
@@ -194,9 +200,15 @@ class P0AutoTranslateRegressionTest {
         assertTrue(late.isWaiting)
         val oldCapture = diagnostics.snapshot().last { it.kind == EVT_CLEAN_CAPTURE_START }
         val genBeforeEnvChange = coordinator.currentGeneration()
+        val geometryBeforeEnvChange = coordinator.currentGeometryVersion()
 
         coordinator.onEnvironmentChanged("screen_rotated")
         assertTrue(coordinator.currentGeneration() > genBeforeEnvChange)
+        assertEquals(geometryBeforeEnvChange + 1, coordinator.currentGeometryVersion())
+        assertFalse(coordinator.isTaskValid(genBeforeEnvChange, geometryBeforeEnvChange))
+        assertFalse(coordinator.isTaskValid(coordinator.currentContentVersion(), geometryBeforeEnvChange))
+        assertEquals(1, diagnostics.countOf(EVT_VERSION_INVALIDATED))
+        assertEquals(1, diagnostics.countOf(EVT_CLEAR_REQUESTED))
         assertEquals(null, host.visibleTranslation)
         val hideEvent = diagnostics.snapshot().last { it.kind == EVT_OVERLAY_HIDE }
         assertEquals("screen_rotated", hideEvent.reason)
@@ -264,8 +276,243 @@ class P0AutoTranslateRegressionTest {
         }
     }
 
-    private fun TestScope.fixture(): Fixture {
-        val diagnostics = PipelineDiagnostics(logToLogcat = false, clockMs = { testScheduler.currentTime })
+    @Test
+    fun fastProbeClearsImmediatelyWhileOldTranslationIsStillPending() = runTest {
+        val fixture = fixture()
+        val (host, coordinator, diagnostics) = fixture
+        coordinator.onManualTrigger()
+        val late = host.holdNextTranslation()
+        val oldTask = launch { coordinator.onManualTrigger() }
+        advanceTimeBy(CLEAN_SETTLE_MS + 500L)
+        assertTrue(late.isWaiting)
+        val oldVersion = coordinator.currentContentVersion()
+        val geometry = coordinator.currentGeometryVersion()
+        val before = host.counts
+        val turnedAt = testScheduler.currentTime
+        host.page = PAGE_2
+
+        assertTrue(fixture.fastProbe(frameId = 41L, capturedNanos = turnedAt * 1_000_000L))
+        assertEquals(turnedAt, testScheduler.currentTime)
+        assertTrue(late.isWaiting)
+        assertEquals(null, host.visibleTranslation)
+        assertEquals(before.copy(overlayHides = before.overlayHides + 1), host.counts)
+        assertEquals(oldVersion + 1, coordinator.currentContentVersion())
+        assertEquals(geometry, coordinator.currentGeometryVersion())
+        assertEquals(41L, coordinator.currentFrameId())
+        assertFalse(coordinator.isTaskValid(oldVersion, geometry))
+        for (kind in listOf(EVT_FAST_CHANGE_DETECTED, EVT_VERSION_INVALIDATED, EVT_CLEAR_REQUESTED)) {
+            val event = diagnostics.snapshot().single { it.kind == kind }
+            assertEquals(oldVersion + 1, event.contentVersion)
+            assertEquals(geometry, event.geometryVersion)
+            assertEquals(41L, event.frameId)
+        }
+
+        late.deliver()
+        oldTask.join()
+        assertEquals(1, diagnostics.countOf(EVT_COMMIT_REJECTED))
+        assertEquals(1, diagnostics.countOf(EVT_OVERLAY_SHOW))
+        assertEquals(null, host.visibleTranslation)
+
+        // The periodic path can also settle the fast probe, without allocating another version.
+        coordinator.onAutoTick()
+        assertEquals(oldVersion + 1, coordinator.currentContentVersion())
+        assertEquals(PAGE_2.translation, host.visibleTranslation)
+        assertEquals("fast_path_stable_page_change", diagnostics.snapshot().last { it.kind == EVT_OVERLAY_SHOW }.reason)
+    }
+
+    @Test
+    fun rapidPageTurnsRejectIntermediateCallbackAndDuplicateProbes() = runTest {
+        val fixture = fixture()
+        val (host, coordinator, diagnostics) = fixture
+        coordinator.onManualTrigger()
+        host.page = PAGE_2
+        assertTrue(fixture.fastProbe(1L))
+        val intermediateVersion = coordinator.currentContentVersion()
+        assertFalse(fixture.fastProbe(2L))
+        assertEquals(intermediateVersion, coordinator.currentContentVersion())
+
+        val late = host.holdNextTranslation()
+        val intermediate = launch { coordinator.onFastChangeSettleAndTranslate(intermediateVersion) }
+        advanceTimeBy(AutoTranslateCoordinator.DEFAULT_STABILIZE_DELAY_MS + CLEAN_SETTLE_MS)
+        runCurrent()
+        assertTrue(late.isWaiting)
+        host.page = PAGE_3
+        assertTrue(fixture.fastProbe(3L))
+        coordinator.onFastChangeSettleAndTranslate(coordinator.currentContentVersion())
+        assertEquals(PAGE_3.translation, host.visibleTranslation)
+
+        late.deliver()
+        intermediate.join()
+        assertEquals(PAGE_3.translation, host.visibleTranslation)
+        assertEquals(2, diagnostics.countOf(EVT_FAST_CHANGE_DETECTED))
+        assertEquals(intermediateVersion, diagnostics.snapshot().single { it.kind == EVT_COMMIT_REJECTED }.contentVersion)
+        assertEquals(listOf(PAGE_1, PAGE_2, PAGE_3), host.recognizedPages)
+    }
+
+    @Test
+    fun fastReturnToPreviousPageRedrawsEvenWithSameTranslationSignature() = runTest {
+        val fixture = fixture()
+        val (host, coordinator, diagnostics) = fixture
+        coordinator.onManualTrigger()
+        // The two pages intentionally have the same render signature.
+        host.page = PAGE_2.copy(translation = PAGE_1.translation)
+        assertTrue(fixture.fastProbe(1L))
+        assertEquals(null, host.visibleTranslation)
+        coordinator.onFastChangeSettleAndTranslate(coordinator.currentContentVersion())
+        assertEquals(PAGE_1.translation, host.visibleTranslation)
+
+        host.page = PAGE_1
+        assertTrue(fixture.fastProbe(2L))
+        assertEquals(null, host.visibleTranslation)
+        coordinator.onFastChangeSettleAndTranslate(coordinator.currentContentVersion())
+        assertEquals(PAGE_1.translation, host.visibleTranslation)
+        assertEquals(3, host.counts.redraws)
+        assertEquals(2, diagnostics.countOf(EVT_CLEAR_REQUESTED))
+        assertEquals(0, diagnostics.countOf(EVT_OVERLAY_SKIP_SAME))
+    }
+
+    @Test
+    fun returnToBaselineBeforeCleanCaptureStillRestoresOverlay() = runTest {
+        val fixture = fixture()
+        val (host, coordinator) = fixture
+        coordinator.onManualTrigger()
+        host.page = PAGE_2
+        assertTrue(fixture.fastProbe(1L))
+        val intermediateVersion = coordinator.currentContentVersion()
+        host.page = PAGE_1
+        assertTrue(fixture.fastProbe(2L))
+        coordinator.onFastChangeSettleAndTranslate(intermediateVersion)
+        assertEquals(null, host.visibleTranslation)
+        coordinator.onFastChangeSettleAndTranslate(coordinator.currentContentVersion())
+        assertEquals(PAGE_1.translation, host.visibleTranslation)
+        assertEquals(listOf(PAGE_1, PAGE_1), host.recognizedPages)
+    }
+
+    @Test
+    fun staticFastProbesLeaveVisibleOverlayAndInFlightWorkAlone() = runTest {
+        val fixture = fixture()
+        val (host, coordinator, diagnostics) = fixture
+        coordinator.onManualTrigger()
+        val late = host.holdNextTranslation()
+        val task = launch { coordinator.onManualTrigger() }
+        advanceTimeBy(CLEAN_SETTLE_MS)
+        runCurrent()
+        assertTrue(late.isWaiting)
+        val version = coordinator.currentContentVersion()
+        val before = host.counts
+        repeat(20) { index ->
+            host.chromeLevel = if (index % 2 == 0) 255 else 100
+            assertFalse(fixture.fastProbe(index + 1L))
+        }
+        assertEquals(before, host.counts)
+        assertEquals(PAGE_1.translation, host.visibleTranslation)
+        assertEquals(version, coordinator.currentContentVersion())
+        assertEquals(0, diagnostics.countOf(EVT_CLEAR_REQUESTED))
+        assertEquals(0, diagnostics.countOf(EVT_VERSION_INVALIDATED))
+        late.deliver()
+        task.join()
+        assertEquals(0, diagnostics.countOf(EVT_COMMIT_REJECTED))
+        assertEquals(1, diagnostics.countOf(EVT_OVERLAY_SKIP_SAME))
+    }
+
+    @Test
+    fun zonedDiffFindsLocalizedBubbleAndExcludesChromeAndOverlay() {
+        val engine = FrameDiffEngine()
+        val baseline = IntArray(GRID * GRID) { 255 }
+        engine.commitBaseline(GrayscaleSample(GRID, GRID, GRID, baseline))
+        val noisy = baseline.copyOf()
+        for (index in noisy.indices) {
+            val x = index % GRID
+            val y = index / GRID
+            if (!CONTENT.contains(x, y) || BALL.contains(x, y) || OVERLAY.contains(x, y)) noisy[index] = 0
+        }
+        val masks = listOf(BALL, OVERLAY)
+        fun probe(luma: IntArray) = engine.probeAgainstBaseline(GrayscaleSample(GRID, GRID, GRID, luma), CONTENT, masks)
+
+        val chrome = probe(noisy)
+        assertFalse(chrome.changed)
+        assertEquals(0.0, chrome.mad, 0.0)
+        assertEquals(0.0, chrome.maxTileMad, 0.0)
+        noisy[50 * GRID + 2] = 0
+        assertFalse(probe(noisy).changed)
+        for (y in 50..55) {
+            for (x in 2..7) noisy[y * GRID + x] = 0
+        }
+        val bubble = probe(noisy)
+        assertTrue(bubble.changed)
+        assertTrue(bubble.mad < FrameDiffEngine.DEFAULT_CHANGE_THRESHOLD)
+        assertTrue(bubble.maxTileMad >= 0.11)
+        assertEquals("local_content_changed", bubble.reason)
+    }
+
+    @Test
+    fun fastStaticProbesKeepDismissalAndNewPageUnlocksIt() = runTest {
+        val fixture = fixture()
+        val (host, coordinator, diagnostics) = fixture
+        coordinator.onManualTrigger()
+        val late = host.holdNextTranslation()
+        val task = launch { coordinator.onManualTrigger() }
+        advanceTimeBy(CLEAN_SETTLE_MS)
+        runCurrent()
+        assertTrue(late.isWaiting)
+        coordinator.onUserDismiss()
+        late.deliver()
+        task.join()
+
+        repeat(10) { assertFalse(fixture.fastProbe(it + 1L)) }
+        assertTrue(coordinator.isCurrentPageDismissed())
+        assertEquals(null, host.visibleTranslation)
+        assertEquals("user_dismissed_in_flight", diagnostics.snapshot().single { it.kind == EVT_COMMIT_REJECTED }.reason)
+        host.page = PAGE_2
+        assertTrue(fixture.fastProbe(11L))
+        coordinator.onFastChangeSettleAndTranslate(coordinator.currentContentVersion())
+        assertFalse(coordinator.isCurrentPageDismissed())
+        assertEquals(PAGE_2.translation, host.visibleTranslation)
+    }
+
+    @Test
+    fun clearRenderedLatencyUsesMonotonicClockAndTheTriggerVersion() = runTest {
+        var nanos = 100_000_000L
+        var wall = 500L
+        val diagnostics = PipelineDiagnostics(logToLogcat = false, clockMs = { wall }, nanoClock = { nanos })
+        val fixture = fixture(diagnostics)
+        val (host, coordinator) = fixture
+        coordinator.onManualTrigger()
+        host.page = PAGE_2
+        assertTrue(fixture.fastProbe(24L, capturedNanos = nanos))
+        val version = coordinator.currentContentVersion()
+        nanos += 16_000_000L
+        wall -= 50L
+        coordinator.notifyClearRendered(version, 24L)
+
+        val event = diagnostics.snapshot().single { it.kind == EVT_CLEAR_RENDERED }
+        assertEquals(version, event.contentVersion)
+        assertEquals(24L, event.frameId)
+        assertFalse(event.overlayVisible)
+        val latency = diagnostics.computeStageLatencyMs(EVT_FAST_CHANGE_DETECTED, EVT_CLEAR_RENDERED)
+        assertEquals(LatencyStatsMs(1, 16.0, 16.0), latency)
+    }
+
+    @Test
+    fun rgbaSamplerReadsPaddedPlanesAndRejectsTruncatedBuffers() {
+        val buffer = ByteBuffer.allocate(25)
+        buffer.position(3)
+        for (offset in listOf(3, 9, 15, 21)) buffer.put(offset, 0xff.toByte())
+        val sample = requireNotNull(sampleRgbaPlane(buffer, width = 2, height = 2, pixelStride = 6, rowStride = 12))
+        assertEquals(3, buffer.position())
+        assertEquals(GRID * GRID, sample.luma.size)
+        assertTrue(sample.luma.all { it == 77 })
+        buffer.limit(24)
+        assertEquals(null, sampleRgbaPlane(buffer, width = 2, height = 2, pixelStride = 6, rowStride = 12))
+        assertEquals(null, sampleRgbaPlane(buffer, width = 2, height = 2, pixelStride = 6, rowStride = 9))
+    }
+
+    private fun Fixture.fastProbe(frameId: Long, capturedNanos: Long = System.nanoTime()): Boolean =
+        coordinator.onFastProbeSample(host.makeSample(true), CONTENT, host.getExcludedOverlayBoxes(), frameId, capturedNanos)
+
+    private fun TestScope.fixture(
+        diagnostics: PipelineDiagnostics = PipelineDiagnostics(logToLogcat = false, clockMs = { testScheduler.currentTime })
+    ): Fixture {
         val host = FakeHost()
         return Fixture(host, AutoTranslateCoordinator(host, FrameDiffEngine(), diagnostics), diagnostics)
     }
@@ -429,6 +676,7 @@ class P0AutoTranslateRegressionTest {
         val PAGE_1 = Page(20, "source-page-one-73ef", "translated-page-one-4956")
         val ANIMATING = Page(100, "source-animating-309c", "translated-animating-b260")
         val PAGE_2 = Page(200, "source-page-two-17ba", "translated-page-two-4a24")
+        val PAGE_3 = Page(245, "source-page-three-1b32", "translated-page-three-97db")
 
         fun PixelBox.contains(x: Int, y: Int) = x in left until right && y in top until bottom
     }

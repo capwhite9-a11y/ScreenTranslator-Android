@@ -86,6 +86,10 @@ class ConfigurableApiTranslator : TranslationEngine {
                     ApiProtocol.DEEPL -> executeDeepL(client, request, config)
                     ApiProtocol.CUSTOM_JSON -> executeCustomJson(client, request, config)
                 }
+                val key = config.apiKey.trim()
+                if (translated.any { it.isBlank() || (key.isNotEmpty() && it.contains(key)) }) {
+                    throw TranslationException.ParseError("接口返回了空白或不安全的译文")
+                }
                 Result.success(translated)
             } catch (e: CancellationException) {
                 throw e
@@ -107,6 +111,8 @@ class ConfigurableApiTranslator : TranslationEngine {
                 Result.failure(TranslationException.NotConfigured("接口地址或请求头格式无效"))
             } catch (_: SecurityException) {
                 Result.failure(TranslationException.NetworkError("应用缺少网络访问权限"))
+            } catch (_: RuntimeException) {
+                Result.failure(TranslationException.NetworkError("在线 API 请求处理失败"))
             }
         }
     }
@@ -135,8 +141,16 @@ class ConfigurableApiTranslator : TranslationEngine {
     ): List<String> {
         val alignedItems = alignedItemsOrNull(request)
         val useRegionIds = alignedItems != null
-        val systemContent = config.systemPrompt.trim().ifBlank {
+        val basePrompt = config.systemPrompt.trim().ifBlank {
             buildDefaultOpenAiPrompt(request.sourceLang, request.targetLang, request.glossary, useRegionIds)
+        }
+        val systemContent = if (alignedItems != null && alignedItems.size > 1) {
+            basePrompt + "\nThe items array contains sequential manga dialogue regions from the same page in reading order. " +
+                "Use adjacent dialogue to resolve pronouns, tone and elliptical phrases naturally in ${request.targetLang.displayName}. " +
+                "Return only a JSON array with one translation per exact input id (regionId), each exactly once, " +
+                "using objects with string fields id and translation. Never merge, concatenate, split or drop bubbles."
+        } else {
+            basePrompt
         }
         val userPayload = JSONObject()
             .put("source", request.sourceLang.code)

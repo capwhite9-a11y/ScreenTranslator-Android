@@ -100,7 +100,7 @@ object MangaInPlaceEngine {
         val compatBlocks = ArrayList<TranslatedOverlayBlock>(regions.size)
 
         for ((index, region) in regions.withIndex()) {
-            val item = processRegion(
+            val result = processRegion(
                 image = image,
                 region = region,
                 contentBounds = contentBounds,
@@ -111,6 +111,23 @@ object MangaInPlaceEngine {
                 scaleX = frameToScreenScaleX,
                 scaleY = frameToScreenScaleY
             )
+            val columns = region.columnBoxesInOrder.map { mapper.rawFrameBoxToScreen(it) }
+            val item = if (debugEnabled) {
+                val roi = (result.region.bubbleBoundsInFrame ?: region.sourceBoundsInFrame)
+                    .expand(4, 4).intersect(imageBounds)
+                result.copy(
+                    screenColumnBoxesInOrder = columns,
+                    debugOriginalRoiScreenBox = roi?.let(mapper::rawFrameBoxToScreen),
+                    debugOriginalRoiArgb = roi?.let { crop(image, it) },
+                    debugGlyphMaskArgb = result.region.glyphMask?.let { mask ->
+                        ArgbImage(mask.width, mask.height, IntArray(mask.alpha.size) { i ->
+                            if (mask.alpha[i].toInt() != 0) 0xD8FF00CC.toInt() else 0
+                        })
+                    }
+                )
+            } else {
+                result.copy(screenColumnBoxesInOrder = columns)
+            }
             renderItems.add(item)
 
             if (item.region.translatedText.isNotBlank()) {
@@ -147,6 +164,15 @@ object MangaInPlaceEngine {
             items = renderItems,
             compatBlocks = compatBlocks
         )
+    }
+
+    private fun crop(image: ArgbImage, box: PixelBox): ArgbImage {
+        val pixels = IntArray(box.width * box.height)
+        for (row in 0 until box.height) {
+            val start = (box.top + row) * image.width + box.left
+            image.pixels.copyInto(pixels, row * box.width, start, start + box.width)
+        }
+        return ArgbImage(box.width, box.height, pixels)
     }
 
     private fun processRegion(
@@ -204,7 +230,9 @@ object MangaInPlaceEngine {
                 estimatedBgColor = bubble.bgColor,
                 estimatedTextColor = initialTextColor,
                 status = fallbackStatus,
-                fallbackReason = bubble.reason
+                fallbackReason = if (fallbackStatus == RegionStatus.FALLBACK_UNRELIABLE_BUBBLE) {
+                    "气泡边界不可靠"
+                } else "复杂背景/线稿保护"
             )
             return fallbackItem(
                 region = updated,
@@ -218,7 +246,7 @@ object MangaInPlaceEngine {
         val screenBubbleBounds = bubble.bubbleBounds?.let(mapper::rawFrameBoxToScreen)
 
         // 2. 精细字形遮罩提取（严格与 erodedMask 求交）
-        val glyphMask = GlyphMaskExtractor.extract(image, region, bubble)
+        val glyphMask = GlyphMaskExtractor.extract(image, region, bubble, density)
         if (glyphMask == null) {
             val updated = region.copy(
                 bubbleBoundsInFrame = bubble.bubbleBounds,
@@ -229,7 +257,7 @@ object MangaInPlaceEngine {
                 estimatedBgColor = bubble.bgColor,
                 estimatedTextColor = initialTextColor,
                 status = RegionStatus.FALLBACK_UNRELIABLE_BUBBLE,
-                fallbackReason = "unreliable_bubble:no_glyph_mask"
+                fallbackReason = "气泡边界不可靠"
             )
             return fallbackItem(
                 region = updated,
@@ -252,7 +280,7 @@ object MangaInPlaceEngine {
             scaleX = scaleX,
             scaleY = scaleY
         )
-        if (!typeset.fit || typeset.lines.isEmpty()) {
+        if (typeset == null || !typeset.fit || typeset.lines.none { it.text.isNotBlank() }) {
             val updated = region.copy(
                 bubbleBoundsInFrame = bubble.bubbleBounds,
                 bubbleMask = bubble.erodedMask,
@@ -260,9 +288,9 @@ object MangaInPlaceEngine {
                 typesetBoundsInFrame = null,
                 backgroundKind = bubble.kind,
                 estimatedBgColor = bubble.bgColor,
-                estimatedTextColor = typeset.textColor,
+                estimatedTextColor = initialTextColor,
                 status = RegionStatus.FALLBACK_TEXT_OVERFLOW,
-                fallbackReason = typeset.reason
+                fallbackReason = "气泡空间不足，见全文"
             )
             return fallbackItem(
                 region = updated,
@@ -285,7 +313,7 @@ object MangaInPlaceEngine {
                 estimatedBgColor = bubble.bgColor,
                 estimatedTextColor = typeset.textColor,
                 status = RegionStatus.FALLBACK_COMPLEX_BG,
-                fallbackReason = "inpaint_rejected"
+                fallbackReason = "复杂背景/线稿保护"
             )
             return fallbackItem(
                 region = updated,

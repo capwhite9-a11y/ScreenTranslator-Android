@@ -59,6 +59,8 @@ object BubbleTypesetter {
     private const val NO_LINE_START_CHARS = "，。！？、；：）》」』】…—,.!?;:)]}”’"
     private const val NO_LINE_END_CHARS = "（《「『【([“‘"
     private const val MAX_CANDIDATE_LINES = 24
+    private const val ORPHAN_PENALTY = 16.0
+    private const val WORD_SPLIT_PENALTY = 32.0
 
     fun selectHighContrastTextColor(bgColor: Int): Int {
         val bgLum = relativeLuminance(argbRed(bgColor), argbGreen(bgColor), argbBlue(bgColor))
@@ -140,9 +142,9 @@ object BubbleTypesetter {
         val centroidY = (weightedYSum / weightSum).toFloat()
         val paragraphs = buildKinsokuParagraphs(normalized)
 
-        fun tryFit(fontSizePx: Float, spacingFactor: Float): BubbleTypesetResult? {
+        fun tryFit(units: List<List<AtomicUnit>>, fontSizePx: Float, spacingFactor: Float): BubbleTypesetResult? {
             return tryLayoutAtFont(
-                paragraphs = paragraphs,
+                paragraphs = units,
                 fontSizePx = fontSizePx,
                 spacingFactor = spacingFactor,
                 lineHeightFn = lineHeight,
@@ -159,9 +161,35 @@ object BubbleTypesetter {
             )
         }
 
-        // 快速失败：若最小可读字号 + 紧凑行距仍放不下，直接返回 FALLBACK_TEXT_OVERFLOW
-        val compactMinFit = tryFit(minFontPx, COMPACT_LINE_SPACING)
-            ?: return BubbleTypesetResult(
+        // Exhaust whole-word layouts before permitting any breaks within Han words.
+        fun findFit(units: List<List<AtomicUnit>>): BubbleTypesetResult? {
+            var orphanFit: BubbleTypesetResult? = null
+            for (spacing in listOf(COMFORTABLE_LINE_SPACING, COMPACT_LINE_SPACING)) {
+                val floorFit = tryFit(units, minFontPx, spacing) ?: continue
+                var best = floorFit
+                var low = minFontPx
+                var high = maxFontPx
+                val largest = tryFit(units, high, spacing)
+                if (largest != null && !largest.hasOrphan()) return largest
+                if (orphanFit == null) orphanFit = largest ?: floorFit
+                repeat(7) {
+                    val mid = (low + high) / 2f
+                    val fit = tryFit(units, mid, spacing)
+                    if (fit != null && (!fit.hasOrphan() || best.hasOrphan())) {
+                        best = fit
+                        low = mid
+                    } else {
+                        high = mid
+                    }
+                }
+                if (!best.hasOrphan()) return best
+                if (best.fontSizePx > orphanFit.fontSizePx) orphanFit = best
+            }
+            return orphanFit
+        }
+
+        return findFit(paragraphs) ?: findFit(splitHanWords(paragraphs))
+            ?: BubbleTypesetResult(
                 fit = false,
                 fontSizePx = minFontPx,
                 lineSpacingFactor = COMPACT_LINE_SPACING,
@@ -170,66 +198,18 @@ object BubbleTypesetter {
                 lines = emptyList(),
                 reason = "overflow_at_min_readable_font"
             )
-
-        // 先试舒适行距 1.22，从 maxFontPx 向下步进 + 细搜找最大可容纳字号
-        val comfortableFit = searchLargestFittingFont(
-            minFontPx = minFontPx,
-            maxFontPx = maxFontPx,
-            stepPx = maxOf(0.5f * safeDensity, 0.5f),
-            tryAtSize = { size -> tryFit(size, COMFORTABLE_LINE_SPACING) }
-        )
-        if (comfortableFit != null) return comfortableFit
-
-        // 再试紧凑行距 1.12，同样取最大可容纳字号
-        return searchLargestFittingFont(
-            minFontPx = minFontPx,
-            maxFontPx = maxFontPx,
-            stepPx = maxOf(0.5f * safeDensity, 0.5f),
-            tryAtSize = { size -> tryFit(size, COMPACT_LINE_SPACING) }
-        ) ?: compactMinFit
     }
 
-    /**
-     * 对给定宽度序列执行强制避头尾与英文不断词换行，供单元测试直接检验换行约束。
-     */
+    private fun BubbleTypesetResult.hasOrphan() = lines.size > 1 && isOrphan(lines.last().text)
+
     internal fun wrapIntoWidths(
         text: String,
         widths: FloatArray,
         measure: (String) -> Float
-    ): List<String>? = wrapParagraphsIntoWidths(buildKinsokuParagraphs(text.trim()), widths, measure)
-
-    private fun searchLargestFittingFont(
-        minFontPx: Float,
-        maxFontPx: Float,
-        stepPx: Float,
-        tryAtSize: (Float) -> BubbleTypesetResult?
-    ): BubbleTypesetResult? {
-        tryAtSize(maxFontPx)?.let { return it }
-
-        // 先用二分定位大致上界，再在附近做细步进防止不规则轮廓离散换行抖动
-        var low = minFontPx
-        var best = tryAtSize(minFontPx) ?: return null
-        var high = maxFontPx
-        repeat(7) {
-            val mid = (low + high) / 2f
-            val res = tryAtSize(mid)
-            if (res != null) {
-                best = res
-                low = mid
-            } else {
-                high = mid
-            }
-        }
-        // 在 [low, min(maxFontPx, high)] 内按细步进向上探测，尽量不漏掉稍大可用字号
-        var candidate = low + stepPx
-        while (candidate <= high && candidate <= maxFontPx) {
-            val res = tryAtSize(candidate)
-            if (res != null) {
-                best = res
-            }
-            candidate += stepPx
-        }
-        return best
+    ): List<String>? {
+        val paragraphs = buildKinsokuParagraphs(text.trim())
+        return (wrapParagraphsIntoWidths(paragraphs, widths, measure)
+            ?: wrapParagraphsIntoWidths(splitHanWords(paragraphs), widths, measure))?.lines
     }
 
     private data class SafeSpan(val leftF: Int, val rightF: Int, val availWidthScreen: Float, val hPadFrame: Float)
@@ -268,6 +248,7 @@ object BubbleTypesetter {
 
         val maxPossibleLines = minOf(
             MAX_CANDIDATE_LINES,
+            paragraphs.sumOf { paragraph -> paragraph.count { !it.isSpace }.coerceAtLeast(1) },
             floor((usableHeightF - glyphBoxHFrame) / lineStepFrame).toInt() + 1
         )
         val minRequiredLines = paragraphs.size.coerceAtLeast(1)
@@ -278,6 +259,7 @@ object BubbleTypesetter {
         var bestResult: BubbleTypesetResult? = null
         var bestScore = Double.POSITIVE_INFINITY
 
+        var firstBalanced = Int.MAX_VALUE
         for (targetLines in minRequiredLines..maxPossibleLines) {
             val blockHeightF = (targetLines - 1) * lineStepFrame + glyphBoxHFrame
             if (blockHeightF > usableHeightF + 0.01f) break
@@ -316,7 +298,8 @@ object BubbleTypesetter {
                 }
                 if (!spansOk) continue
 
-                val wrapped = wrapParagraphsIntoWidths(paragraphs, widths, ::measure) ?: continue
+                val wrap = wrapParagraphsIntoWidths(paragraphs, widths, ::measure, useAllRows = true) ?: continue
+                val wrapped = wrap.lines
                 val usedLines = wrapped.size
                 if (usedLines == 0 || usedLines > targetLines) continue
 
@@ -348,8 +331,11 @@ object BubbleTypesetter {
                     fillVar += d * d
                 }
                 val balancePenalty = fillVar / usedLines
-                val unusedSlotPenalty = (targetLines - usedLines) * 0.5
-                val score = centerPenalty * 2.0 + balancePenalty * 0.6 + unusedSlotPenalty + usedLines * 0.02
+                val orphan = usedLines > 1 && isOrphan(wrapped.last())
+                if (!orphan && wrap.wordSplits == 0) firstBalanced = minOf(firstBalanced, targetLines)
+                val score = centerPenalty * 2.0 + balancePenalty * 2.0 + (1 - meanFill) * 0.35 +
+                    usedLines * 0.10 + wrap.wordSplits * WORD_SPLIT_PENALTY +
+                    (if (orphan) ORPHAN_PENALTY else 0.0)
 
                 if (score < bestScore) {
                     bestScore = score
@@ -368,7 +354,7 @@ object BubbleTypesetter {
                 }
             }
             // 找到当前字号下最紧凑且居中良好的行数后，允许再多试 1 行以获得更宽中部跨度或更均衡换行
-            if (bestResult != null && targetLines >= minRequiredLines + 1) break
+            if (targetLines > firstBalanced) break
         }
 
         return bestResult
@@ -475,14 +461,16 @@ object BubbleTypesetter {
     private data class RawToken(
         val text: String,
         val isSpace: Boolean,
-        val isWord: Boolean,
+        val isHanWord: Boolean,
         val isNoLineStart: Boolean,
         val isNoLineEnd: Boolean
     )
 
     private data class AtomicUnit(
         val text: String,
-        val isSpace: Boolean
+        val isSpace: Boolean = false,
+        val hanWord: String? = null,
+        val splitBefore: Boolean = false
     )
 
     private fun buildKinsokuParagraphs(text: String): List<List<AtomicUnit>> =
@@ -491,11 +479,35 @@ object BubbleTypesetter {
             combineKinsokuUnits(rawTokens)
         }.toList()
 
+    // Some JVM word iterators return the entire Han run. Use short common compounds and
+    // standalone particles as anchors only when dictionary segmentation is unavailable.
+    private val commonCompounds = setOf(
+        "我们", "你们", "他们", "自己", "什么", "怎么", "这样", "这个", "那个", "可以", "没有",
+        "已经", "还是", "不是", "如果", "不过", "因为", "所以", "但是", "今天", "明天", "现在",
+        "老师", "同学", "学生", "朋友", "喜欢", "知道", "觉得", "咖啡", "牛奶", "味道", "口味",
+        "不错", "好吃", "好喝", "谢谢", "再见", "你好", "世界"
+    )
+
+    private fun undividedHanRun(run: List<String>): List<String> {
+        fun compoundAt(i: Int) = i + 1 < run.size && run[i] + run[i + 1] in commonCompounds
+        fun particleAt(i: Int) = run[i].length == 1 && run[i][0] in "的了是我你他她它在和与就都很吗呢吧啊着过"
+        return buildList {
+            var i = 0
+            while (i < run.size) {
+                val pair = compoundAt(i) || (i + 1 < run.size && !particleAt(i) &&
+                    !particleAt(i + 1) && !compoundAt(i + 1))
+                add(if (pair) run[i] + run[i + 1] else run[i])
+                i += if (pair) 2 else 1
+            }
+        }
+    }
+
     private fun tokenizeRaw(line: String): List<RawToken> {
         if (line.isEmpty()) return emptyList()
         val clusters = graphemes(line)
         val tokens = ArrayList<RawToken>(clusters.size)
 
+        val chineseWords = BreakIterator.getWordInstance(Locale.SIMPLIFIED_CHINESE)
         var i = 0
         while (i < clusters.size) {
             val cl = clusters[i]
@@ -512,7 +524,31 @@ object BubbleTypesetter {
                         break
                     }
                 }
-                tokens.add(RawToken(" ", isSpace = true, isWord = false, isNoLineStart = false, isNoLineEnd = false))
+                tokens.add(RawToken(" ", isSpace = true, isHanWord = false, isNoLineStart = false, isNoLineEnd = false))
+                continue
+            }
+
+            if (UnicodeScript.of(cp) == UnicodeScript.HAN) {
+                val runStart = i
+                val run = StringBuilder()
+                while (i < clusters.size && UnicodeScript.of(clusters[i].codePointAt(0)) == UnicodeScript.HAN) {
+                    run.append(clusters[i++])
+                }
+                val text = run.toString()
+                chineseWords.setText(text)
+                var start = chineseWords.first()
+                var end = chineseWords.next()
+                if (end == text.length && i - runStart > 2) {
+                    for (word in undividedHanRun(clusters.subList(runStart, i))) {
+                        tokens.add(RawToken(word, false, true, false, false))
+                    }
+                    continue
+                }
+                while (end != BreakIterator.DONE) {
+                    tokens.add(RawToken(text.substring(start, end), false, true, false, false))
+                    start = end
+                    end = chineseWords.next()
+                }
                 continue
             }
 
@@ -524,9 +560,11 @@ object BubbleTypesetter {
                     if (isWordCoreCluster(next)) {
                         sb.append(next)
                         i++
-                    } else if (isWordConnectorCluster(next) &&
-                        i + 1 < clusters.size &&
-                        isWordCoreCluster(clusters[i + 1])
+                    } else if (i + 1 < clusters.size && isWordCoreCluster(clusters[i + 1]) &&
+                        (isWordConnectorCluster(next) ||
+                            (next in listOf(".", ",", "．", "，", ":", "/") &&
+                                Character.isDigit(clusters[i - 1].codePointAt(0)) &&
+                                Character.isDigit(clusters[i + 1].codePointAt(0))))
                     ) {
                         sb.append(next)
                         i++
@@ -538,7 +576,7 @@ object BubbleTypesetter {
                     RawToken(
                         text = sb.toString(),
                         isSpace = false,
-                        isWord = true,
+                        isHanWord = false,
                         isNoLineStart = false,
                         isNoLineEnd = false
                     )
@@ -551,7 +589,7 @@ object BubbleTypesetter {
                 RawToken(
                     text = cl,
                     isSpace = false,
-                    isWord = false,
+                    isHanWord = false,
                     isNoLineStart = ch != '\u0000' && ch in NO_LINE_START_CHARS,
                     isNoLineEnd = ch != '\u0000' && ch in NO_LINE_END_CHARS
                 )
@@ -599,7 +637,7 @@ object BubbleTypesetter {
                     }
                     if (units.isNotEmpty()) {
                         val prev = units.removeAt(units.lastIndex)
-                        units.add(AtomicUnit(prev.text + token.text, isSpace = false))
+                        units.add(prev.copy(text = prev.text + token.text))
                     } else {
                         // 整段文本本身即以省略号/标点开头（如 "……什么？"），放于段首
                         units.add(AtomicUnit(token.text, isSpace = false))
@@ -608,14 +646,9 @@ object BubbleTypesetter {
                 continue
             }
 
-            val combined = if (pendingPrefix.isNotEmpty()) {
-                val s = pendingPrefix.toString() + token.text
-                pendingPrefix.clear()
-                s
-            } else {
-                token.text
-            }
-            units.add(AtomicUnit(combined, isSpace = false))
+            val combined = pendingPrefix.toString() + token.text
+            pendingPrefix.clear()
+            units.add(AtomicUnit(combined, hanWord = token.text.takeIf { token.isHanWord }))
         }
 
         if (pendingPrefix.isNotEmpty()) {
@@ -628,65 +661,99 @@ object BubbleTypesetter {
         return units
     }
 
+    private fun splitHanWords(paragraphs: List<List<AtomicUnit>>): List<List<AtomicUnit>> =
+        paragraphs.map { paragraph ->
+            paragraph.flatMap { unit ->
+                val word = unit.hanWord ?: return@flatMap listOf(unit)
+                val parts = graphemes(word)
+                if (parts.size < 2) return@flatMap listOf(unit)
+                val start = unit.text.indexOf(word)
+                parts.mapIndexed { index, part ->
+                    val prefix = if (index == 0) unit.text.substring(0, start) else ""
+                    val suffix = if (index == parts.lastIndex) unit.text.substring(start + word.length) else ""
+                    AtomicUnit(prefix + part + suffix, splitBefore = index > 0)
+                }
+            }
+        }
+
+    private data class WrapResult(val lines: List<String>, val cost: Double, val wordSplits: Int = 0)
+    private data class WrapPosition(val paragraph: Int, val offset: Int, val row: Int)
+
     private fun wrapParagraphsIntoWidths(
         paragraphs: List<List<AtomicUnit>>,
         widths: FloatArray,
-        measure: (String) -> Float
-    ): List<String>? {
-        val result = ArrayList<String>(widths.size)
-        var lineIdx = 0
+        measure: (String) -> Float,
+        useAllRows: Boolean = false
+    ): WrapResult? {
+        val memo = HashMap<WrapPosition, WrapResult?>()
 
-        for (para in paragraphs) {
-            if (para.isEmpty()) {
-                if (lineIdx >= widths.size) return null
-                result.add("")
-                lineIdx++
-                continue
+        // Explore earlier row endings as well as the fullest row. This allows a whole token to
+        // move to the final row when the penultimate and final rows can both accommodate the change.
+        fun solve(paragraphIndex: Int, offset: Int, row: Int): WrapResult? {
+            if (paragraphIndex == paragraphs.size) {
+                return if (!useAllRows || row == widths.size) WrapResult(emptyList(), 0.0) else null
+            }
+            if (widths.size - row < paragraphs.size - paragraphIndex) return null
+            val position = WrapPosition(paragraphIndex, offset, row)
+            if (memo.containsKey(position)) return memo[position]
+            val units = paragraphs[paragraphIndex]
+            if (units.isEmpty()) {
+                val tail = solve(paragraphIndex + 1, 0, row + 1)
+                return tail?.copy(lines = listOf("") + tail.lines).also { memo[position] = it }
             }
 
-            var current = ""
-            var pendingSpace = ""
+            var best: WrapResult? = null
+            val line = StringBuilder()
+            for (index in offset until units.size) {
+                val unit = units[index]
+                line.append(unit.text)
+                if (unit.isSpace) continue
+                val text = line.toString()
+                val measured = measure(text)
+                val limit = widths[row]
+                if (measured > limit) break
 
-            for (unit in para) {
-                if (unit.isSpace) {
-                    if (current.isNotEmpty()) pendingSpace = unit.text
-                    continue
-                }
-
-                if (lineIdx >= widths.size) return null
-                val limit = widths[lineIdx]
-
-                if (current.isEmpty()) {
-                    if (measure(unit.text) <= limit) {
-                        current = unit.text
-                    } else {
-                        // 该原子块（中文+标点或完整英文单词）单行放不下：严禁截断或拆词
-                        return null
-                    }
+                var next = index + 1
+                while (next < units.size && units[next].isSpace) next++
+                val tail = if (next == units.size) {
+                    solve(paragraphIndex + 1, 0, row + 1)
                 } else {
-                    val candidate = current + pendingSpace + unit.text
-                    if (measure(candidate) <= limit) {
-                        current = candidate
-                    } else {
-                        result.add(current)
-                        lineIdx++
-                        if (lineIdx >= widths.size) return null
-                        if (measure(unit.text) > widths[lineIdx]) {
-                            return null
-                        }
-                        current = unit.text
-                    }
-                }
-                pendingSpace = ""
-            }
+                    solve(paragraphIndex, next, row + 1)
+                } ?: continue
 
-            if (current.isNotEmpty()) {
-                if (lineIdx >= widths.size) return null
-                result.add(current)
-                lineIdx++
+                val split = next < units.size && units[next].splitBefore
+                val orphan = row > 0 && tail.lines.isEmpty() && isOrphan(text)
+                val unused = 1.0 - (measured / limit.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                val cost = tail.cost + unused * unused + 0.2 +
+                    (if (split) WORD_SPLIT_PENALTY else 0.0) +
+                    (if (orphan) ORPHAN_PENALTY else 0.0)
+                if (best == null || cost < best.cost) {
+                    best = WrapResult(listOf(text) + tail.lines, cost, tail.wordSplits + if (split) 1 else 0)
+                }
             }
+            memo[position] = best
+            return best
         }
-        return result
+        return solve(0, 0, 0)
+    }
+
+    private fun isOrphan(text: String): Boolean {
+        var hanCount = 0
+        var offset = 0
+        while (offset < text.length) {
+            val cp = text.codePointAt(offset)
+            if (UnicodeScript.of(cp) == UnicodeScript.HAN) {
+                if (++hanCount > 1) return false
+            } else if (!Character.isWhitespace(cp) && !Character.isSpaceChar(cp) &&
+                Character.getType(cp) !in Character.DASH_PUNCTUATION.toInt()..Character.OTHER_PUNCTUATION.toInt() &&
+                Character.getType(cp) != Character.INITIAL_QUOTE_PUNCTUATION.toInt() &&
+                Character.getType(cp) != Character.FINAL_QUOTE_PUNCTUATION.toInt()
+            ) {
+                return false
+            }
+            offset += Character.charCount(cp)
+        }
+        return hanCount == 1
     }
 
     private fun isWordCoreCluster(cluster: String): Boolean {

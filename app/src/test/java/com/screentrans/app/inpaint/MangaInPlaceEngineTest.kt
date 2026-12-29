@@ -594,6 +594,109 @@ class MangaInPlaceEngineTest {
         }
     }
 
+    @Test
+    fun whiteEraseOnlyRemovesClippedMarksAndFaintEdges() {
+        verifyEraseOnly(255, 0, 170, 220)
+    }
+
+    @Test
+    fun grayEraseOnlyRestoresUniformBackground() {
+        verifyEraseOnly(220, 64, 154, 201)
+    }
+
+    private fun verifyEraseOnly(bg: Int, core: Int, edge: Int, faint: Int) {
+        fun gray(v: Int) = packArgb(255, v, v, v)
+        val image = blankImage(320, 260, gray(75))
+        drawOval(image, 160, 130, 101, 77, gray(0))
+        drawOval(image, 160, 130, 97, 73, gray(bg))
+        val box = PixelBox(108, 110, 212, 150)
+        fillRect(image, 126, 117, 139, 143, gray(edge))
+        fillRect(image, 130, 121, 135, 139, gray(core))
+        fillRect(image, 151, 119, 153, 141, gray(faint))
+        // Detached dakuten and a question mark beyond the OCR box.
+        fillRect(image, 168, 99, 170, 103, gray(edge))
+        fillRect(image, 174, 100, 176, 104, gray(faint))
+        fillRect(image, 217, 119, 224, 121, gray(faint))
+        fillRect(image, 222, 121, 224, 126, gray(edge))
+        fillRect(image, 220, 126, 222, 130, gray(edge))
+        fillRect(image, 220, 135, 222, 137, gray(faint))
+        val region = makeRegion("erase", box, listOf(box), TextOrientation.HORIZONTAL, "好")
+        val item = renderSynthetic(image, region, false)
+        assertEquals(RegionStatus.TYPESET_READY, item.region.status)
+        assertEquals(BackgroundKind.SOLID_BUBBLE, item.region.backgroundKind)
+        val patch = requireNotNull(item.patchArgb)
+        val bounds = requireNotNull(item.patchScreenBox)
+        for (y in 0 until image.height) for (x in 0 until image.width) {
+            val pixel = if (x in bounds.left until bounds.right && y in bounds.top until bounds.bottom) {
+                patch.getPixel(x - bounds.left, y - bounds.top)
+            } else 0
+            val alpha = argbAlpha(pixel)
+            if (!isInsideEllipse(x, y, 160, 130, 97, 73)) {
+                assertEquals(0, alpha)
+                continue
+            }
+            val original = image.getPixel(x, y)
+            val composite = (fastLuma(original) * (255 - alpha) + fastLuma(pixel) * alpha + 127) / 255
+            assertTrue("Residual at ($x, $y)", abs(composite - fastLuma(gray(bg))) <= 8)
+            if (original != gray(bg) || alpha != 0) assertEquals(gray(bg), pixel)
+        }
+    }
+
+    @Test
+    fun debugLayersMatchFrameAndAreAbsentInProduction() {
+        val image = blankImage(320, 260, 0xFF444444.toInt())
+        drawOval(image, 160, 130, 101, 77, 0xFF000000.toInt())
+        drawOval(image, 160, 130, 97, 73, 0xFFFFFFFF.toInt())
+        val box = PixelBox(108, 110, 212, 150)
+        drawSyntheticHorizontalGlyphs(image, box, 0xFF111111.toInt())
+        val region = makeRegion("layers", box, listOf(box), TextOrientation.HORIZONTAL, "好")
+        val item = renderSynthetic(image, region, true)
+        assertEquals(RegionStatus.TYPESET_READY, item.region.status)
+        assertEquals(listOf(box), item.screenColumnBoxesInOrder)
+        val roi = requireNotNull(item.debugOriginalRoiScreenBox)
+        val original = requireNotNull(item.debugOriginalRoiArgb)
+        assertEquals(image.getPixel(112, 114), original.getPixel(112 - roi.left, 114 - roi.top))
+        val mask = requireNotNull(item.debugGlyphMaskArgb)
+        val patch = requireNotNull(item.patchArgb)
+        assertEquals(item.patchScreenBox, item.debugGlyphMaskBoundsInScreen)
+        assertEquals(patch.width, mask.width)
+        assertEquals(patch.height, mask.height)
+        for (i in patch.pixels.indices) {
+            assertEquals(if (argbAlpha(patch.pixels[i]) > 0) 0xD8FF00CC.toInt() else 0, mask.pixels[i])
+        }
+        val production = renderSynthetic(image, region, false)
+        assertNull(production.debugOriginalRoiScreenBox)
+        assertNull(production.debugOriginalRoiArgb)
+        assertNull(production.debugGlyphMaskArgb)
+    }
+
+    @Test
+    fun highFrequencyScreentoneRejectsErasureAsComplexBackground() {
+        val image = blankImage(320, 260, 0xFFFFFFFF.toInt())
+        for (y in 0 until image.height) for (x in 0 until image.width) {
+            if ((x + y) % 2 == 0) image.setPixel(x, y, 0xFF333333.toInt())
+        }
+        val box = PixelBox(108, 110, 212, 150)
+        val region = makeRegion("texture", box, listOf(box), TextOrientation.HORIZONTAL, "好")
+        val item = renderSynthetic(image, region, true)
+        assertEquals(RegionStatus.FALLBACK_COMPLEX_BG, item.region.status)
+        assertNull(item.patchArgb)
+        assertNull(item.patchScreenBox)
+    }
+
+    private fun renderSynthetic(image: ArgbImage, region: TextRegion, debug: Boolean) =
+        MangaInPlaceEngine.buildRenderFrameFromArgb(
+            image = image,
+            meta = defaultMeta(image.width, image.height),
+            regions = listOf(region),
+            engineLabel = "test",
+            displayMode = DisplayMode.MANGA_INPLACE,
+            debugEnabled = debug,
+            density = 3f,
+            measureWidth = ::measureWidth,
+            lineHeight = ::lineHeight
+        ).items.single()
+
     private fun defaultMeta(width: Int, height: Int): FrameCaptureMetadata = FrameCaptureMetadata(
         frameId = 1L,
         timestampMs = 0L,

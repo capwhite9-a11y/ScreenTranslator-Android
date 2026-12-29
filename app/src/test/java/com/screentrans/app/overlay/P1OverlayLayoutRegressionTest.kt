@@ -1,8 +1,11 @@
 package com.screentrans.app.overlay
 
+import com.screentrans.app.inpaint.BubbleTypesetter
+import com.screentrans.app.model.Mask2D
 import com.screentrans.app.model.PixelBox
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -121,6 +124,70 @@ class P1OverlayLayoutRegressionTest {
         val layout = OverlayLayoutPlanner.plan(listOf(block(0, "Status", anchor)), safe, 0.5f, ::measure).single()
 
         assertEquals(12f, layout.fontSizePx, 0f)
+    }
+
+    @Test
+    fun bubbleMovesCoffeeToNextRowWithoutSplittingIt() {
+        val lines = bubbleLines("想喝咖啡", width = 66, height = 52)
+        assertEquals(listOf("想喝", "咖啡"), lines)
+        val unequalRows = BubbleTypesetter.wrapIntoWidths("我喜欢咖啡。", floatArrayOf(40f, 30f)) {
+            measure(it, 10f)
+        }
+        assertEquals(listOf("我喜欢", "咖啡。"), unequalRows)
+    }
+
+    @Test
+    fun bubbleBalancesFinalRowAndCountsPunctuatedOrphans() {
+        val text = "不过，如果是老师喜欢的口味"
+        val lines = bubbleLines(text, width = 126, height = 84)
+        assertTrue(lines.size > 1)
+        assertTrue(lines.last().length > 1)
+        for (last in listOf("啊", "啊！")) {
+            val balanced = BubbleTypesetter.wrapIntoWidths("老师喜欢$last", floatArrayOf(40f, 40f)) {
+                measure(it, 10f)
+            }
+            assertEquals(listOf("老师", "喜欢$last"), balanced)
+        }
+    }
+
+    @Test
+    fun bubbleKeepsEnglishAndDecimalNumbersWhole() {
+        val lines = bubbleLines("COFFEE Android 12.50", width = 86, height = 82)
+        assertEquals(listOf("COFFEE", "Android", "12.50"), lines)
+        assertNull(BubbleTypesetter.wrapIntoWidths("Android", FloatArray(5) { 30f }) { measure(it, 10f) })
+    }
+
+    @Test
+    fun tinyBubblePreservesOriginalAtReadableFloor() {
+        val result = typeset("咖啡", width = 13, height = 90)
+        assertFalse(result.fit)
+        assertNull(result.typesetBoundsInFrame)
+        assertTrue(result.lines.isEmpty())
+        assertTrue(result.fontSizePx >= 10.5f)
+    }
+
+    @Test
+    fun narrowBubbleAllowsOnlyNecessaryHanSplitAndKeepsQuotesAttached() {
+        val rows = BubbleTypesetter.wrapIntoWidths("「咖啡」", floatArrayOf(20f, 20f)) { measure(it, 10f) }
+        assertEquals(listOf("「咖", "啡」"), rows)
+    }
+
+    private fun typeset(text: String, width: Int, height: Int) = BubbleTypesetter.typeset(
+        translatedText = text,
+        erodedMask = Mask2D(7, 11, width, height, ByteArray(width * height) { (-1).toByte() }),
+        bgColor = 0xFFFFFFFF.toInt(),
+        density = 1f,
+        measureWidth = ::measure
+    )
+
+    private fun bubbleLines(text: String, width: Int, height: Int): List<String> {
+        val result = typeset(text, width, height)
+        assertTrue(result.reason, result.fit)
+        assertTrue(result.fontSizePx >= 10.5f)
+        assertTrue(result.lines.all { it.widthPx <= it.availableWidthPx })
+        val lines = result.lines.map { it.text }
+        assertEquals(withoutSpaces(text), withoutSpaces(lines.joinToString("")))
+        return lines
     }
 
     private fun plan(blocks: List<LayoutBlockInput>, bounds: PixelBox = safe): List<PlannedBlockLayout> =

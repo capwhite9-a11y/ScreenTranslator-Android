@@ -2,6 +2,7 @@ package com.screentrans.app.service
 
 import com.screentrans.app.model.PixelBox
 import com.screentrans.app.ocr.FrameDiffEngine
+import com.screentrans.app.ocr.FrameProbeResult
 import com.screentrans.app.ocr.GrayscaleSample
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicLong
@@ -60,402 +61,423 @@ class AutoTranslateCoordinator<Frame, Item>(
     private val stabilizeDelayMs: Long = DEFAULT_STABILIZE_DELAY_MS
 ) {
     private val taskSeq = AtomicLong(0L)
+    private val contentVersion = AtomicLong(0L)
+    private val geometryVersion = AtomicLong(0L)
+    private val latestFrameId = AtomicLong(0L)
+
     @Volatile
-    private var generation: Long = 0L
-    @Volatile
-    private var dismissedCurrentPage: Boolean = false
+    private var dismissedCurrentPage = false
+
+    // Serialize short state transitions and overlay commits only. No suspension or OCR under this lock.
+    private val stateLock = Any()
     private var lastCommittedSignature: String? = null
     private var lastAutoError: String? = null
-    @Volatile
-    private var activeTaskId: Long = 0L
+    private var activeTaskId = 0L
+    private var pendingChange: PageChange? = null
+    private var dismissedProbe: Probe? = null
+    private var settlingVersion: Long? = null
 
-    fun currentGeneration(): Long = generation
+    private data class Version(val content: Long, val geometry: Long, val frame: Long)
+    private data class Probe(val sample: GrayscaleSample, val bounds: PixelBox, val excluded: List<PixelBox>)
+    private data class PageChange(
+        val version: Version,
+        val probe: Probe,
+        val fast: Boolean,
+        val previousDismissed: Boolean
+    )
 
+    fun currentGeneration(): Long = contentVersion.get()
+    fun currentContentVersion(): Long = contentVersion.get()
+    fun currentGeometryVersion(): Long = geometryVersion.get()
+    fun currentFrameId(): Long = latestFrameId.get()
     fun isCurrentPageDismissed(): Boolean = dismissedCurrentPage
 
-    /**
-     * 用户主动点击关闭译文：
-     * 立即递增代际号使在途任务全部作废，并锁定当前基准帧避免同一静态页再次弹窗。
-     */
+    fun isTaskValid(contentVersion: Long, geometryVersion: Long = currentGeometryVersion()): Boolean =
+        contentVersion == this.contentVersion.get() && geometryVersion == this.geometryVersion.get() &&
+            !dismissedCurrentPage
+
+    private fun version() = Version(currentContentVersion(), currentGeometryVersion(), currentFrameId())
+
+    private fun record(
+        kind: String,
+        version: Version,
+        reason: String,
+        taskId: Long = 0L,
+        mad: Double? = null,
+        blockCount: Int? = null,
+        overlayVisible: Boolean = host.isOverlayShowing()
+    ) {
+        diagnostics.record(
+            kind = kind, taskId = taskId, generation = version.content, reason = reason,
+            mad = mad, blockCount = blockCount, overlayVisible = overlayVisible,
+            contentVersion = version.content, frameId = version.frame, geometryVersion = version.geometry
+        )
+    }
+
+    private fun validate(expected: Version, reason: String, taskId: Long = 0L): Boolean {
+        if (isTaskValid(expected.content, expected.geometry)) return true
+        record(EVT_COMMIT_REJECTED, expected, reason, taskId)
+        return false
+    }
+
     fun onUserDismiss() {
-        generation++
-        dismissedCurrentPage = true
-        lastCommittedSignature = null
-        diffEngine.clearPendingProbe()
-        host.hideOverlay()
-        diagnostics.record(
-            kind = EVT_USER_DISMISS,
-            taskId = activeTaskId,
-            generation = generation,
-            reason = "user_dismissed",
-            overlayVisible = false
-        )
-    }
-
-    /**
-     * 语系/语言/API 配置变更时重置状态与基准。
-     */
-    fun onConfigChanged(clearOverlay: Boolean) {
-        generation++
-        dismissedCurrentPage = false
-        lastCommittedSignature = null
-        lastAutoError = null
-        diffEngine.reset()
-        if (clearOverlay) {
+        synchronized(stateLock) {
+            contentVersion.incrementAndGet()
+            dismissedCurrentPage = true
+            lastCommittedSignature = null
+            // A dismissal during settling belongs to the candidate, even before clean capture.
+            dismissedProbe = pendingChange?.probe ?: dismissedProbe
+            pendingChange = null
+            diffEngine.clearPendingProbe()
             host.hideOverlay()
-            diagnostics.record(
-                kind = EVT_OVERLAY_HIDE,
-                generation = generation,
-                reason = "config_changed",
-                overlayVisible = false
-            )
+            record(EVT_USER_DISMISS, version(), "user_dismissed", activeTaskId, overlayVisible = false)
         }
     }
 
-    /**
-     * 屏幕旋转、窗口尺寸变化、显示模式切换或捕获失效时，立即作废在途任务、重置基准并撤下旧补丁。
-     */
-    fun onEnvironmentChanged(reason: String = "environment_changed") {
-        generation++
+    fun onConfigChanged(clearOverlay: Boolean) {
+        synchronized(stateLock) {
+            resetPage()
+            if (clearOverlay) {
+                host.hideOverlay()
+                record(EVT_OVERLAY_HIDE, version(), "config_changed", overlayVisible = false)
+            }
+        }
+    }
+
+    private fun resetPage() {
+        contentVersion.incrementAndGet()
         dismissedCurrentPage = false
         lastCommittedSignature = null
         lastAutoError = null
+        pendingChange = null
+        dismissedProbe = null
         diffEngine.reset()
-        host.hideOverlay()
-        diagnostics.record(
-            kind = EVT_OVERLAY_HIDE,
-            taskId = activeTaskId,
-            generation = generation,
-            reason = reason,
-            overlayVisible = false
-        )
     }
 
-    /**
-     * 自动连翻定时 tick：先无侵入探测，不隐藏任何悬浮窗；仅当确认真实且稳定的内容变化时才进入干净抓帧。
-     */
-    suspend fun onAutoTick() {
-        if (host.isUserInteractingWithBall()) {
-            diagnostics.record(
-                kind = EVT_PROBE_SKIP,
-                generation = generation,
-                reason = "ball_interacting",
-                overlayVisible = host.isOverlayShowing()
-            )
-            return
+    fun onEnvironmentChanged(reason: String = "environment_changed") {
+        synchronized(stateLock) {
+            geometryVersion.incrementAndGet()
+            resetPage()
+            val current = version()
+            val visible = host.isOverlayShowing()
+            record(EVT_VERSION_INVALIDATED, current, reason, activeTaskId)
+            // Also clear any layout temporarily hidden for a clean capture.
+            host.hideOverlay()
+            if (visible) record(EVT_CLEAR_REQUESTED, current, reason, activeTaskId, overlayVisible = false)
+            record(EVT_OVERLAY_HIDE, current, reason, activeTaskId, overlayVisible = false)
         }
+    }
 
-        // 首次尚无基准（且用户未主动关闭）：直接跑一次干净采集建立基准。
-        if (!diffEngine.hasBaseline()) {
-            if (dismissedCurrentPage) {
-                diagnostics.record(
-                    kind = EVT_PROBE_SKIP,
-                    generation = generation,
-                    reason = "dismissed_without_baseline",
-                    overlayVisible = host.isOverlayShowing()
-                )
+    fun notifyClearRendered(contentVersion: Long = currentContentVersion(), frameId: Long = currentFrameId()) {
+        record(EVT_CLEAR_RENDERED, Version(contentVersion, currentGeometryVersion(), frameId), "clear_rendered")
+    }
+
+    /** Call from a thread on which the host can read and update its overlay. */
+    fun onFastProbeSample(
+        sample: GrayscaleSample,
+        contentBounds: PixelBox,
+        excludedBoxes: List<PixelBox>,
+        frameId: Long = 0L,
+        capturedNanos: Long = System.nanoTime()
+    ): Boolean = synchronized(stateLock) {
+        if (host.isUserInteractingWithBall() || !diffEngine.hasBaseline()) return false
+        if (frameId > 0 && frameId <= currentFrameId()) return false
+        val probe = Probe(sample, contentBounds, excludedBoxes)
+        // During settling the clean baseline is still the previous page. Repeated samples of
+        // the candidate must not restart the delay. A return to the clean baseline still changes it.
+        val baselineDiff = probeForChange(probe)
+        val previous = pendingChange?.probe
+        val result = if (previous != null) compare(previous, probe) else baselineDiff
+        if (!result.changed) return false
+        latestFrameId.set(frameId)
+        beginChange(probe, result, capturedNanos)
+        true
+    }
+
+    private fun compare(previous: Probe, probe: Probe): FrameProbeResult = diffEngine.probeAgainst(
+        previous.sample, probe.sample, probe.bounds, previous.excluded + probe.excluded, changeThreshold
+    )
+
+    private fun probeForChange(probe: Probe): FrameProbeResult = dismissedProbe?.let { compare(it, probe) }
+        ?: diffEngine.probeAgainstBaseline(probe.sample, probe.bounds, probe.excluded, changeThreshold)
+
+    private fun beginChange(probe: Probe, result: FrameProbeResult, capturedNanos: Long?): PageChange {
+        val fast = capturedNanos != null
+        contentVersion.incrementAndGet()
+        val current = version()
+        val wasDismissed = pendingChange?.previousDismissed ?: dismissedCurrentPage
+        val change = PageChange(current, probe, fast, wasDismissed)
+        pendingChange = change
+        dismissedCurrentPage = false
+        lastCommittedSignature = null
+        val visible = host.isOverlayShowing()
+        if (capturedNanos != null) {
+            diagnostics.record(
+                kind = EVT_FAST_CHANGE_DETECTED, generation = current.content,
+                contentVersion = current.content, frameId = current.frame, geometryVersion = current.geometry,
+                mad = result.mad, reason = result.reason, monotonicNanos = capturedNanos, overlayVisible = visible
+            )
+            record(EVT_VERSION_INVALIDATED, current, "fast_page_change")
+        } else {
+            record(EVT_PROBE_CHANGE, current, result.reason, mad = result.mad)
+        }
+        if (visible) {
+            host.hideOverlay()
+            val reason = if (fast) "fast_invalidation" else "scroll_or_page_change"
+            record(EVT_CLEAR_REQUESTED, current, reason, overlayVisible = false)
+            record(EVT_OVERLAY_HIDE, current, reason, overlayVisible = false)
+        }
+        diffEngine.evaluateStability(probe.sample, probe.bounds, probe.excluded, stabilityThreshold)
+        return change
+    }
+
+    private suspend fun captureProbe(): Probe? {
+        val frame = host.captureProbeFrame() ?: return null
+        return try {
+            Probe(host.extractSample(frame), host.getContentBounds(frame), host.getExcludedOverlayBoxes())
+        } finally {
+            host.recycleFrame(frame)
+        }
+    }
+
+    suspend fun onAutoTick() {
+        val start: Version
+        val pending: PageChange?
+        val initial: Boolean
+        synchronized(stateLock) {
+            if (host.isUserInteractingWithBall()) {
+                record(EVT_PROBE_SKIP, version(), "ball_interacting")
                 return
             }
-            executeCleanPipeline(automatic = true, triggerReason = "initial_auto_baseline")
+            pending = pendingChange
+            initial = !diffEngine.hasBaseline()
+            if (initial) {
+                if (dismissedCurrentPage) {
+                    record(EVT_PROBE_SKIP, version(), "dismissed_without_baseline")
+                    return
+                }
+                contentVersion.incrementAndGet()
+            }
+            start = version()
+        }
+        if (initial) {
+            executeCleanPipeline(true, "initial_auto_baseline", start)
+            return
+        }
+        if (pending != null) {
+            settleAndTranslate(pending)
             return
         }
 
-        val probeGen = generation
-        val probeFrame = host.captureProbeFrame()
-        if (probeFrame == null) {
-            diagnostics.record(
-                kind = EVT_PROBE_SKIP,
-                generation = probeGen,
-                reason = "probe_capture_null",
-                overlayVisible = host.isOverlayShowing()
-            )
-            return
+        val probe = captureProbe()
+        val change = synchronized(stateLock) {
+            // Dismissed pages still need passive probes to discover a different page.
+            // A dismissal during capture advances the version and rejects this probe.
+            if (start.content != currentContentVersion() || start.geometry != currentGeometryVersion()) {
+                record(EVT_COMMIT_REJECTED, start, "generation_changed_during_probe")
+                return
+            }
+            if (probe == null || host.isUserInteractingWithBall()) {
+                record(EVT_PROBE_SKIP, start, if (probe == null) "probe_capture_null" else "ball_interacting")
+                return
+            }
+            val result = probeForChange(probe)
+            if (!result.changed) {
+                record(EVT_PROBE_SKIP, start, result.reason, mad = result.mad)
+                return
+            }
+            beginChange(probe, result, capturedNanos = null)
         }
-
-        val contentBounds: PixelBox
-        val excluded: List<PixelBox>
-        val sample: GrayscaleSample
-        try {
-            contentBounds = host.getContentBounds(probeFrame)
-            excluded = host.getExcludedOverlayBoxes()
-            sample = host.extractSample(probeFrame)
-        } finally {
-            host.recycleFrame(probeFrame)
-        }
-
-        if (probeGen != generation) {
-            diagnostics.record(
-                kind = EVT_COMMIT_REJECTED,
-                generation = probeGen,
-                reason = "generation_changed_during_probe",
-                overlayVisible = host.isOverlayShowing()
-            )
-            return
-        }
-
-        val probeResult = diffEngine.probeAgainstBaseline(
-            sample = sample,
-            contentBounds = contentBounds,
-            excludedBoxes = excluded,
-            changeThreshold = changeThreshold
-        )
-        if (!probeResult.changed) {
-            diagnostics.record(
-                kind = EVT_PROBE_SKIP,
-                generation = probeGen,
-                reason = probeResult.reason,
-                mad = probeResult.mad,
-                overlayVisible = host.isOverlayShowing()
-            )
-            return
-        }
-
-        // 页面开始滚动或翻页：递增代际作废旧页在途任务，并立刻撤下旧嵌字补丁防止滚动残影。
-        val activeProbeGen = ++generation
-        diagnostics.record(
-            kind = EVT_PROBE_CHANGE,
-            generation = activeProbeGen,
-            reason = probeResult.reason,
-            mad = probeResult.mad,
-            overlayVisible = host.isOverlayShowing()
-        )
-        if (host.isOverlayShowing()) {
-            lastCommittedSignature = null
-            host.hideOverlay()
-            diagnostics.record(
-                kind = EVT_OVERLAY_HIDE,
-                generation = activeProbeGen,
-                reason = "scroll_or_page_change",
-                overlayVisible = false
-            )
-        }
-
-        // 真实变化发生：先做一次短延迟稳定判定，避免翻页/滚动半途误触发和反复重绘。
-        diffEngine.evaluateStability(sample, contentBounds, excluded, stabilityThreshold)
-        host.awaitSettleDelay(stabilizeDelayMs)
-        if (activeProbeGen != generation) {
-            diagnostics.record(
-                kind = EVT_COMMIT_REJECTED,
-                generation = activeProbeGen,
-                reason = "generation_changed_during_stabilize",
-                overlayVisible = host.isOverlayShowing()
-            )
-            return
-        }
-
-        val confirmFrame = host.captureProbeFrame()
-        if (confirmFrame == null) {
-            diffEngine.clearPendingProbe()
-            diagnostics.record(
-                kind = EVT_PROBE_SKIP,
-                generation = activeProbeGen,
-                reason = "confirm_capture_null",
-                overlayVisible = host.isOverlayShowing()
-            )
-            return
-        }
-        val confirmSample: GrayscaleSample
-        val confirmBounds: PixelBox
-        val confirmExcluded: List<PixelBox>
-        try {
-            confirmBounds = host.getContentBounds(confirmFrame)
-            confirmExcluded = host.getExcludedOverlayBoxes()
-            confirmSample = host.extractSample(confirmFrame)
-        } finally {
-            host.recycleFrame(confirmFrame)
-        }
-
-        if (activeProbeGen != generation) {
-            diffEngine.clearPendingProbe()
-            diagnostics.record(
-                kind = EVT_COMMIT_REJECTED,
-                generation = activeProbeGen,
-                reason = "generation_changed_during_stabilize",
-                overlayVisible = host.isOverlayShowing()
-            )
-            return
-        }
-
-        // 再次确认相对旧基准仍存在变化（过滤一闪而过的弹窗或抖动）
-        val stillChanged = diffEngine.probeAgainstBaseline(
-            sample = confirmSample,
-            contentBounds = confirmBounds,
-            excludedBoxes = confirmExcluded,
-            changeThreshold = changeThreshold
-        )
-        if (!stillChanged.changed) {
-            diffEngine.clearPendingProbe()
-            diagnostics.record(
-                kind = EVT_PROBE_SKIP,
-                generation = activeProbeGen,
-                reason = "transient_change_reverted",
-                mad = stillChanged.mad,
-                overlayVisible = host.isOverlayShowing()
-            )
-            return
-        }
-
-        // 合并撤下前后的覆盖层掩码，避免刚撤下旧补丁导致的局部像素差异误判为仍在滚动。
-        val stabilityExcluded = if (excluded.isEmpty()) confirmExcluded else confirmExcluded + excluded
-        val stability = diffEngine.evaluateStability(
-            sample = confirmSample,
-            contentBounds = confirmBounds,
-            excludedBoxes = stabilityExcluded,
-            stabilityThreshold = stabilityThreshold
-        )
-        if (!stability.changed) {
-            diagnostics.record(
-                kind = EVT_PROBE_STABILIZING,
-                generation = activeProbeGen,
-                reason = stability.reason,
-                mad = stability.mad,
-                overlayVisible = host.isOverlayShowing()
-            )
-            return
-        }
-
-        // 确认是新页面且已稳定：解除旧页 dismiss 锁定，执行一次干净采集与翻译。
-        dismissedCurrentPage = false
-        executeCleanPipeline(automatic = true, triggerReason = "stable_page_change")
+        settleAndTranslate(change)
     }
 
-    /**
-     * 用户手动轻点悬浮球：强制解除当前页关闭状态，递增代际号并执行干净抓帧翻译。
-     */
+    suspend fun onFastChangeSettleAndTranslate(triggerContentVersion: Long) {
+        val change = synchronized(stateLock) {
+            pendingChange?.takeIf { it.fast && it.version.content == triggerContentVersion }
+        } ?: return
+        settleAndTranslate(change)
+    }
+
+    private suspend fun settleAndTranslate(change: PageChange) {
+        val expected = change.version
+        synchronized(stateLock) {
+            if (pendingChange !== change || settlingVersion == expected.content ||
+                !isTaskValid(expected.content, expected.geometry) || host.isUserInteractingWithBall()
+            ) return
+            settlingVersion = expected.content
+        }
+        try {
+            val confirmAttempts = if (change.fast) 2 else 1
+            var previous = change.probe
+            repeat(confirmAttempts) { attempt ->
+                host.awaitSettleDelay(stabilizeDelayMs)
+                if (!validate(expected, "generation_changed_during_stabilize") || host.isUserInteractingWithBall()) return
+                val confirm = captureProbe()
+                val canTranslate = synchronized(stateLock) {
+                    if (!validate(expected, "generation_changed_during_stabilize") ||
+                        host.isUserInteractingWithBall()
+                    ) return
+                    if (confirm == null) {
+                        record(EVT_PROBE_SKIP, expected, "confirm_capture_null")
+                        return
+                    }
+                    val result = probeForChange(confirm)
+                    if (result.reason == "insufficient_unmasked_area") {
+                        record(EVT_PROBE_SKIP, expected, result.reason, mad = result.mad)
+                        return
+                    }
+                    if (!result.changed && (change.previousDismissed || !change.fast)) {
+                        pendingChange = null
+                        dismissedCurrentPage = change.previousDismissed
+                        diffEngine.clearPendingProbe()
+                        record(EVT_PROBE_SKIP, expected, "transient_change_reverted", mad = result.mad)
+                        return
+                    }
+                    // Either sample can contain an overlay. Compare the same unmasked area in both.
+                    val stability = diffEngine.evaluateStability(
+                        confirm.sample, confirm.bounds, previous.excluded + confirm.excluded, stabilityThreshold
+                    )
+                    previous = confirm
+                    if (!stability.changed) {
+                        record(EVT_PROBE_STABILIZING, expected, stability.reason, mad = stability.mad)
+                        if (!change.fast) {
+                            pendingChange = null
+                            dismissedCurrentPage = change.previousDismissed
+                        } else if (attempt == confirmAttempts - 1) {
+                            // Retain the latest sample and retry on the next periodic tick.
+                            pendingChange = change.copy(probe = confirm)
+                        }
+                    }
+                    stability.changed
+                }
+                if (canTranslate) {
+                    val reason = if (change.fast) "fast_path_stable_page_change" else "stable_page_change"
+                    executeCleanPipeline(true, reason, expected)
+                    return
+                }
+            }
+        } finally {
+            synchronized(stateLock) {
+                if (settlingVersion == expected.content) settlingVersion = null
+            }
+        }
+    }
+
     suspend fun onManualTrigger() {
-        dismissedCurrentPage = false
-        executeCleanPipeline(automatic = false, triggerReason = "manual_tap")
+        val expected = synchronized(stateLock) {
+            contentVersion.incrementAndGet()
+            dismissedCurrentPage = false
+            pendingChange = null
+            dismissedProbe = null
+            diffEngine.clearPendingProbe()
+            version()
+        }
+        executeCleanPipeline(false, "manual_tap", expected)
     }
 
-    private suspend fun executeCleanPipeline(automatic: Boolean, triggerReason: String) {
-        val taskId = taskSeq.incrementAndGet()
-        val myGen = ++generation
-        activeTaskId = taskId
-        val hadVisibleOverlay = host.isOverlayShowing()
-
-        diagnostics.record(
-            kind = EVT_CLEAN_CAPTURE_START,
-            taskId = taskId,
-            generation = myGen,
-            reason = triggerReason,
-            overlayVisible = hadVisibleOverlay
-        )
-
-        var cleanCommitted = false
-        try {
+    private suspend fun executeCleanPipeline(automatic: Boolean, triggerReason: String, expected: Version) {
+        val taskId = synchronized(stateLock) {
+            if (!validate(expected, "stale_before_clean_capture")) return
+            if (automatic && host.isUserInteractingWithBall()) return
+            val id = taskSeq.incrementAndGet()
             host.setBusy(true)
+            activeTaskId = id
+            record(EVT_CLEAN_CAPTURE_START, expected, triggerReason, id)
+            id
+        }
+        try {
             val cleanFrame = host.captureCleanFrame()
             if (cleanFrame == null) {
-                reportError("截屏失败，请稍后重试", automatic, taskId, myGen)
+                synchronized(stateLock) {
+                    if (validate(expected, "stale_after_clean_capture", taskId)) {
+                        reportError("截屏失败，请稍后重试", automatic, taskId, expected)
+                    }
+                }
                 return
             }
 
             val payload = try {
+                if (!validate(expected, "stale_after_clean_capture", taskId)) return
                 val cleanSample = host.extractSample(cleanFrame)
-                // 在途代际已被更新（例如用户此时点击了关闭或再次手动触发），直接丢弃过期任务
-                if (myGen != generation || dismissedCurrentPage) {
-                    diagnostics.record(
-                        kind = EVT_COMMIT_REJECTED,
-                        taskId = taskId,
-                        generation = myGen,
-                        reason = "stale_after_clean_capture",
-                        overlayVisible = host.isOverlayShowing()
-                    )
-                    return
+                val cleanBounds = host.getContentBounds(cleanFrame)
+                synchronized(stateLock) {
+                    if (!validate(expected, "stale_after_clean_capture", taskId)) return
+                    if (diffEngine.hasBaseline() && host.isOverlayShowing() && diffEngine.probeAgainstBaseline(
+                            cleanSample, cleanBounds, emptyList(), changeThreshold
+                        ).changed
+                    ) {
+                        // A turn during clean capture can be visible here before fast callbacks resume.
+                        host.hideOverlay()
+                        lastCommittedSignature = null
+                        record(EVT_OVERLAY_HIDE, expected, "clean_capture_page_change", taskId, overlayVisible = false)
+                    }
+                    diffEngine.commitBaseline(cleanSample)
+                    pendingChange = null
+                    dismissedProbe = null
                 }
-                diffEngine.commitBaseline(cleanSample)
-                cleanCommitted = true
-                host.runOcrAndTranslate(cleanFrame, taskId, myGen)
+                host.runOcrAndTranslate(cleanFrame, taskId, expected.content)
             } finally {
                 host.recycleFrame(cleanFrame)
             }
 
-            // 过期任务或用户已主动关闭译文，严禁提交结果或重新打开悬浮层！
-            if (myGen != generation || dismissedCurrentPage) {
-                diagnostics.record(
-                    kind = EVT_COMMIT_REJECTED,
-                    taskId = taskId,
-                    generation = myGen,
-                    reason = if (dismissedCurrentPage) "user_dismissed_in_flight" else "stale_generation",
-                    overlayVisible = host.isOverlayShowing()
-                )
-                return
+            // Cache hits and delayed results take the same checked commit path.
+            synchronized(stateLock) {
+                val rejectReason = if (dismissedCurrentPage) "user_dismissed_in_flight" else "stale_generation"
+                if (!validate(expected, rejectReason, taskId)) return
+                commitPayload(payload, automatic, triggerReason, taskId, expected)
             }
-
-            if (payload == null || payload.items.isEmpty()) {
-                if (host.isOverlayShowing()) {
-                    host.hideOverlay()
-                    diagnostics.record(
-                        kind = EVT_OVERLAY_HIDE,
-                        taskId = taskId,
-                        generation = myGen,
-                        reason = "empty_ocr_result",
-                        blockCount = 0,
-                        overlayVisible = false
-                    )
-                }
-                lastCommittedSignature = null
-                lastAutoError = null
-                host.notifyEmpty(automatic)
-                return
-            }
-
-            if (payload.contentSignature == lastCommittedSignature && host.isOverlayShowing()) {
-                diagnostics.record(
-                    kind = EVT_OVERLAY_SKIP_SAME,
-                    taskId = taskId,
-                    generation = myGen,
-                    reason = "identical_result",
-                    blockCount = payload.items.size,
-                    overlayVisible = true
-                )
-                lastAutoError = null
-                return
-            }
-
-            host.showOverlay(payload)
-            lastCommittedSignature = payload.contentSignature
-            lastAutoError = null
-            diagnostics.record(
-                kind = EVT_OVERLAY_SHOW,
-                taskId = taskId,
-                generation = myGen,
-                reason = triggerReason,
-                blockCount = payload.items.size,
-                overlayVisible = true
-            )
         } catch (cancelled: CancellationException) {
-            diagnostics.record(
-                kind = EVT_TASK_CANCELLED,
-                taskId = taskId,
-                generation = myGen,
-                reason = "cancelled",
-                overlayVisible = host.isOverlayShowing()
-            )
+            record(EVT_TASK_CANCELLED, expected, "cancelled", taskId)
             throw cancelled
         } catch (error: Exception) {
-            // 不清零已建立的有效 baseline，防止静置页面因单次异常陷入无限重试闪烁。
-            if (!cleanCommitted && !diffEngine.hasBaseline()) {
-                diffEngine.clearPendingProbe()
+            synchronized(stateLock) {
+                if (validate(expected, "stale_pipeline_failure", taskId)) {
+                    reportError(error.message ?: "识别或翻译失败，请稍后重试", automatic, taskId, expected)
+                }
             }
-            val msg = error.message ?: "识别或翻译失败，请稍后重试"
-            reportError(msg, automatic, taskId, myGen)
         } finally {
-            host.setBusy(false)
+            synchronized(stateLock) {
+                if (activeTaskId == taskId) {
+                    activeTaskId = 0L
+                    host.setBusy(false)
+                }
+            }
         }
     }
 
-    private fun reportError(message: String, automatic: Boolean, taskId: Long, myGen: Long) {
-        diagnostics.record(
-            kind = EVT_PIPELINE_ERROR,
-            taskId = taskId,
-            generation = myGen,
-            reason = if (automatic) "auto_error" else "manual_error",
-            overlayVisible = host.isOverlayShowing()
-        )
-        if (!automatic || lastAutoError != message) {
-            host.notifyError(message, automatic)
+    private fun commitPayload(
+        payload: OverlayRenderPayload<Item>?,
+        automatic: Boolean,
+        triggerReason: String,
+        taskId: Long,
+        expected: Version
+    ) {
+        if (payload == null || payload.items.isEmpty()) {
+            if (host.isOverlayShowing()) {
+                host.hideOverlay()
+                record(EVT_OVERLAY_HIDE, expected, "empty_ocr_result", taskId, blockCount = 0, overlayVisible = false)
+            }
+            lastCommittedSignature = null
+            lastAutoError = null
+            host.notifyEmpty(automatic)
+            return
         }
+
+        if (payload.contentSignature == lastCommittedSignature && host.isOverlayShowing()) {
+            record(EVT_OVERLAY_SKIP_SAME, expected, "identical_result", taskId, blockCount = payload.items.size)
+            lastAutoError = null
+            return
+        }
+
+        host.showOverlay(payload)
+        lastCommittedSignature = payload.contentSignature
+        lastAutoError = null
+        record(EVT_OVERLAY_SHOW, expected, triggerReason, taskId, blockCount = payload.items.size, overlayVisible = true)
+    }
+
+    private fun reportError(message: String, automatic: Boolean, taskId: Long, expected: Version) {
+        record(EVT_PIPELINE_ERROR, expected, if (automatic) "auto_error" else "manual_error", taskId)
+        if (!automatic || lastAutoError != message) host.notifyError(message, automatic)
         if (automatic) lastAutoError = message
     }
 
@@ -473,6 +495,10 @@ class AutoTranslateCoordinator<Frame, Item>(
         const val EVT_USER_DISMISS = "USER_DISMISS"
         const val EVT_TASK_CANCELLED = "TASK_CANCELLED"
         const val EVT_PIPELINE_ERROR = "PIPELINE_ERROR"
+        const val EVT_FAST_CHANGE_DETECTED = "FAST_CHANGE_DETECTED"
+        const val EVT_VERSION_INVALIDATED = "VERSION_INVALIDATED"
+        const val EVT_CLEAR_REQUESTED = "CLEAR_REQUESTED"
+        const val EVT_CLEAR_RENDERED = "CLEAR_RENDERED"
 
         /**
          * 为渲染结果计算单向 SHA-256 指纹（不保存、不打印明文内容）。

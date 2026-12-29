@@ -141,7 +141,9 @@ object TextBlockMerger {
                 box = unit.box,
                 lineCount = unit.lineCount,
                 orientation = orientation,
-                role = RegionRole.SFX_OR_DISPLAY
+                role = RegionRole.SFX_OR_DISPLAY,
+                columnBoxesInOrder = unit.lineBoxes.ifEmpty { listOf(unit.box) },
+                columnTextsInOrder = listOf(unit.rawText.trim()).filter { it.isNotEmpty() }
             )
         }
 
@@ -175,7 +177,9 @@ object TextBlockMerger {
                 orientation = group.orientation,
                 role = group.role,
                 confidence = avgConfidence,
-                sourceLineBoxesInFrame = lineBoxes
+                sourceLineBoxesInFrame = lineBoxes,
+                columnBoxesInOrder = group.columnBoxesInOrder.ifEmpty { lineBoxes },
+                columnTextsInOrder = group.columnTextsInOrder
             )
         }
     }
@@ -439,7 +443,9 @@ object TextBlockMerger {
         val box: PixelBox,
         val lineCount: Int,
         val orientation: TextOrientation,
-        val role: RegionRole
+        val role: RegionRole,
+        val columnBoxesInOrder: List<PixelBox> = emptyList(),
+        val columnTextsInOrder: List<String> = emptyList()
     )
 
     private val structuredUnitOrder = compareBy<StructuredUnit>({ it.box.top }, { it.box.left }, { it.id })
@@ -458,21 +464,28 @@ object TextBlockMerger {
 
         for (block in blocks) {
             val blockConf = block.confidence?.takeIf { it.isFinite() && it > 0f }?.coerceIn(0f, 1f)
-            val validLines = block.lines.mapNotNull { line ->
-                val clipped = line.box.intersect(screen) ?: return@mapNotNull null
-                if (clipped.width < 4 || clipped.height < 6 || line.text.isBlank()) return@mapNotNull null
+            val validLines = block.lines.flatMap { line ->
+                val clipped = line.box.intersect(screen) ?: return@flatMap emptyList()
+                if (clipped.width < 4 || clipped.height < 6 || line.text.isBlank()) return@flatMap emptyList()
                 val elemConf = averageConfidence(line.elements.mapNotNull { it.confidence })
                 val lineConf = line.confidence?.takeIf { it.isFinite() && it > 0f }?.coerceIn(0f, 1f) ?: elemConf
-                StructuredUnit(
-                    inputOrder = 0,
-                    id = 0,
-                    rawText = line.text.trim(),
-                    box = clipped,
-                    polygon = clampPolygon(line.polygon, clipped, screen),
-                    lineCount = 1,
-                    lineBoxes = listOf(clipped),
-                    confidence = lineConf
-                )
+                val splitFromMergedColumns = splitMergedVerticalLineElements(line, clipped, screen, script, lineConf)
+                if (splitFromMergedColumns != null) {
+                    splitFromMergedColumns
+                } else {
+                    listOf(
+                        StructuredUnit(
+                            inputOrder = 0,
+                            id = 0,
+                            rawText = line.text.trim(),
+                            box = clipped,
+                            polygon = clampPolygon(line.polygon, clipped, screen),
+                            lineCount = 1,
+                            lineBoxes = listOf(clipped),
+                            confidence = lineConf
+                        )
+                    )
+                }
             }
 
             if (validLines.isEmpty()) {
@@ -535,6 +548,66 @@ object TextBlockMerger {
             }
         }
         return units
+    }
+
+    /**
+     * 当 ML Kit 将日/中文气泡中相邻的两列（或多列）错误合并进同一个宽 Line 时，
+     * 利用其内部 Element 几何聚类拆分为独立竖列单元，确保后续按气泡内从右到左、列内从上到下排序。
+     */
+    private fun splitMergedVerticalLineElements(
+        line: com.screentrans.app.model.OcrLineInfo,
+        clippedLineBox: PixelBox,
+        screen: PixelBox,
+        script: OcrScript,
+        fallbackConf: Float?
+    ): List<StructuredUnit>? {
+        if (script != OcrScript.JAPANESE && script != OcrScript.CHINESE) return null
+        if (line.elements.size < 2) return null
+        val validElems = line.elements.mapNotNull { elem ->
+            val eBox = elem.box.intersect(screen) ?: return@mapNotNull null
+            if (eBox.width < 3 || eBox.height < 5 || elem.text.isBlank()) return@mapNotNull null
+            elem.copy(box = eBox)
+        }
+        if (validElems.size < 2) return null
+        if (!validElems.any { it.text.codePoints().anyMatch(::isCjk) }) return null
+
+        // 按水平重叠聚类到若干候选竖列（不依赖输入顺序）
+        val sortedByX = validElems.sortedWith(compareByDescending<com.screentrans.app.model.OcrElementInfo> { it.box.centerX }.thenBy { it.box.top })
+        val clusters = mutableListOf<MutableList<com.screentrans.app.model.OcrElementInfo>>()
+        for (elem in sortedByX) {
+            val target = clusters.firstOrNull { cluster ->
+                val clusterBox = cluster.map { it.box }.reduce { acc, b -> acc.union(b) }
+                horizontalOverlap(clusterBox, elem.box) >= 0.40 * minOf(clusterBox.width, elem.box.width)
+            }
+            if (target == null) clusters.add(mutableListOf(elem)) else target.add(elem)
+        }
+        if (clusters.size < 2) return null
+
+        val clusterBoxes = clusters.map { c -> c.map { it.box }.reduce { acc, b -> acc.union(b) } }
+        val verticalClusters = clusterBoxes.count { hasVerticalAspect(it.width, it.height) }
+        val hasStackedVertical = clusters.any { it.size >= 2 && hasVerticalAspect(it.map { e -> e.box }.reduce(PixelBox::union).width, it.map { e -> e.box }.reduce(PixelBox::union).height) }
+        if (verticalClusters < 2 && !(hasStackedVertical && verticalClusters >= 1)) return null
+        // 避免误拆普通横排短词行（横排词行通常整体宽远大于高且各词高度与行高一致、不呈多列竖排）
+        val maxClusterHeight = clusterBoxes.maxOf { it.height }
+        val maxClusterWidth = clusterBoxes.maxOf { it.width }
+        if (clippedLineBox.width > clippedLineBox.height * 2.6 && maxClusterHeight < maxClusterWidth * 1.4) return null
+
+        return clusters.map { cluster ->
+            val ordered = cluster.sortedWith(compareBy<com.screentrans.app.model.OcrElementInfo> { it.box.top }.thenBy { it.box.left })
+            val unionBox = ordered.map { it.box }.reduce { acc, b -> acc.union(b) }
+            val text = joinReadingOrderText(ordered.map { it.text })
+            val conf = averageConfidence(ordered.mapNotNull { it.confidence }) ?: fallbackConf
+            StructuredUnit(
+                inputOrder = 0,
+                id = 0,
+                rawText = text,
+                box = unionBox,
+                polygon = boxToPolygon(unionBox),
+                lineCount = 1,
+                lineBoxes = listOf(unionBox),
+                confidence = conf
+            )
+        }
     }
 
     private fun shouldSplitMultiLineBlock(
@@ -730,7 +803,9 @@ object TextBlockMerger {
                     box = column.box,
                     lineCount = 1,
                     orientation = TextOrientation.VERTICAL,
-                    role = RegionRole.SMALL_NOTE
+                    role = RegionRole.SMALL_NOTE,
+                    columnBoxesInOrder = listOf(column.box),
+                    columnTextsInOrder = listOf(joinReadingOrderText(column.parts.map { it.rawText }))
                 )
             )
         }
@@ -742,7 +817,9 @@ object TextBlockMerger {
                     box = unit.box,
                     lineCount = unit.lineCount,
                     orientation = TextOrientation.HORIZONTAL,
-                    role = RegionRole.SMALL_NOTE
+                    role = RegionRole.SMALL_NOTE,
+                    columnBoxesInOrder = unit.lineBoxes.ifEmpty { listOf(unit.box) },
+                    columnTextsInOrder = listOf(unit.rawText.trim()).filter { it.isNotEmpty() }
                 )
             )
         }
@@ -854,15 +931,50 @@ object TextBlockMerger {
         }
 
         fun toGroup(): StructuredGroup {
-            val orderedParts = columns.flatMap { it.parts }
+            val filteredColumns = filterIsolatedVerticalNoiseColumns(columns)
+            val effectiveColumns = filteredColumns.ifEmpty { columns }
+            val orderedParts = effectiveColumns.flatMap { it.parts }
+            val orderedColBoxes = effectiveColumns.map { it.box }
+            val orderedColTexts = effectiveColumns.map { col ->
+                joinReadingOrderText(col.parts.map { it.rawText })
+            }
+            val effectiveBox = orderedColBoxes.reduce { acc, b -> acc.union(b) }
             return StructuredGroup(
                 firstId = orderedParts.first().id,
                 partsInOrder = orderedParts,
-                box = box,
-                lineCount = columns.size,
+                box = effectiveBox,
+                lineCount = effectiveColumns.size,
                 orientation = TextOrientation.VERTICAL,
-                role = RegionRole.DIALOGUE
+                role = RegionRole.DIALOGUE,
+                columnBoxesInOrder = orderedColBoxes,
+                columnTextsInOrder = orderedColTexts
             )
+        }
+    }
+
+    /**
+     * 基于通用几何与置信度信号过滤紧贴竖排日文边缘的孤立单字符 ASCII/孤立引号噪声（如发光边缘误识出的单个 T/I/`），
+     * 绝不删除正常英文单词（长度 >= 2）、日文假名/汉字或高置信度内容。
+     */
+    private fun filterIsolatedVerticalNoiseColumns(
+        columns: List<StructuredVerticalColumn>
+    ): List<StructuredVerticalColumn> {
+        if (columns.size < 2) return columns
+        val cjkCols = columns.filter { col ->
+            col.parts.any { p -> p.rawText.codePoints().anyMatch(::isCjk) }
+        }
+        if (cjkCols.isEmpty()) return columns
+        val medianCjkHeight = cjkCols.map { it.box.height }.sorted()[cjkCols.size / 2]
+        return columns.filter { col ->
+            val text = joinReadingOrderText(col.parts.map { it.rawText }).trim()
+            if (text.length != 1) return@filter true
+            val ch = text[0]
+            val isStrayAsciiOrQuote = ch in 'A'..'Z' || ch in 'a'..'z' || ch in "'\"`|"
+            if (!isStrayAsciiOrQuote) return@filter true
+            val avgConf = averageConfidence(col.parts.mapNotNull { it.confidence })
+            val tinyRelativeToBubble = col.box.height <= (medianCjkHeight * 0.42).toInt()
+            val lowConf = avgConf != null && avgConf < 0.62f
+            !(tinyRelativeToBubble && (lowConf || col.parts.size == 1))
         }
     }
 
@@ -928,7 +1040,9 @@ object TextBlockMerger {
             box = bounds,
             lineCount = lineCount,
             orientation = TextOrientation.HORIZONTAL,
-            role = RegionRole.DIALOGUE
+            role = RegionRole.DIALOGUE,
+            columnBoxesInOrder = parts.map { it.box },
+            columnTextsInOrder = parts.map { it.rawText.trim() }.filter { it.isNotEmpty() }
         )
     }
 

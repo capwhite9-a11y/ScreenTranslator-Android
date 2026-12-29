@@ -19,7 +19,10 @@ import android.view.Surface
 import android.view.WindowManager
 import com.screentrans.app.model.FrameCaptureMetadata
 import com.screentrans.app.model.PixelBox
+import com.screentrans.app.ocr.GrayscaleSample
+import com.screentrans.app.ocr.sampleLumaGrid
 import java.nio.ByteBuffer
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
@@ -42,6 +45,38 @@ data class CapturedFrame(
     val displayRotationDegrees: Int = 0
 )
 
+data class FastFrameSample(
+    val frameId: Long,
+    val capturedNanos: Long,
+    val sample: GrayscaleSample,
+    val frameWidth: Int,
+    val frameHeight: Int,
+    val displayRotationDegrees: Int
+)
+
+internal fun sampleRgbaPlane(
+    buffer: ByteBuffer,
+    width: Int,
+    height: Int,
+    pixelStride: Int,
+    rowStride: Int
+): GrayscaleSample? {
+    if (width <= 0 || height <= 0 || pixelStride < 4) return null
+    // Validate in Long before using Int offsets. The final row may have no padding.
+    val visibleBytes = (width - 1L) * pixelStride + 4L
+    if (rowStride < visibleBytes || (height - 1L) * rowStride + visibleBytes > buffer.remaining()) {
+        return null
+    }
+    val start = buffer.position()
+    return sampleLumaGrid(width, height) { x, y ->
+        val offset = start + y * rowStride + x * pixelStride
+        val red = buffer.get(offset).toInt() and 255
+        val green = buffer.get(offset + 1).toInt() and 255
+        val blue = buffer.get(offset + 2).toInt() and 255
+        (77 * red + 150 * green + 29 * blue + 128) shr 8
+    }
+}
+
 /** One consent token owns one projection and at most one virtual display. */
 class ScreenCaptureManager(
     private val context: Context,
@@ -59,6 +94,18 @@ class ScreenCaptureManager(
     private val stopped = CompletableDeferred<Unit>()
     private val captureLock = Mutex()
     private val frameIdSeq = AtomicLong(0L)
+    private val cleanCapturePaused = AtomicBoolean(false)
+
+    private class FastSubscription(
+        val intervalNanos: Long,
+        val listener: (FastFrameSample) -> Unit
+    ) {
+        // Only accessed on the capture thread.
+        var lastSampleNanos: Long? = null
+    }
+
+    @Volatile
+    private var fastSubscription: FastSubscription? = null
 
     private data class Geometry(val size: Size, val rotation: Int, val densityDpi: Int)
 
@@ -107,6 +154,30 @@ class ScreenCaptureManager(
     }
 
     internal suspend fun awaitStop() = stopped.await()
+
+    /** Callbacks run on the capture thread. Only the small luma grid leaves this thread. */
+    fun setFastFrameListener(minIntervalMs: Long = 65L, listener: ((FastFrameSample) -> Unit)?) {
+        fastSubscription = listener?.let {
+            FastSubscription(TimeUnit.MILLISECONDS.toNanos(minIntervalMs.coerceAtLeast(0L)), it)
+        }
+    }
+
+    fun setCleanCapturePaused(paused: Boolean) {
+        cleanCapturePaused.set(paused)
+    }
+
+    fun warmUpReader() {
+        handler.post {
+            if (released.get()) return@post
+            try {
+                val screen = screenGeometry()
+                val size = reportedContent?.takeIf { it.first == screen }?.second ?: screen.size
+                ensureReader(screen.copy(size = size))
+            } catch (_: RuntimeException) {
+                // A subsequent explicit capture can retry if the projection is still usable.
+            }
+        }
+    }
 
     suspend fun captureOnce(): Bitmap? = captureFrame(waitForFreshFrame = true)
 
@@ -206,7 +277,8 @@ class ScreenCaptureManager(
             next.setOnImageAvailableListener({ source ->
                 if (source !== reader || released.get()) return@setOnImageAvailableListener
                 try {
-                    if (cacheLatest(source) && pending != null) finishFromLatest()
+                    if (!cacheLatest(source)) return@setOnImageAvailableListener
+                    if (pending != null) finishFromLatest() else dispatchFastSample()
                 } catch (_: RuntimeException) {
                     finish(null)
                 }
@@ -246,6 +318,27 @@ class ScreenCaptureManager(
         clearLatest()
         latestImage = image
         return true
+    }
+
+    private fun dispatchFastSample() {
+        val subscription = fastSubscription ?: return
+        if (cleanCapturePaused.get()) return
+        val capturedNanos = System.nanoTime()
+        val last = subscription.lastSampleNanos
+        if (last != null && capturedNanos - last < subscription.intervalNanos) return
+        val image = latestImage ?: return
+        val geometry = readerGeometry ?: return
+        val plane = image.planes.firstOrNull() ?: return
+        val sample = sampleRgbaPlane(
+            plane.buffer, image.width, image.height, plane.pixelStride, plane.rowStride
+        ) ?: return
+        if (released.get() || cleanCapturePaused.get() || fastSubscription !== subscription) return
+        subscription.lastSampleNanos = capturedNanos
+        val frame = FastFrameSample(
+            frameIdSeq.incrementAndGet(), capturedNanos, sample, image.width, image.height,
+            surfaceRotationToDegrees(geometry.rotation)
+        )
+        runCatching { subscription.listener(frame) }
     }
 
     private fun clearLatest() {
@@ -387,6 +480,7 @@ class ScreenCaptureManager(
 
     fun release() {
         if (!released.compareAndSet(false, true)) return
+        fastSubscription = null
         handler.post {
             finish(null)
             runCatching { display?.release() }

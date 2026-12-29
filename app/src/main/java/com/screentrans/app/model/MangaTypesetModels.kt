@@ -46,11 +46,30 @@ enum class RegionRole {
  * 单个文本区域的嵌字处理状态
  */
 enum class RegionStatus(val label: String) {
-    TYPESET_READY("已原位嵌字"),
+    /** 已提交补丁与中文绘制（不代表擦除质量已外部目视验净） */
+    TYPESET_READY("已提交原位嵌字"),
     FALLBACK_UNRELIABLE_BUBBLE("保留原文（气泡边界不可靠）"),
     FALLBACK_COMPLEX_BG("保留原文（复杂背景/线稿保护）"),
     FALLBACK_TEXT_OVERFLOW("保留原文（气泡空间不足，见全文）"),
     FALLBACK_TRANSLATION_FAILED("保留原文（翻译失败）")
+}
+
+/**
+ * 调试构建同帧分层预览阶段：
+ * 原图 ROI -> 字形遮罩 -> 仅擦字（不画中文）-> 最终嵌字。
+ */
+enum class DebugPreviewStage(val displayName: String) {
+    FINAL_TYPESET("最终嵌字"),
+    ORIGINAL_ROI("原图ROI"),
+    GLYPH_MASK("字形遮罩"),
+    ERASE_ONLY("仅擦字");
+
+    fun next(): DebugPreviewStage = when (this) {
+        FINAL_TYPESET -> ORIGINAL_ROI
+        ORIGINAL_ROI -> GLYPH_MASK
+        GLYPH_MASK -> ERASE_ONLY
+        ERASE_ONLY -> FINAL_TYPESET
+    }
 }
 
 /**
@@ -249,6 +268,12 @@ data class TextRegion(
     val role: RegionRole = RegionRole.DIALOGUE,
     val confidence: Float? = null,
     val sourceLineBoxesInFrame: List<PixelBox> = listOf(sourceBoundsInFrame),
+    /** 气泡内按最终阅读顺序排列的逐列/逐行外接框（竖排从右到左，横排从上到下） */
+    val columnBoxesInOrder: List<PixelBox> = sourceLineBoxesInFrame,
+    /** 与 [columnBoxesInOrder] 一一对应的逐列/逐行原始 OCR 文本（仅供调试页与诊断核对） */
+    val columnTextsInOrder: List<String> = emptyList(),
+    val reOcrAttempted: Boolean = false,
+    val reOcrImproved: Boolean = false,
     val bubbleBoundsInFrame: PixelBox? = null,
     val bubbleMask: Mask2D? = null,
     val glyphMask: Mask2D? = null,
@@ -286,7 +311,14 @@ data class InPlaceRenderItem(
     val textColor: Int,
     val lines: List<TypesetLine>,
     /** 调试模式绘制实际字形遮罩轮廓用 */
-    val debugGlyphMaskBoundsInScreen: PixelBox? = null
+    val debugGlyphMaskBoundsInScreen: PixelBox? = null,
+    /** 按最终阅读顺序映射至物理屏幕坐标系的逐列/逐行外接框（调试绘制列编号与排序箭头用） */
+    val screenColumnBoxesInOrder: List<PixelBox> = emptyList(),
+    /** 调试模式同帧分层预览：原图 ROI 屏幕框与像素（仅 debugEnabled=true 时填充） */
+    val debugOriginalRoiScreenBox: PixelBox? = null,
+    val debugOriginalRoiArgb: ArgbImage? = null,
+    /** 调试模式同帧分层预览：字形遮罩可视像素图（与 patchScreenBox 或 debugGlyphMaskBoundsInScreen 对齐，仅 debugEnabled=true 时填充） */
+    val debugGlyphMaskArgb: ArgbImage? = null
 )
 
 /**
@@ -299,7 +331,8 @@ data class InPlaceRenderFrame(
     val displayMode: DisplayMode,
     val debugEnabled: Boolean,
     val items: List<InPlaceRenderItem>,
-    val compatBlocks: List<TranslatedOverlayBlock>
+    val compatBlocks: List<TranslatedOverlayBlock>,
+    val debugPreviewStage: DebugPreviewStage = DebugPreviewStage.FINAL_TYPESET
 )
 
 fun boxToPolygon(box: PixelBox): List<Point2i> = listOf(

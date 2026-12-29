@@ -1,7 +1,9 @@
 package com.screentrans.app.ocr
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Point
+import android.graphics.Rect
 import com.google.android.gms.tasks.Task
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
@@ -40,11 +42,13 @@ class MlKitOcrEngine : OcrEngine {
         private const val MAX_REOCR_REGIONS = 3
         private const val REOCR_PADDING_PX = 6
         private const val REOCR_SCALE = 2
-        private const val REOCR_SMALL_EDGE_PX = 20
-        private const val REOCR_LOW_CONFIDENCE = 0.65f
+        private const val REOCR_SMALL_EDGE_PX = 24
+        private const val REOCR_LOW_CONFIDENCE = 0.72f
         private const val REOCR_MIN_AREA_PX = 36L
-        private const val REOCR_MAX_AREA_PX = 120_000L
-        private const val REOCR_MAX_SIDE_PX = 900
+        private const val REOCR_MAX_AREA_PX = 180_000L
+        private const val REOCR_MAX_SIDE_PX = 960
+        private const val REOCR_MAX_SCALED_SIDE_PX = 1280
+        private const val REOCR_BORDER_PAD_PX = 10
     }
 
     private val recognizers = EnumMap<OcrScript, TextRecognizer>(OcrScript::class.java)
@@ -102,11 +106,11 @@ class MlKitOcrEngine : OcrEngine {
             val extractedBlocks = extractStructuredBlocks(visionText, script).toMutableList()
             if (extractedBlocks.isEmpty()) return@withReadablePixels emptyList()
 
-            refineSmallOrLowConfidenceLines(image, extractedBlocks, script)
+            val lineReOcrCount = refineSmallOrLowConfidenceLines(image, extractedBlocks, script)
             ensureActive()
 
             val argbImage = ArgbImage.fromAndroidBitmap(image)
-            val grouped = TextBlockMerger.groupStructuredBlocks(
+            val initialGrouped = TextBlockMerger.groupStructuredBlocks(
                 blocks = extractedBlocks,
                 frameId = meta.frameId,
                 screenWidth = image.width,
@@ -114,6 +118,19 @@ class MlKitOcrEngine : OcrEngine {
                 script = script,
                 image = argbImage
             )
+            val remainingBudget = (MAX_REOCR_REGIONS - lineReOcrCount).coerceAtLeast(0)
+            val grouped = if (remainingBudget > 0 && initialGrouped.isNotEmpty()) {
+                refineSuspectClusters(
+                    image = image,
+                    argbImage = argbImage,
+                    regions = initialGrouped,
+                    meta = meta,
+                    script = script,
+                    budget = remainingBudget
+                )
+            } else {
+                initialGrouped
+            }
 
             grouped.map { region ->
                 ensureActive()
@@ -214,7 +231,7 @@ class MlKitOcrEngine : OcrEngine {
         image: Bitmap,
         blocks: MutableList<OcrBlockInfo>,
         script: OcrScript
-    ) {
+    ): Int {
         val candidates = mutableListOf<ReOcrCandidate>()
         for (blockIndex in blocks.indices) {
             val block = blocks[blockIndex]
@@ -229,15 +246,17 @@ class MlKitOcrEngine : OcrEngine {
                 candidates.add(ReOcrCandidate(blockIndex, -1, block.box, block.text, block.confidence))
             }
         }
-        if (candidates.isEmpty()) return
+        if (candidates.isEmpty()) return 0
 
         val selected = candidates.sortedWith(
             compareBy<ReOcrCandidate> { it.confidence ?: 1f }
                 .thenBy { minOf(it.box.width, it.box.height) }
         ).take(MAX_REOCR_REGIONS)
 
+        var executed = 0
         for (candidate in selected) {
             currentCoroutineContext().ensureActive()
+            executed++
             val cropLeft = (candidate.box.left - REOCR_PADDING_PX).coerceAtLeast(0)
             val cropTop = (candidate.box.top - REOCR_PADDING_PX).coerceAtLeast(0)
             val cropRight = (candidate.box.right + REOCR_PADDING_PX).coerceAtMost(image.width)
@@ -288,6 +307,224 @@ class MlKitOcrEngine : OcrEngine {
                 }
             }
         }
+        return executed
+    }
+
+    /**
+     * 可疑文字簇（低置信度、窄列、稀疏残字或边缘截断）局部扩框 2× 放大复识：
+     * - 扩框严格裁切避免侵入相邻气泡；
+     * - 添加中性底色留白边界减少边缘首尾假名漏字；
+     * - 受总预算限制并响应协程取消，绝不阻塞 P0-A 快速清层路径。
+     */
+    private suspend fun refineSuspectClusters(
+        image: Bitmap,
+        argbImage: ArgbImage,
+        regions: List<TextRegion>,
+        meta: FrameCaptureMetadata,
+        script: OcrScript,
+        budget: Int
+    ): List<TextRegion> {
+        val suspectIndices = regions.indices.filter { idx ->
+            isSuspectCluster(regions[idx])
+        }.sortedWith(
+            compareBy<Int> { regions[it].confidence ?: 0.85f }
+                .thenBy { regions[it].mergedSourceText.count { ch -> !ch.isWhitespace() } }
+        ).take(budget)
+        if (suspectIndices.isEmpty()) return regions
+
+        val mutable = regions.toMutableList()
+        for (idx in suspectIndices) {
+            currentCoroutineContext().ensureActive()
+            val region = mutable[idx]
+            val neighbors = mutable.filterIndexed { i, _ -> i != idx }.map { it.sourceBoundsInFrame }
+            val cropBox = computeSafeClusterCrop(region, neighbors, image.width, image.height) ?: continue
+            val (bgColor, _) = BackgroundColorSampler.sampleColors(image, region.sourceBoundsInFrame.toAndroidRect())
+
+            var cropped: Bitmap? = null
+            var scaled: Bitmap? = null
+            var padded: Bitmap? = null
+            try {
+                cropped = Bitmap.createBitmap(image, cropBox.left, cropBox.top, cropBox.width, cropBox.height)
+                val targetW = (cropBox.width * REOCR_SCALE).coerceAtMost(REOCR_MAX_SCALED_SIDE_PX)
+                val targetH = (cropBox.height * REOCR_SCALE).coerceAtMost(REOCR_MAX_SCALED_SIDE_PX)
+                val scaleX = targetW.toFloat() / cropBox.width.toFloat()
+                val scaleY = targetH.toFloat() / cropBox.height.toFloat()
+                scaled = Bitmap.createScaledBitmap(cropped, targetW, targetH, true)
+
+                val pad = REOCR_BORDER_PAD_PX
+                padded = Bitmap.createBitmap(targetW + pad * 2, targetH + pad * 2, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(padded)
+                canvas.drawColor(bgColor or 0xFF000000.toInt())
+                canvas.drawBitmap(scaled, null, Rect(pad, pad, pad + targetW, pad + targetH), null)
+
+                val reOcrVision = process(padded, script).awaitText()
+                currentCoroutineContext().ensureActive()
+                val mappedBlocks = mapCropBlocksToFrame(
+                    blocks = extractStructuredBlocks(reOcrVision, script),
+                    cropBox = cropBox,
+                    padPx = pad,
+                    scaleX = scaleX,
+                    scaleY = scaleY,
+                    frameWidth = image.width,
+                    frameHeight = image.height
+                )
+                if (mappedBlocks.isEmpty()) {
+                    mutable[idx] = region.copy(reOcrAttempted = true, reOcrImproved = false)
+                    continue
+                }
+                val reGrouped = TextBlockMerger.groupStructuredBlocks(
+                    blocks = mappedBlocks,
+                    frameId = meta.frameId,
+                    screenWidth = image.width,
+                    screenHeight = image.height,
+                    script = script,
+                    image = argbImage
+                )
+                val best = reGrouped.maxByOrNull { clusterQualityScore(it) }
+                if (best != null && isBetterCluster(region, best)) {
+                    mutable[idx] = region.copy(
+                        rawOcrText = best.rawOcrText,
+                        mergedSourceText = best.mergedSourceText,
+                        sourceBoundsInFrame = best.sourceBoundsInFrame,
+                        sourcePolygonInFrame = best.sourcePolygonInFrame,
+                        orientation = best.orientation,
+                        confidence = best.confidence ?: region.confidence,
+                        sourceLineBoxesInFrame = best.sourceLineBoxesInFrame,
+                        columnBoxesInOrder = best.columnBoxesInOrder,
+                        columnTextsInOrder = best.columnTextsInOrder,
+                        reOcrAttempted = true,
+                        reOcrImproved = true
+                    )
+                } else {
+                    mutable[idx] = region.copy(reOcrAttempted = true, reOcrImproved = false)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                mutable[idx] = region.copy(reOcrAttempted = true, reOcrImproved = false)
+            } finally {
+                if (padded != null && !padded.isRecycled) padded.recycle()
+                if (scaled != null && scaled !== cropped && !scaled.isRecycled) scaled.recycle()
+                if (cropped != null && !cropped.isRecycled) cropped.recycle()
+            }
+        }
+        return mutable
+    }
+
+    private fun isSuspectCluster(region: TextRegion): Boolean {
+        val box = region.sourceBoundsInFrame
+        if (box.isEmpty) return false
+        val area = box.width.toLong() * box.height.toLong()
+        if (area !in REOCR_MIN_AREA_PX..REOCR_MAX_AREA_PX) return false
+        if (maxOf(box.width, box.height) > REOCR_MAX_SIDE_PX) return false
+        if (region.confidence != null && region.confidence < REOCR_LOW_CONFIDENCE) return true
+        val minColDim = region.columnBoxesInOrder.minOfOrNull { minOf(it.width, it.height) }
+            ?: minOf(box.width, box.height)
+        if (minColDim < REOCR_SMALL_EDGE_PX) return true
+        val textLen = region.mergedSourceText.count { !it.isWhitespace() }
+        if (region.orientation == TextOrientation.VERTICAL && textLen <= 4 && box.height >= 120) return true
+        return false
+    }
+
+    private fun computeSafeClusterCrop(
+        region: TextRegion,
+        neighbors: List<PixelBox>,
+        frameWidth: Int,
+        frameHeight: Int
+    ): PixelBox? {
+        val b = region.sourceBoundsInFrame
+        val avgColW = region.columnBoxesInOrder.map { it.width }.average().takeIf { !it.isNaN() }
+            ?: b.width.toDouble()
+        val padX = (avgColW * 0.32).toInt().coerceIn(10, 32)
+        val padY = (avgColW * 0.22).toInt().coerceIn(8, 24)
+        var left = (b.left - padX).coerceAtLeast(0)
+        var top = (b.top - padY).coerceAtLeast(0)
+        var right = (b.right + padX).coerceAtMost(frameWidth)
+        var bottom = (b.bottom + padY).coerceAtMost(frameHeight)
+
+        // 防止扩框带入相邻气泡文字
+        for (nb in neighbors) {
+            val vOverlap = minOf(bottom, nb.bottom) - maxOf(top, nb.top)
+            if (vOverlap > 0) {
+                if (nb.right <= b.left && nb.right > left) {
+                    left = maxOf(left, (nb.right + 2).coerceAtMost(b.left))
+                }
+                if (nb.left >= b.right && nb.left < right) {
+                    right = minOf(right, (nb.left - 2).coerceAtLeast(b.right))
+                }
+            }
+            val hOverlap = minOf(right, nb.right) - maxOf(left, nb.left)
+            if (hOverlap > 0) {
+                if (nb.bottom <= b.top && nb.bottom > top) {
+                    top = maxOf(top, (nb.bottom + 2).coerceAtMost(b.top))
+                }
+                if (nb.top >= b.bottom && nb.top < bottom) {
+                    bottom = minOf(bottom, (nb.top - 2).coerceAtLeast(b.bottom))
+                }
+            }
+        }
+        return if (right - left >= 8 && bottom - top >= 8) PixelBox(left, top, right, bottom) else null
+    }
+
+    private fun mapCropBlocksToFrame(
+        blocks: List<OcrBlockInfo>,
+        cropBox: PixelBox,
+        padPx: Int,
+        scaleX: Float,
+        scaleY: Float,
+        frameWidth: Int,
+        frameHeight: Int
+    ): List<OcrBlockInfo> {
+        fun mapX(x: Int): Int = (cropBox.left + ((x - padPx) / scaleX)).toInt().coerceIn(0, frameWidth)
+        fun mapY(y: Int): Int = (cropBox.top + ((y - padPx) / scaleY)).toInt().coerceIn(0, frameHeight)
+        fun mapBox(box: PixelBox): PixelBox? {
+            val l = mapX(box.left)
+            val t = mapY(box.top)
+            val r = mapX(box.right)
+            val b = mapY(box.bottom)
+            return if (r > l && b > t) PixelBox(l, t, r, b) else null
+        }
+        fun mapPoly(poly: List<Point2i>, fallback: PixelBox): List<Point2i> =
+            if (poly.size < 3) boxToPolygon(fallback) else poly.map { Point2i(mapX(it.x), mapY(it.y)) }
+
+        return blocks.mapNotNull { block ->
+            val mappedBox = mapBox(block.box) ?: return@mapNotNull null
+            val mappedLines = block.lines.mapNotNull { line ->
+                val lBox = mapBox(line.box) ?: return@mapNotNull null
+                val lElems = line.elements.mapNotNull { elem ->
+                    val eBox = mapBox(elem.box) ?: return@mapNotNull null
+                    elem.copy(box = eBox, polygon = mapPoly(elem.polygon, eBox))
+                }
+                line.copy(box = lBox, polygon = mapPoly(line.polygon, lBox), elements = lElems)
+            }
+            block.copy(
+                box = mappedBox,
+                polygon = mapPoly(block.polygon, mappedBox),
+                lines = mappedLines
+            )
+        }
+    }
+
+    private fun clusterQualityScore(region: TextRegion): Double {
+        val text = region.mergedSourceText.trim()
+        val cjkCount = text.codePoints().filter { isCjkChar(it) }.count().toDouble()
+        val nonWsCount = text.count { !it.isWhitespace() }.toDouble()
+        val conf = (region.confidence ?: 0.7f).toDouble()
+        return cjkCount * 1.4 + nonWsCount * 0.6 + conf * 4.0
+    }
+
+    private fun isBetterCluster(original: TextRegion, candidate: TextRegion): Boolean {
+        val origText = original.mergedSourceText.trim()
+        val candText = candidate.mergedSourceText.trim()
+        if (candText.isEmpty() || candText == origText) return false
+        val origLen = origText.count { !it.isWhitespace() }
+        val candLen = candText.count { !it.isWhitespace() }
+        if (candLen == 0) return false
+        if (origLen > 0 && candLen > maxOf(origLen * 3, origLen + 14)) return false
+        val steepDrop = original.confidence != null && candidate.confidence != null &&
+            candidate.confidence + 0.18f < original.confidence
+        if (steepDrop) return false
+        return clusterQualityScore(candidate) > clusterQualityScore(original) + 0.5
     }
 
     private fun qualifiesForReOcr(box: PixelBox, confidence: Float?, text: String): Boolean {

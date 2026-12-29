@@ -15,7 +15,10 @@ import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.IBinder
 import android.provider.Settings
+import android.view.Choreographer
 import android.view.Display
+import android.view.Surface
+import android.view.ViewTreeObserver
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Toast
@@ -25,9 +28,12 @@ import androidx.core.content.IntentCompat
 import com.screentrans.app.MainActivity
 import com.screentrans.app.R
 import com.screentrans.app.capture.CapturedFrame
+import com.screentrans.app.capture.FastFrameSample
 import com.screentrans.app.capture.ScreenCaptureManager
 import com.screentrans.app.inpaint.MangaInPlaceEngine
+import com.screentrans.app.model.DebugPreviewStage
 import com.screentrans.app.model.DisplayMode
+import com.screentrans.app.model.FrameCaptureMetadata
 import com.screentrans.app.model.InPlaceRenderFrame
 import com.screentrans.app.model.LangCode
 import com.screentrans.app.model.OcrScript
@@ -42,6 +48,9 @@ import com.screentrans.app.overlay.FloatingBallView
 import com.screentrans.app.overlay.TranslationOverlayView
 import com.screentrans.app.translator.TranslationException
 import com.screentrans.app.translator.TranslatorRegistry
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
@@ -102,11 +111,31 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     private lateinit var windows: WindowManager
     private lateinit var overlay: TranslationOverlayView
     private lateinit var ball: FloatingBallView
+    private data class ProbeGeometry(
+        val screenBounds: PixelBox,
+        val safeScreenBounds: PixelBox,
+        val excludedOverlayBoxes: List<PixelBox>
+    )
+
+    private data class PendingFastProbe(val frame: FastFrameSample, val geometry: ProbeGeometry)
+
+    @Volatile
+    private var cachedProbeGeometry: ProbeGeometry? = null
+    private val pendingFastProbe = AtomicReference<PendingFastProbe?>(null)
+    private val fastProbePosted = AtomicBoolean(false)
+    private val ballGeometryListener = ViewTreeObserver.OnPreDrawListener {
+        refreshProbeExclusions()
+        true
+    }
+    private var lastDisplayRotation = -1
+    private var acceptFastSamplesAfterNanos = 0L
+    private var cleanCaptureInProgress = false
     private var session = TranslatorSessionConfig()
     private var lastRenderFrame: InPlaceRenderFrame? = null
-    private var lastCapturedMeta: com.screentrans.app.model.FrameCaptureMetadata? = null
+    private var lastCapturedMeta: FrameCaptureMetadata? = null
     private var autoJob: Job? = null
     private var frameJob: Job? = null
+    private var slowSettleJob: Job? = null
     private var restoreOverlayAfterCapture = false
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -133,9 +162,8 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (!_isRunning.value) return
-        lastRenderFrame = null
-        coordinator.onEnvironmentChanged("configuration_changed")
-        frameJob?.cancel()
+        val rotation = displayRotationDegrees()
+        invalidateGeometry(if (rotation != lastDisplayRotation) "display_rotation_changed" else "configuration_changed", rotation)
     }
 
     private fun startSession(intent: Intent) {
@@ -162,7 +190,9 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
             context = context,
             onDismiss = ::dismissOverlay,
             onToggleDisplayMode = ::onOverlayToggleDisplayMode,
-            onToggleDebug = ::onOverlayToggleDebug
+            onToggleDebug = ::onOverlayToggleDebug,
+            onCycleDebugStage = ::onCycleDebugStage,
+            diagnosticsSummaryProvider = ::fastClearDiagnosticsSummary
         )
         overlay.attachToWindow(windows)
         ball = FloatingBallView(
@@ -174,6 +204,10 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
             onCloseRequest = ::stopSession
         )
         ball.attachToWindow(windows)
+        ball.viewTreeObserver.addOnPreDrawListener(ballGeometryListener)
+        overlay.onOccupiedScreenBoxesChanged = ::refreshProbeExclusions
+        lastDisplayRotation = displayRotationDegrees()
+        refreshProbeGeometry()
         updateSession(readSession(intent))
         _isRunning.value = true
         scope.launch {
@@ -252,6 +286,9 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         } else if (presentationChanged) {
             refreshDisplayedFramePresentation()
         }
+        if (previous.autoTranslateEnabled != next.autoTranslateEnabled) {
+            setFastSampling(next.autoTranslateEnabled)
+        }
         if (previous.autoTranslateEnabled != next.autoTranslateEnabled ||
             previous.autoIntervalMillis != next.autoIntervalMillis
         ) {
@@ -274,16 +311,121 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         refreshDisplayedFramePresentation()
     }
 
+    private fun onCycleDebugStage() {
+        val frame = lastRenderFrame ?: return
+        if (!frame.debugEnabled) return
+        updateDisplayedFrame(frame.copy(debugPreviewStage = frame.debugPreviewStage.next()))
+    }
+
     private fun refreshDisplayedFramePresentation() {
         val current = lastRenderFrame ?: return
-        val updated = current.copy(
+        val enableDebug = session.debugOverlayEnabled
+        updateDisplayedFrame(current.copy(
             displayMode = session.displayMode,
-            debugEnabled = session.debugOverlayEnabled
-        )
-        lastRenderFrame = updated
-        if (::overlay.isInitialized && overlay.isShowingOverlay()) {
-            overlay.showInPlaceFrame(updated)
+            debugEnabled = enableDebug,
+            debugPreviewStage = if (enableDebug) current.debugPreviewStage else DebugPreviewStage.FINAL_TYPESET
+        ))
+        if (enableDebug && !current.debugEnabled && current.items.any { it.debugOriginalRoiArgb == null }) {
+            requestManualFrame()
         }
+    }
+
+    private fun updateDisplayedFrame(frame: InPlaceRenderFrame) {
+        lastRenderFrame = frame
+        if (overlay.isShowingOverlay() || restoreOverlayAfterCapture) {
+            overlay.showInPlaceFrame(frame, visibleForCapture = !cleanCaptureInProgress)
+        }
+    }
+
+    private fun setFastSampling(enabled: Boolean) {
+        acceptFastSamplesAfterNanos = System.nanoTime()
+        pendingFastProbe.set(null)
+        if (!enabled) {
+            capture.setFastFrameListener(listener = null)
+            slowSettleJob?.cancel()
+            return
+        }
+        refreshProbeGeometry()
+        capture.warmUpReader()
+        capture.setFastFrameListener(minIntervalMs = 65L) { fast ->
+            val geometry = cachedProbeGeometry ?: return@setFastFrameListener
+            pendingFastProbe.set(PendingFastProbe(fast, geometry))
+            postLatestFastProbe()
+        }
+    }
+
+    private fun postLatestFastProbe() {
+        if (!fastProbePosted.compareAndSet(false, true)) return
+        scope.launch(Dispatchers.Main.immediate) {
+            try {
+                pendingFastProbe.getAndSet(null)?.let(::handleFastProbe)
+            } finally {
+                fastProbePosted.set(false)
+                if (pendingFastProbe.get() != null) postLatestFastProbe()
+            }
+        }
+    }
+
+    private fun handleFastProbe(probe: PendingFastProbe) {
+        val fast = probe.frame
+        // All View state and coordinator host callbacks are confined to the main thread.
+        if (!session.autoTranslateEnabled || cleanCaptureInProgress || ball.interacting ||
+            fast.capturedNanos < acceptFastSamplesAfterNanos
+        ) return
+        val rotation = displayRotationDegrees()
+        if (rotation != lastDisplayRotation) {
+            invalidateGeometry("display_rotation_changed", rotation)
+            return
+        }
+        if (fast.displayRotationDegrees != rotation || fast.frameWidth <= 0 || fast.frameHeight <= 0) return
+        val frameBounds = PixelBox(0, 0, fast.frameWidth, fast.frameHeight)
+        val geometry = probe.geometry
+        val source = geometry.screenBounds
+        if (source.isEmpty) return
+        val sx = frameBounds.width.toDouble() / source.width
+        val sy = frameBounds.height.toDouble() / source.height
+        fun map(box: PixelBox) = PixelBox(
+            ((box.left - source.left) * sx).roundToInt(),
+            ((box.top - source.top) * sy).roundToInt(),
+            ((box.right - source.left) * sx).roundToInt(),
+            ((box.bottom - source.top) * sy).roundToInt()
+        ).intersect(frameBounds)
+        val contentBounds = map(geometry.safeScreenBounds) ?: frameBounds
+        val excluded = geometry.excludedOverlayBoxes.mapNotNull(::map)
+        if (coordinator.onFastProbeSample(fast.sample, contentBounds, excluded, fast.frameId, fast.capturedNanos)) {
+            frameJob?.cancel()
+            slowSettleJob?.cancel()
+            val contentVersion = coordinator.currentContentVersion()
+            val settle = scope.launch(start = CoroutineStart.LAZY) {
+                pipelineLock.withLock { coordinator.onFastChangeSettleAndTranslate(contentVersion) }
+            }
+            slowSettleJob = settle
+            frameJob = settle
+            settle.start()
+        }
+    }
+
+    private fun invalidateGeometry(reason: String, rotation: Int) {
+        lastDisplayRotation = rotation
+        acceptFastSamplesAfterNanos = System.nanoTime()
+        pendingFastProbe.set(null)
+        lastCapturedMeta = null
+        coordinator.onEnvironmentChanged(reason)
+        frameJob?.cancel()
+        refreshProbeGeometry()
+        if (session.autoTranslateEnabled) capture.warmUpReader()
+    }
+
+    private fun fastClearDiagnosticsSummary(): String {
+        val requested = AutoTranslateCoordinator.EVT_CLEAR_REQUESTED
+        val detect = diagnostics.computeStageLatencyMs(AutoTranslateCoordinator.EVT_FAST_CHANGE_DETECTED, requested)
+        val render = diagnostics.computeStageLatencyMs(requested, AutoTranslateCoordinator.EVT_CLEAR_RENDERED)
+        return String.format(Locale.US,
+            "P0-A 检测→请求 中位/最大 %.1f/%.1f ms (n=%d) · 请求→清除 %.1f/%.1f ms (n=%d)",
+            detect.medianMs, detect.maxMs, detect.sampleCount,
+            render.medianMs, render.maxMs, render.sampleCount
+        )
+
     }
 
     private fun scheduleAuto() {
@@ -333,17 +475,23 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     override fun isOverlayShowing(): Boolean = overlay.isShowingOverlay()
 
     @Suppress("DEPRECATION")
-    private fun computeSafeScreenBounds(): PixelBox {
-        val screenWidth: Int
-        val screenHeight: Int
+    private fun displayRotationDegrees(): Int = when (windows.defaultDisplay.rotation) {
+        Surface.ROTATION_90 -> 90
+        Surface.ROTATION_180 -> 180
+        Surface.ROTATION_270 -> 270
+        else -> 0
+    }
+
+    @Suppress("DEPRECATION")
+    private fun refreshProbeGeometry() {
+        val screen: PixelBox
         var left: Int
         var top: Int
         var right: Int
         var bottom: Int
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val metrics = windows.maximumWindowMetrics
-            screenWidth = metrics.bounds.width()
-            screenHeight = metrics.bounds.height()
+            screen = PixelBox.fromAndroidRect(metrics.bounds)
             val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
                 WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars() or
                     WindowInsets.Type.displayCutout()
@@ -355,8 +503,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         } else {
             val size = Point()
             windows.defaultDisplay.getRealSize(size)
-            screenWidth = size.x
-            screenHeight = size.y
+            screen = PixelBox(0, 0, size.x, size.y)
             val insets = ball.rootWindowInsets
             left = insets?.stableInsetLeft ?: 0
             right = insets?.stableInsetRight ?: 0
@@ -375,15 +522,25 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
                 }
             }
         }
-        if (screenWidth <= 0 || screenHeight <= 0) return PixelBox(0, 0, 0, 0)
-        left = left.coerceIn(0, screenWidth - 1)
-        top = top.coerceIn(0, screenHeight - 1)
-        return PixelBox(
-            left = left,
-            top = top,
-            right = (screenWidth - right).coerceIn(left + 1, screenWidth),
-            bottom = (screenHeight - bottom).coerceIn(top + 1, screenHeight)
+        val safe = PixelBox(screen.left + left, screen.top + top, screen.right - right, screen.bottom - bottom)
+        cachedProbeGeometry = ProbeGeometry(
+            screenBounds = screen,
+            safeScreenBounds = screen.intersect(safe) ?: screen,
+            excludedOverlayBoxes = occupiedOverlayBoxes()
         )
+    }
+
+    private fun refreshProbeExclusions() {
+        val geometry = cachedProbeGeometry ?: return
+        val boxes = occupiedOverlayBoxes()
+        if (boxes != geometry.excludedOverlayBoxes) {
+            cachedProbeGeometry = geometry.copy(excludedOverlayBoxes = boxes)
+        }
+    }
+
+    private fun occupiedOverlayBoxes(): List<PixelBox> = buildList {
+        ball.getScreenBounds().takeUnless { it.isEmpty }?.let(::add)
+        addAll(overlay.getOccupiedScreenBoxes())
     }
 
     override fun getContentBounds(frame: CapturedFrame): PixelBox {
@@ -410,7 +567,8 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     override fun getExcludedOverlayBoxes(): List<PixelBox> {
-        val screenBoxes = listOf(ball.getScreenBounds()).filterNot { it.isEmpty } + overlay.getOccupiedScreenBoxes()
+        refreshProbeExclusions()
+        val screenBoxes = cachedProbeGeometry?.excludedOverlayBoxes.orEmpty()
         val meta = lastCapturedMeta ?: return screenBoxes
         if (meta.screenWidth <= 0 || meta.screenHeight <= 0) return screenBoxes
         val contentInFrame = meta.contentBoundsInFrame
@@ -438,28 +596,44 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         if (!frame.bitmap.isRecycled) frame.bitmap.recycle()
     }
 
-    override suspend fun captureProbeFrame(): CapturedFrame? =
-        capture.captureFrameWithMeta(
+    override suspend fun captureProbeFrame(): CapturedFrame? {
+        refreshProbeGeometry()
+        return capture.captureFrameWithMeta(
             waitForFreshFrame = false,
-            safeScreenBounds = computeSafeScreenBounds()
+            safeScreenBounds = requireNotNull(cachedProbeGeometry).safeScreenBounds
         )?.also { lastCapturedMeta = it.meta }
+    }
 
     override suspend fun captureCleanFrame(): CapturedFrame? {
+        val startVer = coordinator.currentContentVersion()
         restoreOverlayAfterCapture = overlay.isShowingOverlay()
+        cleanCaptureInProgress = true
         try {
+            capture.setCleanCapturePaused(true)
             ball.setVisibleForCapture(false)
             overlay.setVisibleForCapture(false)
+            refreshProbeExclusions()
             delay(120L)
+            refreshProbeGeometry()
             return capture.captureFrameWithMeta(
                 waitForFreshFrame = true,
-                safeScreenBounds = computeSafeScreenBounds()
+                safeScreenBounds = requireNotNull(cachedProbeGeometry).safeScreenBounds
             )?.also { lastCapturedMeta = it.meta }
         } finally {
-            ball.setVisibleForCapture(true)
-            // Restore the retained layout so capture failure and identical results can keep it.
-            // hideOverlay() clears this flag if the layout was dismissed during capture.
-            if (restoreOverlayAfterCapture) overlay.setVisibleForCapture(true)
-            restoreOverlayAfterCapture = false
+            try {
+                ball.setVisibleForCapture(true)
+                if (restoreOverlayAfterCapture && coordinator.currentContentVersion() == startVer &&
+                    !coordinator.isCurrentPageDismissed()
+                ) {
+                    overlay.setVisibleForCapture(true)
+                }
+                refreshProbeExclusions()
+            } finally {
+                restoreOverlayAfterCapture = false
+                acceptFastSamplesAfterNanos = System.nanoTime()
+                cleanCaptureInProgress = false
+                capture.setCleanCapturePaused(false)
+            }
         }
     }
 
@@ -468,6 +642,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         taskId: Long,
         generation: Long
     ): OverlayRenderPayload<InPlaceRenderFrame>? {
+        val startGeometryVersion = coordinator.currentGeometryVersion()
         val config = session
         val recognizedRegions = try {
             ocr.recognizeStructured(frame.bitmap, frame.meta, config.ocrScript)
@@ -476,7 +651,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         } catch (_: Exception) {
             throw IllegalStateException(PIPELINE_FAILED)
         }
-        if (generation != coordinator.currentGeneration()) return null
+        if (!coordinator.isTaskValid(generation, startGeometryVersion)) return null
         currentCoroutineContext().ensureActive()
         if (recognizedRegions.isEmpty()) return null
 
@@ -493,7 +668,8 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
                 sourceLang = config.sourceLang,
                 targetLang = config.targetLang,
                 providerId = config.providerId,
-                glossary = emptyMap()
+                glossary = emptyMap(),
+                isStillValid = { coordinator.isTaskValid(generation, startGeometryVersion) }
             ).getOrThrow()
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -502,7 +678,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         } catch (_: Exception) {
             throw IllegalStateException(TRANSLATION_FAILED)
         }
-        if (generation != coordinator.currentGeneration()) return null
+        if (!coordinator.isTaskValid(generation, startGeometryVersion)) return null
         currentCoroutineContext().ensureActive()
         _lastActiveEngineLabel.value = outcome.engineLabel
 
@@ -544,7 +720,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
                 }
             )
         }
-        if (generation != coordinator.currentGeneration()) return null
+        if (!coordinator.isTaskValid(generation, startGeometryVersion)) return null
         currentCoroutineContext().ensureActive()
         if (renderFrame.items.isEmpty() && renderFrame.compatBlocks.isEmpty()) return null
 
@@ -578,6 +754,9 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         restoreOverlayAfterCapture = false
         lastRenderFrame = null
         overlay.clearBlocks()
+        val ver = coordinator.currentContentVersion()
+        val fid = coordinator.currentFrameId()
+        Choreographer.getInstance().postFrameCallback { coordinator.notifyClearRendered(ver, fid) }
     }
 
     override fun setBusy(busy: Boolean) = ball.setBusy(busy)
@@ -605,13 +784,21 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     override fun onDestroy() {
+        if (::capture.isInitialized) capture.setFastFrameListener(listener = null)
+        pendingFastProbe.set(null)
         scope.cancel()
         lastRenderFrame = null
         if (::capture.isInitialized) capture.release()
         runCatching { ocr.close() }
         runCatching { TranslatorRegistry.closeOfflineTranslators() }
-        if (::ball.isInitialized) runCatching { ball.detachFromWindow(windows) }
-        if (::overlay.isInitialized) runCatching { overlay.detachFromWindow(windows) }
+        if (::ball.isInitialized) runCatching {
+            ball.viewTreeObserver.removeOnPreDrawListener(ballGeometryListener)
+            ball.detachFromWindow(windows)
+        }
+        if (::overlay.isInitialized) runCatching {
+            overlay.onOccupiedScreenBoxesChanged = null
+            overlay.detachFromWindow(windows)
+        }
         _isRunning.value = false
         _lastActiveEngineLabel.value = ""
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)

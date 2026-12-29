@@ -36,11 +36,12 @@ object LocalBackgroundInpainter {
 
         val imageBounds = PixelBox(0, 0, image.width, image.height)
         val safeErodedBounds = erodedMask.bounds.intersect(imageBounds) ?: return null
-        val medianBg = computeCleanMedianBg(image, erodedMask, safeErodedBounds, glyphMask, bubble.bgColor)
+        val excluded = samplingExclusion(glyphMask)
+        val medianBg = computeCleanMedianBg(image, erodedMask, safeErodedBounds, excluded, bubble.bgColor)
 
         return when (bubble.kind) {
             BackgroundKind.SOLID_BUBBLE -> inpaintSolid(glyphMask, medianBg)
-            BackgroundKind.LIGHT_GRADIENT -> inpaintGradient(image, erodedMask, safeErodedBounds, glyphMask, medianBg)
+            BackgroundKind.LIGHT_GRADIENT -> inpaintGradient(image, erodedMask, safeErodedBounds, glyphMask, excluded, medianBg)
             BackgroundKind.COMPLEX_OR_UNSAFE -> null
         }
     }
@@ -51,11 +52,27 @@ object LocalBackgroundInpainter {
         glyphMask: Mask2D
     ): ArgbImage? = inpaint(image, bubble, glyphMask)?.patchImage
 
+    // Exclude a two-pixel moat from both median and directional samples.
+    private fun samplingExclusion(mask: Mask2D): Mask2D {
+        val box = mask.bounds.expand(2, 2)
+        val alpha = ByteArray(box.width * box.height)
+        for (y in 0 until mask.height) {
+            for (x in 0 until mask.width) {
+                if (mask.alpha[y * mask.width + x].toInt() == 0) continue
+                for (row in y..y + 4) {
+                    val start = row * box.width + x
+                    alpha.fill(255.toByte(), start, start + 5)
+                }
+            }
+        }
+        return Mask2D(box.left, box.top, box.width, box.height, alpha)
+    }
+
     private fun computeCleanMedianBg(
         image: ArgbImage,
         erodedMask: Mask2D,
         safeErodedBounds: PixelBox,
-        glyphMask: Mask2D,
+        excluded: Mask2D,
         fallbackColor: Int
     ): Int {
         val histR = IntArray(256)
@@ -67,8 +84,9 @@ object LocalBackgroundInpainter {
             val imgRow = gy * image.width
             for (gx in safeErodedBounds.left until safeErodedBounds.right) {
                 if (!erodedMask.isInside(gx, gy)) continue
-                if (glyphMask.alphaAt(gx, gy) != 0) continue
+                if (excluded.alphaAt(gx, gy) != 0) continue
                 val c = image.pixels[imgRow + gx]
+                if (maxChannelDiff(c, fallbackColor) > 48) continue
                 histR[argbRed(c)]++
                 histG[argbGreen(c)]++
                 histB[argbBlue(c)]++
@@ -87,14 +105,12 @@ object LocalBackgroundInpainter {
     private fun inpaintSolid(glyphMask: Mask2D, medianBg: Int): InpaintPatchResult {
         val w = glyphMask.width
         val h = glyphMask.height
-        val r = argbRed(medianBg)
-        val g = argbGreen(medianBg)
-        val b = argbBlue(medianBg)
+        val opaqueBg = medianBg or 0xFF000000.toInt()
         val pixels = IntArray(w * h)
 
         for (i in 0 until w * h) {
             val a = glyphMask.alpha[i].toInt() and 0xFF
-            pixels[i] = if (a == 0) 0x00000000 else packArgb(a, r, g, b)
+            if (a != 0) pixels[i] = opaqueBg
         }
         return InpaintPatchResult(
             patchBoundsInFrame = glyphMask.bounds,
@@ -108,6 +124,7 @@ object LocalBackgroundInpainter {
         erodedMask: Mask2D,
         safeErodedBounds: PixelBox,
         glyphMask: Mask2D,
+        excluded: Mask2D,
         fallbackMedianBg: Int
     ): InpaintPatchResult {
         val gw = glyphMask.width
@@ -130,7 +147,6 @@ object LocalBackgroundInpainter {
             val gy = oy + ly
             if (gy !in safeErodedBounds.top until safeErodedBounds.bottom) continue
             val row = ly * gw
-            val imgRow = gy * image.width
 
             var lastCleanX = -1
             var lastCleanColor = 0
@@ -139,10 +155,10 @@ object LocalBackgroundInpainter {
                     lastCleanX = -1
                     continue
                 }
-                val a = glyphMask.alphaAt(gx, gy)
-                if (a == 0) {
+                val sample = image.pixels[gy * image.width + gx]
+                if (excluded.alphaAt(gx, gy) == 0 && maxChannelDiff(sample, fallbackMedianBg) <= 48) {
                     lastCleanX = gx
-                    lastCleanColor = image.pixels[imgRow + gx]
+                    lastCleanColor = sample
                 } else {
                     val lx = gx - ox
                     if (lx in 0 until gw && lastCleanX >= 0) {
@@ -158,10 +174,10 @@ object LocalBackgroundInpainter {
                     lastCleanX = -1
                     continue
                 }
-                val a = glyphMask.alphaAt(gx, gy)
-                if (a == 0) {
+                val sample = image.pixels[gy * image.width + gx]
+                if (excluded.alphaAt(gx, gy) == 0 && maxChannelDiff(sample, fallbackMedianBg) <= 48) {
                     lastCleanX = gx
-                    lastCleanColor = image.pixels[imgRow + gx]
+                    lastCleanColor = sample
                 } else {
                     val lx = gx - ox
                     if (lx in 0 until gw && lastCleanX >= 0) {
@@ -184,10 +200,10 @@ object LocalBackgroundInpainter {
                     lastCleanY = -1
                     continue
                 }
-                val a = glyphMask.alphaAt(gx, gy)
-                if (a == 0) {
+                val sample = image.pixels[gy * image.width + gx]
+                if (excluded.alphaAt(gx, gy) == 0 && maxChannelDiff(sample, fallbackMedianBg) <= 48) {
                     lastCleanY = gy
-                    lastCleanColor = image.pixels[gy * image.width + gx]
+                    lastCleanColor = sample
                 } else {
                     val ly = gy - oy
                     if (ly in 0 until gh && lastCleanY >= 0) {
@@ -203,10 +219,10 @@ object LocalBackgroundInpainter {
                     lastCleanY = -1
                     continue
                 }
-                val a = glyphMask.alphaAt(gx, gy)
-                if (a == 0) {
+                val sample = image.pixels[gy * image.width + gx]
+                if (excluded.alphaAt(gx, gy) == 0 && maxChannelDiff(sample, fallbackMedianBg) <= 48) {
                     lastCleanY = gy
-                    lastCleanColor = image.pixels[gy * image.width + gx]
+                    lastCleanColor = sample
                 } else {
                     val ly = gy - oy
                     if (ly in 0 until gh && lastCleanY >= 0) {
@@ -273,7 +289,7 @@ object LocalBackgroundInpainter {
                 b = fbB
             }
 
-            pixels[idx] = packArgb(a, r, g, b)
+            pixels[idx] = packArgb(if (a >= 128) 255 else a, r, g, b)
             histR[r]++
             histG[g]++
             histB[b]++
