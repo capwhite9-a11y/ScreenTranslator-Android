@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 两个对话气泡，文字轮廓固定，不依赖系统字体。 -->
+    <path
+        android:fillColor="@android:color/white"
+        android:pathData="M35,30 H57 Q64,30 64,37 V53 Q64,60 57,60 H42 L33,67 V60 Q28,59 28,53 V37 Q28,30 35,30 Z" />
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M46,36 V40 M36,40 H56 M40,41 Q43,51 54,55 M52,41 Q49,51 38,55"
+        android:strokeColor="@color/brand_ink"
+        android:strokeLineCap="round"
+        android:strokeWidth="3" />
+    <path
+        android:fillColor="@color/brand_mint"
+        android:pathData="M58,48 H74 Q81,48 81,55 V68 Q81,74 75,74 H74 V80 L66,74 H58 Q51,74 51,67 V55 Q51,48 58,48 Z" />
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M59,69 L65,54 H67 L73,69 M62,64 H70"
+        android:strokeColor="@color/brand_ink"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.4" />
+</vector>

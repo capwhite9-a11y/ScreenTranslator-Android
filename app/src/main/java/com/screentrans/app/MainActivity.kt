@@ -1,0 +1,426 @@
+package com.screentrans.app
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import androidx.core.content.edit
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import com.google.android.material.textfield.MaterialAutoCompleteTextView
+import com.screentrans.app.databinding.ActivityMainBinding
+import com.screentrans.app.model.LangCode
+import com.screentrans.app.model.OcrScript
+import com.screentrans.app.model.TranslatorSessionConfig
+import com.screentrans.app.service.TranslatorForegroundService
+import com.screentrans.app.translator.MlKitOfflineTranslator
+import com.screentrans.app.translator.TranslatorRegistry
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var binding: ActivityMainBinding
+    private val prefs by lazy { getPreferences(MODE_PRIVATE) }
+    private var session = TranslatorSessionConfig()
+    private var startAfterOverlay = false
+    private var starting = false
+    private var downloadingOffline = false
+    private val running get() = TranslatorForegroundService.isRunning.value
+
+    private val settingsLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        refreshPermissions()
+        // 悬浮窗设置页不保证返回 RESULT_OK，直接查询实际权限。
+        if (startAfterOverlay) {
+            startAfterOverlay = false
+            if (Settings.canDrawOverlays(this)) requestCapture() else notifyUser(R.string.overlay_required)
+        }
+    }
+
+    private val notificationLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        refreshPermissions()
+        if (!granted) notifyUser(R.string.notification_optional)
+    }
+
+    private val captureLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val data = result.data
+        when {
+            running || starting -> Unit
+            result.resultCode != RESULT_OK || data == null -> notifyUser(R.string.capture_cancelled)
+            !Settings.canDrawOverlays(this) -> notifyUser(R.string.overlay_required)
+            else -> startTranslation(result.resultCode, data)
+        }
+    }
+
+    private val apiConfigLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        renderEngineStatus()
+        if (running) {
+            sendCommand(TranslatorForegroundService.ACTION_UPDATE_CONFIG, R.string.update_failed)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+        applySystemInsets()
+
+        startAfterOverlay = savedInstanceState?.getBoolean(START_AFTER_OVERLAY) ?: false
+        restoreSession()
+        bindConfiguration()
+        binding.overlayButton.setOnClickListener { openOverlaySettings(start = false) }
+        binding.notificationsButton.setOnClickListener { requestNotifications() }
+        binding.configureApiButton.setOnClickListener { openApiConfig() }
+        binding.downloadOfflineButton.setOnClickListener { downloadCurrentOfflineModels() }
+        binding.serviceButton.setOnClickListener {
+            if (running) {
+                sendCommand(TranslatorForegroundService.ACTION_STOP, R.string.stop_failed)
+            } else {
+                requestCapture()
+            }
+        }
+
+        renderServiceState()
+        renderEngineStatus()
+        refreshOfflineModelStatus()
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                combine(
+                    TranslatorForegroundService.isRunning,
+                    TranslatorForegroundService.lastActiveEngineLabel
+                ) { _, _ -> Unit }.collect {
+                    renderServiceState()
+                    renderEngineStatus()
+                }
+            }
+        }
+    }
+
+    private fun applySystemInsets() {
+        val nightMode = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        WindowCompat.getInsetsController(window, binding.root).apply {
+            isAppearanceLightStatusBars = nightMode != Configuration.UI_MODE_NIGHT_YES
+            isAppearanceLightNavigationBars = isAppearanceLightStatusBars
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(binding.root) { view, insets ->
+            val padding = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime()
+            )
+            view.setPadding(padding.left, padding.top, padding.right, padding.bottom)
+            insets
+        }
+        ViewCompat.requestApplyInsets(binding.root)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean(START_AFTER_OVERLAY, startAfterOverlay)
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshPermissions()
+        renderEngineStatus()
+        refreshOfflineModelStatus()
+    }
+
+    private fun openApiConfig() {
+        val intent = Intent(this, ApiConfigActivity::class.java)
+            .putExtra(ApiConfigActivity.EXTRA_TARGET_LANG, session.targetLang.code)
+        apiConfigLauncher.launch(intent)
+    }
+
+    private fun refreshPermissions() {
+        val overlay = Settings.canDrawOverlays(this)
+        binding.overlayButton.setText(if (overlay) R.string.permission_enabled else R.string.permission_settings)
+        binding.overlayButton.isEnabled = !overlay
+
+        val notifications = (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED) && NotificationManagerCompat.from(this).areNotificationsEnabled()
+        binding.notificationsButton.setText(
+            when {
+                notifications -> R.string.permission_enabled
+                canRequestNotifications() -> R.string.permission_enable
+                else -> R.string.permission_settings
+            }
+        )
+        binding.notificationsButton.isEnabled = !notifications
+    }
+
+    private fun canRequestNotifications(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED &&
+            (!prefs.getBoolean(ASKED_NOTIFICATIONS, false) ||
+                shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS))
+
+    private fun requestNotifications() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && canRequestNotifications()) {
+            prefs.edit { putBoolean(ASKED_NOTIFICATIONS, true) }
+            notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            openSettings(
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+            )
+        }
+    }
+
+    private fun openOverlaySettings(start: Boolean) {
+        startAfterOverlay = start
+        openSettings(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+    }
+
+    private fun openSettings(intent: Intent) {
+        try {
+            settingsLauncher.launch(intent)
+        } catch (_: RuntimeException) {
+            startAfterOverlay = false
+            notifyUser(R.string.settings_failed)
+        }
+    }
+
+    private fun restoreSession() {
+        val target = LangCode.fromCode(prefs.getString(TranslatorForegroundService.EXTRA_TARGET_LANG, null))
+        session = session.copy(
+            ocrScript = OcrScript.fromName(
+                prefs.getString(TranslatorForegroundService.EXTRA_OCR_SCRIPT, session.ocrScript.name)
+            ),
+            sourceLang = LangCode.fromCode(
+                prefs.getString(TranslatorForegroundService.EXTRA_SOURCE_LANG, session.sourceLang.code)
+            ),
+            targetLang = if (target == LangCode.AUTO) session.targetLang else target,
+            providerId = TranslatorRegistry.PROVIDER_AUTO,
+            autoTranslateEnabled = prefs.getBoolean(
+                TranslatorForegroundService.EXTRA_AUTO_ENABLED, session.autoTranslateEnabled
+            )
+        )
+    }
+
+    private fun updateSession(next: TranslatorSessionConfig) {
+        if (session == next) return
+        session = next
+        prefs.edit {
+            putString(TranslatorForegroundService.EXTRA_OCR_SCRIPT, next.ocrScript.name)
+            putString(TranslatorForegroundService.EXTRA_SOURCE_LANG, next.sourceLang.code)
+            putString(TranslatorForegroundService.EXTRA_TARGET_LANG, next.targetLang.code)
+            putString(TranslatorForegroundService.EXTRA_PROVIDER_ID, next.providerId)
+            putBoolean(TranslatorForegroundService.EXTRA_AUTO_ENABLED, next.autoTranslateEnabled)
+        }
+        if (running) {
+            sendCommand(TranslatorForegroundService.ACTION_UPDATE_CONFIG, R.string.update_failed)
+        }
+    }
+
+    private fun bindConfiguration() = with(binding) {
+        ocrMenu.bindMenu(OcrScript.entries, session.ocrScript, { it.displayName }) {
+            updateSession(session.copy(ocrScript = it))
+        }
+        sourceMenu.bindMenu(LangCode.entries, session.sourceLang, { it.displayName }) {
+            updateSession(session.copy(sourceLang = it))
+        }
+        val targets = LangCode.entries.filterNot { it == LangCode.AUTO }
+        targetMenu.bindMenu(targets, session.targetLang, { it.displayName }) {
+            updateSession(session.copy(targetLang = it))
+        }
+        autoSwitch.isChecked = session.autoTranslateEnabled
+        autoSwitch.setOnCheckedChangeListener { _, enabled ->
+            updateSession(session.copy(autoTranslateEnabled = enabled))
+        }
+    }
+
+    private fun <T> MaterialAutoCompleteTextView.bindMenu(
+        options: List<T>,
+        selected: T,
+        label: (T) -> String,
+        onSelected: (T) -> Unit
+    ) {
+        setSimpleItems(options.map(label).toTypedArray())
+        setText(label(selected), false)
+        setOnItemClickListener { _, _, index, _ -> onSelected(options[index]) }
+    }
+
+    private fun renderEngineStatus() = with(binding) {
+        val onlineActive = TranslatorRegistry.isOnlineApiActive(this@MainActivity)
+        val configuredSummary = if (onlineActive) {
+            val config = TranslatorRegistry.loadConfig(this@MainActivity, TranslatorRegistry.PROVIDER_ONLINE)
+            val host = config.endpointUrl.trim().toHttpUrlOrNull()?.host.orEmpty()
+            val detail = if (config.modelOrAppId.isNotBlank()) "$host · ${config.modelOrAppId}" else host
+            engineModeText.setText(R.string.engine_badge_online)
+            engineModeBadge.setCardBackgroundColor(getColor(R.color.mode_online))
+            engineModeText.setTextColor(getColor(R.color.on_mode_online))
+            getString(
+                R.string.engine_summary_online,
+                config.protocol.displayName,
+                detail
+            )
+        } else {
+            engineModeText.setText(R.string.engine_badge_offline)
+            engineModeBadge.setCardBackgroundColor(getColor(R.color.mode_offline))
+            engineModeText.setTextColor(getColor(R.color.on_mode_offline))
+            getString(R.string.engine_summary_offline)
+        }
+        val actualEngineLabel = TranslatorForegroundService.lastActiveEngineLabel.value
+        engineSummaryText.text = if (running && actualEngineLabel.isNotBlank()) {
+            getString(R.string.engine_summary_actual, actualEngineLabel, configuredSummary)
+        } else {
+            configuredSummary
+        }
+    }
+
+    private fun refreshOfflineModelStatus() {
+        lifecycleScope.launch {
+            val downloaded = TranslatorRegistry.offlineTranslator().getDownloadedLanguageCodes()
+            if (downloaded.isEmpty()) {
+                binding.offlineModelStatusText.setText(R.string.offline_models_none)
+            } else {
+                val labels = downloaded.sorted().joinToString("、") { MlKitOfflineTranslator.labelForCode(it) }
+                binding.offlineModelStatusText.text = getString(R.string.offline_models_ready, labels)
+            }
+        }
+    }
+
+    private fun downloadCurrentOfflineModels() {
+        if (downloadingOffline) return
+        downloadingOffline = true
+        binding.downloadOfflineButton.isEnabled = false
+        binding.downloadOfflineButton.setText(R.string.downloading_offline_button)
+
+        lifecycleScope.launch {
+            val result = TranslatorRegistry.offlineTranslator()
+                .ensureModelsDownloaded(session.sourceLang, session.targetLang)
+            downloadingOffline = false
+            binding.downloadOfflineButton.isEnabled = true
+            binding.downloadOfflineButton.setText(R.string.download_offline_button)
+            result.fold(
+                onSuccess = {
+                    notifyUser(R.string.download_offline_done)
+                    refreshOfflineModelStatus()
+                },
+                onFailure = { error ->
+                    Toast.makeText(
+                        this@MainActivity,
+                        getString(R.string.download_offline_failed, error.message ?: "请检查网络"),
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            )
+        }
+    }
+
+    private fun requestCapture() {
+        if (running || starting) return
+        if (!Settings.canDrawOverlays(this)) {
+            openOverlaySettings(start = true)
+            return
+        }
+        val projection = getSystemService(MediaProjectionManager::class.java)
+        if (projection == null) {
+            notifyUser(R.string.capture_unavailable)
+            return
+        }
+        try {
+            captureLauncher.launch(projection.createScreenCaptureIntent())
+        } catch (_: RuntimeException) {
+            notifyUser(R.string.capture_unavailable)
+        }
+    }
+
+    private fun sessionIntent(action: String) =
+        Intent(this, TranslatorForegroundService::class.java).apply {
+            this.action = action
+            putExtra(TranslatorForegroundService.EXTRA_OCR_SCRIPT, session.ocrScript.name)
+            putExtra(TranslatorForegroundService.EXTRA_SOURCE_LANG, session.sourceLang.code)
+            putExtra(TranslatorForegroundService.EXTRA_TARGET_LANG, session.targetLang.code)
+            putExtra(TranslatorForegroundService.EXTRA_PROVIDER_ID, session.providerId)
+            putExtra(TranslatorForegroundService.EXTRA_AUTO_ENABLED, session.autoTranslateEnabled)
+        }
+
+    private fun startTranslation(resultCode: Int, data: Intent) {
+        // 每次会话仅传递一次系统授权，不持久化也不重复使用该 Intent。
+        val intent = sessionIntent(TranslatorForegroundService.ACTION_START)
+            .putExtra(TranslatorForegroundService.EXTRA_RESULT_CODE, resultCode)
+            .putExtra(TranslatorForegroundService.EXTRA_RESULT_DATA, data)
+        try {
+            ContextCompat.startForegroundService(this, intent)
+        } catch (_: RuntimeException) {
+            notifyUser(R.string.service_failed)
+            return
+        }
+
+        starting = true
+        renderServiceState()
+        lifecycleScope.launch {
+            val started = withTimeoutOrNull(10_000L) {
+                TranslatorForegroundService.isRunning.first { it }
+            }
+            starting = false
+            renderServiceState()
+            if (started == null) notifyUser(R.string.service_failed)
+        }
+    }
+
+    private fun sendCommand(action: String, failureMessage: Int) {
+        try {
+            startService(sessionIntent(action))
+        } catch (_: RuntimeException) {
+            notifyUser(failureMessage)
+        }
+    }
+
+    private fun renderServiceState() = with(binding) {
+        val active = running
+        statusText.setText(
+            when {
+                active -> R.string.status_running
+                starting -> R.string.status_starting
+                else -> R.string.status_idle
+            }
+        )
+        statusBadge.setCardBackgroundColor(
+            getColor(if (active) R.color.status_running else R.color.status_idle)
+        )
+        statusText.setTextColor(
+            getColor(if (active) R.color.on_status_running else R.color.on_status_idle)
+        )
+        serviceButton.setText(if (active) R.string.stop_service else R.string.start_translation)
+        serviceButton.isEnabled = active || !starting
+    }
+
+    private fun notifyUser(message: Int) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
+
+    private companion object {
+        const val START_AFTER_OVERLAY = "start_after_overlay"
+        const val ASKED_NOTIFICATIONS = "asked_notifications"
+    }
+}

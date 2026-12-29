@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="brand_ink">#483593</color>
+    <color name="brand_violet">#644BC4</color>
+    <color name="brand_mint">#93F0D2</color>
+    <color name="status_idle">#E9E5F1</color>
+    <color name="on_status_idle">#50485F</color>
+    <color name="status_running">#CCF5E7</color>
+    <color name="on_status_running">#005641</color>
+    <color name="mode_offline">#E8EEF9</color>
+    <color name="on_mode_offline">#1E3A8A</color>
+    <color name="mode_online">#CCF5E7</color>
+    <color name="on_mode_online">#005641</color>
+    <color name="warning_text">#B45309</color>
+</resources>

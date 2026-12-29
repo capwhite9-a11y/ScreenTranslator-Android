@@ -1,0 +1,193 @@
+package com.screentrans.app.ocr
+
+import com.screentrans.app.model.OcrScript
+import com.screentrans.app.model.PixelBox
+import com.screentrans.app.overlay.LayoutBlockInput
+import com.screentrans.app.overlay.OverlayLayoutPlanner
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class P1VerticalBubblePipelineTest {
+    @Test
+    fun stage1And2_threeRawColumnsBecomeOneBubbleInReadingOrder() {
+        // 夏目漱石《吾輩は猫である》开篇（公版），人为划成漫画气泡的三列。
+        val raw = listOf(
+            OcrRawItem(11, "吾輩は猫", PixelBox(520, 104, 544, 196)),
+            OcrRawItem(22, "である。名", PixelBox(483, 100, 507, 216)),
+            OcrRawItem(33, "前はまだ無い。", PixelBox(446, 103, 470, 263))
+        )
+        val expected = "吾輩は猫である。名前はまだ無い。"
+        assertEquals(listOf("吾輩は猫", "である。名", "前はまだ無い。"), raw.map { it.text })
+        assertNotEquals(expected, raw.sortedBy { it.box.left }.joinToString("") { it.text })
+
+        val bubbles = merge(raw)
+        assertEquals(1, bubbles.size)
+        val bubble = bubbles.single()
+        assertEquals(TextOrientation.VERTICAL, bubble.orientation)
+        assertEquals(11, bubble.id)
+        assertEquals(listOf(11, 22, 33), bubble.sourceIds)
+        assertEquals(expected, bubble.text)
+        assertEquals(PixelBox(446, 100, 544, 263), bubble.box)
+        assertEquals(3, bubble.lineCount)
+        assertEquals(bubbles, merge(raw.reversed()))
+    }
+
+    @Test
+    fun stage2_splitColumnReadsTopToBottomBeforeMovingLeft() {
+        val raw = listOf(
+            OcrRawItem(2, "猫", PixelBox(519, 177, 541, 201)),
+            OcrRawItem(3, "である。", PixelBox(483, 106, 506, 201)),
+            OcrRawItem(1, "吾輩は", PixelBox(520, 100, 544, 167)),
+            OcrRawItem(90, "・", PixelBox(480, 106, 483, 111)),
+            OcrRawItem(91, " ", PixelBox(450, 105, 474, 172))
+        )
+        val bubble = merge(raw).single()
+        assertEquals(listOf(1, 2, 3), bubble.sourceIds)
+        assertEquals("吾輩は猫である。", bubble.text)
+        assertEquals(PixelBox(483, 100, 544, 201), bubble.box)
+        assertEquals(2, bubble.lineCount)
+    }
+
+    @Test
+    fun stage3_panelGutterKeepsTwoBubblesSeparateAndRightBubbleFirst() {
+        val raw = listOf(
+            OcrRawItem(1, "左の", PixelBox(386, 100, 410, 157)),
+            OcrRawItem(2, "気泡。", PixelBox(350, 105, 374, 181)),
+            OcrRawItem(3, "右の", PixelBox(486, 113, 510, 170)),
+            OcrRawItem(4, "気泡。", PixelBox(450, 112, 474, 188))
+        )
+        val bubbles = merge(raw)
+        assertEquals(listOf(listOf(3, 4), listOf(1, 2)), bubbles.map { it.sourceIds })
+        assertEquals(listOf("右の気泡。", "左の気泡。"), bubbles.map { it.text })
+        assertTrue(bubbles.all { it.orientation == TextOrientation.VERTICAL && it.lineCount == 2 })
+    }
+
+    @Test
+    fun stage3_staggeredBubblesWithSomeOverlapStaySeparateInTopToBottomOrder() {
+        val raw = listOf(
+            OcrRawItem(1, "先に読む。", PixelBox(460, 100, 480, 220)),
+            OcrRawItem(2, "次に読む。", PixelBox(491, 176, 511, 296))
+        )
+        val bubbles = merge(raw.reversed())
+        assertEquals(listOf(listOf(1), listOf(2)), bubbles.map { it.sourceIds })
+    }
+
+    @Test
+    fun stage3_aChainOfCloseColumnsCannotBecomeOnePageWideBubble() {
+        val raw = (0 until 18).map { index ->
+            val left = 300 + index * 33
+            OcrRawItem(index, "日本語", PixelBox(left, 200, left + 24, 272))
+        }
+        val groups = merge(raw)
+        assertTrue(groups.size > 1)
+        assertTrue(groups.all { it.orientation == TextOrientation.VERTICAL && it.lineCount > 1 })
+        assertEquals(raw.map { it.id }.reversed(), groups.flatMap { it.sourceIds })
+    }
+
+    @Test
+    fun stage4_englishTokensKeepTheirSpaceWithinAVerticalBubble() {
+        val raw = listOf(
+            OcrRawItem(4, "を確認。", PixelBox(610, 102, 634, 194)),
+            OcrRawItem(3, "System", PixelBox(645, 195, 670, 222)),
+            OcrRawItem(2, "OK", PixelBox(645, 165, 669, 190)),
+            OcrRawItem(1, "端末は", PixelBox(645, 98, 669, 161))
+        )
+        val bubble = merge(raw).single()
+        assertEquals(TextOrientation.VERTICAL, bubble.orientation)
+        assertEquals(2, bubble.lineCount)
+        assertEquals(listOf(1, 2, 3, 4), bubble.sourceIds)
+        assertEquals("端末はOK Systemを確認。", bubble.text)
+    }
+
+    @Test
+    fun stage4_horizontalMixedParagraphsAndVerticalBubbleFollowPageOrder() {
+        val heading = OcrRawItem(1, "設定は System", PixelBox(90, 45, 278, 69))
+        val nextLine = OcrRawItem(2, "Ready を確認。", PixelBox(94, 76, 276, 100))
+        val right = OcrRawItem(3, "右の", PixelBox(660, 160, 684, 216))
+        val left = OcrRawItem(4, "気泡。", PixelBox(624, 159, 648, 236))
+        val footer = OcrRawItem(5, "Engine Ready", PixelBox(90, 320, 255, 344))
+        val otherFooter = OcrRawItem(6, "次のページ Next", PixelBox(610, 320, 795, 344))
+        val raw = listOf(otherFooter, left, nextLine, footer, right, heading)
+
+        val groups = merge(raw)
+        assertEquals(listOf(listOf(1, 2), listOf(3, 4), listOf(5), listOf(6)), groups.map { it.sourceIds })
+        assertEquals(listOf("設定は System Ready を確認。", "右の気泡。", "Engine Ready", "次のページ Next"),
+            groups.map { it.text })
+        assertEquals(listOf(TextOrientation.HORIZONTAL, TextOrientation.VERTICAL,
+            TextOrientation.HORIZONTAL, TextOrientation.HORIZONTAL), groups.map { it.orientation })
+        assertEquals(groups, merge(raw.reversed()))
+    }
+
+    @Test
+    fun stage4_chineseUsesVerticalOrderAndLatinUsesHorizontalOrder() {
+        val raw = listOf(
+            OcrRawItem(1, "世界。", PixelBox(405, 110, 429, 180)),
+            OcrRawItem(2, "你好", PixelBox(440, 110, 464, 162))
+        )
+        val chinese = merge(raw, OcrScript.CHINESE).single()
+        assertEquals(TextOrientation.VERTICAL, chinese.orientation)
+        assertEquals("你好世界。", chinese.text)
+        val latin = merge(raw, OcrScript.LATIN)
+        assertEquals(listOf(1, 2), latin.map { it.id })
+        assertTrue(latin.all { it.orientation == TextOrientation.HORIZONTAL })
+    }
+
+    @Test
+    fun stage1To5_publicJapaneseVerticalSample_endToEndOverlayPlan() {
+        // 端到端对照：公版夏目漱石《吾輩は猫である》开篇竖排三列 + 贴边含英文气泡
+        val raw = listOf(
+            // 气泡 1（右侧）：3 列竖排
+            OcrRawItem(11, "吾輩は猫", PixelBox(960, 140, 996, 300)),
+            OcrRawItem(12, "である。名", PixelBox(912, 136, 948, 326)),
+            OcrRawItem(13, "前はまだ無い。", PixelBox(864, 140, 900, 380)),
+            // 气泡 2（左侧）：中英混排竖排窄框
+            OcrRawItem(21, "端末は", PixelBox(42, 220, 78, 310)),
+            OcrRawItem(22, "Status", PixelBox(42, 316, 80, 352)),
+            OcrRawItem(23, "正常です。", PixelBox(2, 224, 38, 360))
+        )
+
+        val merged = merge(raw)
+        assertEquals(2, merged.size)
+        assertEquals("吾輩は猫である。名前はまだ無い。", merged[0].text)
+        assertEquals("端末はStatus正常です。", merged[1].text)
+        assertEquals(listOf(11, 12, 13), merged[0].sourceIds)
+        assertEquals(listOf(21, 22, 23), merged[1].sourceIds)
+
+        val translations = mapOf(
+            "吾輩は猫である。名前はまだ無い。" to "我是猫，还没有名字。",
+            "端末はStatus正常です。" to "终端 Status 正常。"
+        )
+        val density = 2f
+        val safeBounds = PixelBox(12, 96, 1068, 1840)
+        val planned = OverlayLayoutPlanner.plan(
+            blocks = merged.map { g ->
+                LayoutBlockInput(
+                    id = g.id,
+                    originalText = g.text,
+                    translatedText = translations.getValue(g.text),
+                    anchorBox = g.box,
+                    backgroundColor = 0xE6FFFFFF.toInt(),
+                    textColor = 0xFF181818.toInt()
+                )
+            },
+            safeBounds = safeBounds,
+            density = density,
+            measureWidth = { s, size ->
+                s.sumOf { c -> if (c.code < 128) 0.54 else 1.0 }.toFloat() * size
+            }
+        )
+        assertEquals(2, planned.size)
+        for (p in planned) {
+            assertTrue("字号不低于 12dp", p.fontSizePx >= 12f * density)
+            assertFalse("不应静默截断", p.overflowed)
+            assertEquals("扩框不得越出屏幕安全区", p.box, p.box.intersect(safeBounds))
+        }
+        assertEquals("英文词 Status 不得被拆断", 1, planned[1].lines.count { "Status" in it })
+    }
+
+    private fun merge(items: List<OcrRawItem>, script: OcrScript = OcrScript.JAPANESE): List<MergedTextGroup> =
+        TextBlockMerger.mergeBoxes(items, screenWidth = 1080, screenHeight = 1920, script = script)
+}
