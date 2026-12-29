@@ -10,6 +10,7 @@ import com.screentrans.app.model.InPlaceRenderFrame
 import com.screentrans.app.model.InPlaceRenderItem
 import com.screentrans.app.model.PixelBox
 import com.screentrans.app.model.Point2i
+import com.screentrans.app.model.RegionDiagnostics
 import com.screentrans.app.model.RegionStatus
 import com.screentrans.app.model.TextRegion
 import com.screentrans.app.model.TranslatedOverlayBlock
@@ -100,9 +101,13 @@ object MangaInPlaceEngine {
         val compatBlocks = ArrayList<TranslatedOverlayBlock>(regions.size)
 
         for ((index, region) in regions.withIndex()) {
+            val otherRegionBoxes = regions.mapIndexedNotNull { otherIdx, other ->
+                if (otherIdx == index) null else other.sourceBoundsInFrame
+            }
             val result = processRegion(
                 image = image,
                 region = region,
+                otherRegionBoxes = otherRegionBoxes,
                 contentBounds = contentBounds,
                 mapper = mapper,
                 density = density,
@@ -178,6 +183,7 @@ object MangaInPlaceEngine {
     private fun processRegion(
         image: ArgbImage,
         region: TextRegion,
+        otherRegionBoxes: List<PixelBox>,
         contentBounds: PixelBox,
         mapper: FrameCoordinateMapper,
         density: Float,
@@ -189,16 +195,24 @@ object MangaInPlaceEngine {
         val sourcePolygon = region.sourcePolygonInFrame.ifEmpty { boxToPolygon(region.sourceBoundsInFrame) }
         val screenSourceBox = mapper.rawFrameBoxToScreen(region.sourceBoundsInFrame)
         val screenSourcePolygon = mapper.rawFramePolygonToScreen(sourcePolygon)
+        val minFontPx = BubbleTypesetter.MIN_READABLE_DP * density
 
         // 0. 翻译失败或译文为空：绝不擦除原文
         if (region.status == RegionStatus.FALLBACK_TRANSLATION_FAILED || region.translatedText.isBlank()) {
+            val detail = region.fallbackReason ?: "translation_empty_or_failed"
             val updated = region.copy(
                 bubbleBoundsInFrame = null,
                 bubbleMask = null,
                 glyphMask = null,
                 typesetBoundsInFrame = null,
                 status = RegionStatus.FALLBACK_TRANSLATION_FAILED,
-                fallbackReason = region.fallbackReason ?: "translation_empty_or_failed"
+                fallbackReason = detail,
+                diagnostics = RegionDiagnostics(
+                    protectionReason = "translation_failed",
+                    minFontSizePx = minFontPx,
+                    finalFontSizePx = 0f,
+                    outcomeDetail = "保留原文（翻译失败：$detail）"
+                )
             )
             return fallbackItem(
                 region = updated,
@@ -209,8 +223,8 @@ object MangaInPlaceEngine {
             )
         }
 
-        // 1. 气泡遮罩与局部背景安全性检测
-        val bubble = BubbleMaskDetector.detect(image, region, contentBounds)
+        // 1. 气泡遮罩与局部背景安全性检测（传入相邻文字框支持相连气泡独立切分与评估）
+        val bubble = BubbleMaskDetector.detect(image, region, contentBounds, otherRegionBoxes)
         val initialTextColor = BubbleTypesetter.selectHighContrastTextColor(bubble.bgColor)
         if (bubble.kind == BackgroundKind.COMPLEX_OR_UNSAFE ||
             bubble.erodedMask == null ||
@@ -221,6 +235,7 @@ object MangaInPlaceEngine {
             } else {
                 RegionStatus.FALLBACK_COMPLEX_BG
             }
+            val readableDetail = describeBubbleReason(bubble.reason)
             val updated = region.copy(
                 bubbleBoundsInFrame = null,
                 bubbleMask = null,
@@ -231,8 +246,24 @@ object MangaInPlaceEngine {
                 estimatedTextColor = initialTextColor,
                 status = fallbackStatus,
                 fallbackReason = if (fallbackStatus == RegionStatus.FALLBACK_UNRELIABLE_BUBBLE) {
-                    "气泡边界不可靠"
-                } else "复杂背景/线稿保护"
+                    "气泡边界不可靠（$readableDetail）"
+                } else {
+                    "复杂背景/线稿保护（$readableDetail）"
+                },
+                diagnostics = RegionDiagnostics(
+                    validBgSampleCount = bubble.validBgSampleCount,
+                    dominantColorRatio = bubble.dominantColorRatio,
+                    bgLuminance = bubble.bgLuminance,
+                    bgVariance = bubble.bgVariance,
+                    protectionReason = "${bubble.reason}（$readableDetail）",
+                    minFontSizePx = minFontPx,
+                    finalFontSizePx = 0f,
+                    outcomeDetail = if (fallbackStatus == RegionStatus.FALLBACK_UNRELIABLE_BUBBLE) {
+                        "跳过：气泡边界不可靠（$readableDetail）"
+                    } else {
+                        "跳过：复杂背景/线稿保护（$readableDetail）"
+                    }
+                )
             )
             return fallbackItem(
                 region = updated,
@@ -257,7 +288,18 @@ object MangaInPlaceEngine {
                 estimatedBgColor = bubble.bgColor,
                 estimatedTextColor = initialTextColor,
                 status = RegionStatus.FALLBACK_UNRELIABLE_BUBBLE,
-                fallbackReason = "气泡边界不可靠"
+                fallbackReason = "气泡边界不可靠（未提取到有效字形遮罩）",
+                diagnostics = RegionDiagnostics(
+                    validBgSampleCount = bubble.validBgSampleCount,
+                    dominantColorRatio = bubble.dominantColorRatio,
+                    bgLuminance = bubble.bgLuminance,
+                    bgVariance = bubble.bgVariance,
+                    protectionReason = "glyph_mask_empty",
+                    typesetAreaBounds = bubble.erodedMask.bounds,
+                    minFontSizePx = minFontPx,
+                    finalFontSizePx = 0f,
+                    outcomeDetail = "跳过：气泡安全区内未提取到有效字形遮罩"
+                )
             )
             return fallbackItem(
                 region = updated,
@@ -268,6 +310,7 @@ object MangaInPlaceEngine {
             )
         }
         val debugGlyphScreenBox = mapper.rawFrameBoxToScreen(glyphMask.bounds)
+        val glyphPixelCount = glyphMask.activePixelCount()
 
         // 3. 关键铁律：先在不规则气泡内部尝试排布中文，确认完全容纳前绝不生成擦除补丁！
         val typeset = BubbleTypesetter.typeset(
@@ -290,7 +333,20 @@ object MangaInPlaceEngine {
                 estimatedBgColor = bubble.bgColor,
                 estimatedTextColor = initialTextColor,
                 status = RegionStatus.FALLBACK_TEXT_OVERFLOW,
-                fallbackReason = "气泡空间不足，见全文"
+                fallbackReason = "气泡空间不足，见全文",
+                diagnostics = RegionDiagnostics(
+                    validBgSampleCount = bubble.validBgSampleCount,
+                    dominantColorRatio = bubble.dominantColorRatio,
+                    bgLuminance = bubble.bgLuminance,
+                    bgVariance = bubble.bgVariance,
+                    protectionReason = bubble.reason,
+                    glyphMaskBounds = glyphMask.bounds,
+                    glyphMaskPixelCount = glyphPixelCount,
+                    typesetAreaBounds = bubble.erodedMask.bounds,
+                    minFontSizePx = minFontPx,
+                    finalFontSizePx = 0f,
+                    outcomeDetail = "保留原文：气泡安全排版区（${bubble.erodedMask.width}x${bubble.erodedMask.height}px）无法在最小字号下完整容纳译文"
+                )
             )
             return fallbackItem(
                 region = updated,
@@ -313,7 +369,20 @@ object MangaInPlaceEngine {
                 estimatedBgColor = bubble.bgColor,
                 estimatedTextColor = typeset.textColor,
                 status = RegionStatus.FALLBACK_COMPLEX_BG,
-                fallbackReason = "复杂背景/线稿保护"
+                fallbackReason = "复杂背景/线稿保护（补丁生成失败）",
+                diagnostics = RegionDiagnostics(
+                    validBgSampleCount = bubble.validBgSampleCount,
+                    dominantColorRatio = bubble.dominantColorRatio,
+                    bgLuminance = bubble.bgLuminance,
+                    bgVariance = bubble.bgVariance,
+                    protectionReason = "inpaint_returned_null",
+                    glyphMaskBounds = glyphMask.bounds,
+                    glyphMaskPixelCount = glyphPixelCount,
+                    typesetAreaBounds = bubble.erodedMask.bounds,
+                    minFontSizePx = minFontPx,
+                    finalFontSizePx = typeset.fontSizePx,
+                    outcomeDetail = "跳过：局部背景修复未生成安全补丁"
+                )
             )
             return fallbackItem(
                 region = updated,
@@ -346,7 +415,24 @@ object MangaInPlaceEngine {
             estimatedBgColor = patchResult.restoredBgColor,
             estimatedTextColor = finalTextColor,
             status = RegionStatus.TYPESET_READY,
-            fallbackReason = null
+            fallbackReason = null,
+            diagnostics = RegionDiagnostics(
+                validBgSampleCount = bubble.validBgSampleCount,
+                dominantColorRatio = bubble.dominantColorRatio,
+                bgLuminance = bubble.bgLuminance,
+                bgVariance = bubble.bgVariance,
+                protectionReason = bubble.reason,
+                glyphMaskBounds = glyphMask.bounds,
+                glyphMaskPixelCount = glyphPixelCount,
+                typesetAreaBounds = typeset.typesetBoundsInFrame ?: bubble.erodedMask.bounds,
+                minFontSizePx = minFontPx,
+                finalFontSizePx = typeset.fontSizePx,
+                outcomeDetail = if (bubble.kind == BackgroundKind.SOLID_BUBBLE) {
+                    "已提交原位嵌字（纯色快速不透明擦除，共 ${screenLines.size} 行）"
+                } else {
+                    "已提交原位嵌字（轻渐变四向背景恢复，共 ${screenLines.size} 行）"
+                }
+            )
         )
 
         return InPlaceRenderItem(
@@ -362,6 +448,26 @@ object MangaInPlaceEngine {
             lines = screenLines,
             debugGlyphMaskBoundsInScreen = debugGlyphScreenBox
         )
+    }
+
+    private fun describeBubbleReason(code: String): String = when (code) {
+        "complex_bg:no_stable_background_seed" -> "无稳定底色种子"
+        "complex_bg:high_frequency_text_region" -> "高频网点/棋盘格纹理"
+        "complex_bg:high_bg_jump_rate" -> "底色像素高频跳变"
+        "complex_bg:screentone_or_artwork_holes" -> "非文本内区含网点或线稿空洞"
+        "complex_bg:high_outer_jump_rate" -> "非文本内区亮度跃变过高"
+        "complex_bg:high_edge_density" -> "非文本内区线稿边缘密度过高"
+        "complex_bg:high_local_variance" -> "局部纹理方差/拉普拉斯过高"
+        "complex_bg:unframed_boundary_leak" -> "开口区域局部背景不均匀"
+        "complex_bg:partial_leak_textured" -> "部分开口且背景含纹理"
+        "complex_bg:sfx_boundary_leak",
+        "complex_bg:sfx_partial_leak",
+        "complex_bg:sfx_requires_closed_solid_bubble" -> "拟声词/艺术字背景保护"
+        "complex_bg:non_uniform_background" -> "非均匀渐变或复杂底图"
+        "unreliable_bubble:coverage_too_low" -> "气泡连通域覆盖文本不足"
+        "unreliable_bubble:eroded_mask_too_small" -> "保护边线腐蚀后安全内区过小"
+        "unreliable_bubble:too_few_background_pixels" -> "有效背景采样像素不足"
+        else -> code
     }
 
     private fun fallbackItem(

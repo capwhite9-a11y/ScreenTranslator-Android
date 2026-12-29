@@ -52,6 +52,7 @@ internal inline fun sampleLumaGrid(width: Int, height: Int, readLuma: (Int, Int)
 class FrameDiffEngine(private val gridSize: Int = DEFAULT_GRID_SIZE) {
     private var baseline: GrayscaleSample? = null
     private var pendingProbe: GrayscaleSample? = null
+    private val changedCellCounts = IntArray(TILES_PER_AXIS * TILES_PER_AXIS)
 
     @Synchronized
     fun hasBaseline(): Boolean = baseline != null
@@ -107,6 +108,8 @@ class FrameDiffEngine(private val gridSize: Int = DEFAULT_GRID_SIZE) {
             reason = when {
                 global -> "content_changed"
                 local -> "local_content_changed"
+                diff.totalChangedCells > 0 && diff.maxTileMad >= localMadThreshold(changeThreshold) ->
+                    "minor_local_noise"
                 else -> "below_threshold"
             },
             maxTileMad = diff.maxTileMad
@@ -177,14 +180,18 @@ class FrameDiffEngine(private val gridSize: Int = DEFAULT_GRID_SIZE) {
         val mad: Double,
         val activeRatio: Double,
         val maxTileMad: Double = 0.0,
-        val secondTileMad: Double = 0.0
+        val secondTileMad: Double = 0.0,
+        val maxTileChangedCells: Int = 0,
+        val totalChangedCells: Int = 0
     ) {
         fun hasLocalChange(threshold: Double): Boolean {
-            val localThreshold = maxOf(threshold * 2.4, 0.085)
-            return maxTileMad >= localThreshold && (secondTileMad >= localThreshold || maxTileMad >= 0.11)
+            val localThreshold = localMadThreshold(threshold)
+            return maxTileChangedCells >= MIN_CHANGED_CELLS_IN_TILE &&
+                maxTileMad >= localThreshold && (secondTileMad >= localThreshold || maxTileMad >= 0.11)
         }
     }
 
+    @Synchronized
     private fun computeMaskedMad(
         a: GrayscaleSample,
         b: GrayscaleSample,
@@ -218,6 +225,8 @@ class FrameDiffEngine(private val gridSize: Int = DEFAULT_GRID_SIZE) {
 
         var contentCells = 0
         var activeCells = 0
+        var changedCells = 0
+        changedCellCounts.fill(0)
         var diffSum = 0L
         val tileCounts = IntArray(TILES_PER_AXIS * TILES_PER_AXIS)
         val tileSums = LongArray(tileCounts.size)
@@ -241,6 +250,10 @@ class FrameDiffEngine(private val gridSize: Int = DEFAULT_GRID_SIZE) {
                 val tile = tileRow + gx * TILES_PER_AXIS / g
                 tileCounts[tile]++
                 tileSums[tile] += delta.toLong()
+                if (delta >= PIXEL_CHANGE_DELTA) {
+                    changedCellCounts[tile]++
+                    changedCells++
+                }
             }
         }
         if (contentCells == 0 || activeCells == 0) {
@@ -250,22 +263,27 @@ class FrameDiffEngine(private val gridSize: Int = DEFAULT_GRID_SIZE) {
         val ratio = activeCells.toDouble() / contentCells.toDouble()
         var largest = 0.0
         var second = 0.0
+        var maxTileChangedCells = 0
         for (tile in tileCounts.indices) {
             if (tileCounts[tile] < MIN_ACTIVE_CELLS_PER_TILE) continue
             val localMad = tileSums[tile] / (255.0 * tileCounts[tile])
             if (localMad >= largest) {
                 second = largest
                 largest = localMad
+                maxTileChangedCells = changedCellCounts[tile]
             } else if (localMad > second) {
                 second = localMad
             }
         }
-        return MaskedDiff(mad, ratio, largest, second)
+        return MaskedDiff(mad, ratio, largest, second, maxTileChangedCells, changedCells)
     }
 
     companion object {
         private const val TILES_PER_AXIS = 4
         private const val MIN_ACTIVE_CELLS_PER_TILE = 12
+        private const val PIXEL_CHANGE_DELTA = 18
+        private const val MIN_CHANGED_CELLS_IN_TILE = 16
+        private fun localMadThreshold(threshold: Double) = maxOf(threshold * 2.4, 0.085)
         const val DEFAULT_GRID_SIZE = 64
         const val DEFAULT_CHANGE_THRESHOLD = 0.035
         const val DEFAULT_STABILITY_THRESHOLD = 0.012

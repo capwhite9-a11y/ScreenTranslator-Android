@@ -27,6 +27,8 @@ import com.screentrans.app.databinding.ActivityMainBinding
 import com.screentrans.app.model.DisplayMode
 import com.screentrans.app.model.LangCode
 import com.screentrans.app.model.OcrScript
+import com.screentrans.app.model.SmartIdleDelay
+import com.screentrans.app.model.TranslationTriggerMode
 import com.screentrans.app.model.TranslatorSessionConfig
 import com.screentrans.app.service.TranslatorForegroundService
 import com.screentrans.app.translator.MlKitOfflineTranslator
@@ -115,6 +117,16 @@ class MainActivity : AppCompatActivity() {
         refreshOfflineModelStatus()
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
+                launch {
+                    combine(
+                        TranslatorForegroundService.isRunning,
+                        TranslatorForegroundService.activeTriggerMode
+                    ) { active, mode -> if (active) mode else null }.collect { mode ->
+                        if (mode != null) {
+                            updateSession(session.withTriggerMode(mode), notifyService = false)
+                        }
+                    }
+                }
                 combine(
                     TranslatorForegroundService.isRunning,
                     TranslatorForegroundService.lastActiveEngineLabel
@@ -215,7 +227,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun restoreSession() {
         val target = LangCode.fromCode(prefs.getString(TranslatorForegroundService.EXTRA_TARGET_LANG, null))
-        session = session.copy(
+        val modeId = prefs.getString(TranslatorForegroundService.EXTRA_TRIGGER_MODE, null)
+        val mode = when {
+            modeId != null -> TranslationTriggerMode.fromId(modeId)
+            prefs.getBoolean(TranslatorForegroundService.EXTRA_AUTO_ENABLED, session.autoTranslateEnabled) ->
+                TranslationTriggerMode.SMART_IDLE
+            else -> TranslationTriggerMode.MANUAL
+        }
+        val delayMs = SmartIdleDelay.sanitizeMillis(
+            prefs.getLong(TranslatorForegroundService.EXTRA_SMART_IDLE_DELAY_MS, SmartIdleDelay.DEFAULT_MILLIS)
+        )
+        session = session.withTriggerMode(mode).copy(
+            smartIdleDelayMs = delayMs,
             ocrScript = OcrScript.fromName(
                 prefs.getString(TranslatorForegroundService.EXTRA_OCR_SCRIPT, session.ocrScript.name)
             ),
@@ -224,9 +247,6 @@ class MainActivity : AppCompatActivity() {
             ),
             targetLang = if (target == LangCode.AUTO) session.targetLang else target,
             providerId = TranslatorRegistry.PROVIDER_AUTO,
-            autoTranslateEnabled = prefs.getBoolean(
-                TranslatorForegroundService.EXTRA_AUTO_ENABLED, session.autoTranslateEnabled
-            ),
             displayMode = DisplayMode.fromId(
                 prefs.getString(TranslatorForegroundService.EXTRA_DISPLAY_MODE, session.displayMode.id)
             ),
@@ -236,7 +256,7 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun updateSession(next: TranslatorSessionConfig) {
+    private fun updateSession(next: TranslatorSessionConfig, notifyService: Boolean = true) {
         if (session == next) return
         session = next
         prefs.edit {
@@ -244,11 +264,14 @@ class MainActivity : AppCompatActivity() {
             putString(TranslatorForegroundService.EXTRA_SOURCE_LANG, next.sourceLang.code)
             putString(TranslatorForegroundService.EXTRA_TARGET_LANG, next.targetLang.code)
             putString(TranslatorForegroundService.EXTRA_PROVIDER_ID, next.providerId)
+            putString(TranslatorForegroundService.EXTRA_TRIGGER_MODE, next.triggerMode.id)
+            putLong(TranslatorForegroundService.EXTRA_SMART_IDLE_DELAY_MS, next.smartIdleDelayMs)
             putBoolean(TranslatorForegroundService.EXTRA_AUTO_ENABLED, next.autoTranslateEnabled)
             putString(TranslatorForegroundService.EXTRA_DISPLAY_MODE, next.displayMode.id)
             putBoolean(TranslatorForegroundService.EXTRA_DEBUG_OVERLAY, next.debugOverlayEnabled)
         }
-        if (running) {
+        renderTriggerModeUi()
+        if (notifyService && running) {
             sendCommand(TranslatorForegroundService.ACTION_UPDATE_CONFIG, R.string.update_failed)
         }
     }
@@ -264,10 +287,15 @@ class MainActivity : AppCompatActivity() {
         targetMenu.bindMenu(targets, session.targetLang, { it.displayName }) {
             updateSession(session.copy(targetLang = it))
         }
-        autoSwitch.isChecked = session.autoTranslateEnabled
-        autoSwitch.setOnCheckedChangeListener { _, enabled ->
-            updateSession(session.copy(autoTranslateEnabled = enabled))
+        triggerModeMenu.bindMenu(TranslationTriggerMode.entries, session.triggerMode, { it.displayName }) {
+            updateSession(session.withTriggerMode(it))
         }
+        idleDelayMenu.bindMenu(
+            SmartIdleDelay.entries, SmartIdleDelay.fromMillis(session.smartIdleDelayMs), { it.displayName }
+        ) {
+            updateSession(session.copy(smartIdleDelayMs = it.millis))
+        }
+        renderTriggerModeUi()
         advancedToggleRow.setOnClickListener {
             advancedExpanded = !advancedExpanded
             renderAdvancedSection()
@@ -287,6 +315,18 @@ class MainActivity : AppCompatActivity() {
         advancedToggleIndicator.setText(
             if (advancedExpanded) R.string.advanced_options_expanded else R.string.advanced_options_collapsed
         )
+    }
+
+    private fun renderTriggerModeUi() = with(binding) {
+        val delay = SmartIdleDelay.fromMillis(session.smartIdleDelayMs)
+        triggerModeMenu.setText(session.triggerMode.displayName, false)
+        idleDelayMenu.setText(delay.displayName, false)
+        idleDelayLayout.visibility = if (session.isSmartIdleMode) View.VISIBLE else View.GONE
+        triggerModeSummaryText.text = if (session.isSmartIdleMode) {
+            getString(R.string.trigger_mode_smart_summary, delay.displayName.substringBefore("（"))
+        } else {
+            getString(R.string.trigger_mode_manual_summary)
+        }
     }
 
     private fun <T> MaterialAutoCompleteTextView.bindMenu(
@@ -393,6 +433,8 @@ class MainActivity : AppCompatActivity() {
             putExtra(TranslatorForegroundService.EXTRA_SOURCE_LANG, session.sourceLang.code)
             putExtra(TranslatorForegroundService.EXTRA_TARGET_LANG, session.targetLang.code)
             putExtra(TranslatorForegroundService.EXTRA_PROVIDER_ID, session.providerId)
+            putExtra(TranslatorForegroundService.EXTRA_TRIGGER_MODE, session.triggerMode.id)
+            putExtra(TranslatorForegroundService.EXTRA_SMART_IDLE_DELAY_MS, session.smartIdleDelayMs)
             putExtra(TranslatorForegroundService.EXTRA_AUTO_ENABLED, session.autoTranslateEnabled)
             putExtra(TranslatorForegroundService.EXTRA_DISPLAY_MODE, session.displayMode.id)
             putExtra(TranslatorForegroundService.EXTRA_DEBUG_OVERLAY, session.debugOverlayEnabled)

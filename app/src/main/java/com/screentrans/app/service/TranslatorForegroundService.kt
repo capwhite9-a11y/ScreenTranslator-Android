@@ -39,13 +39,16 @@ import com.screentrans.app.model.LangCode
 import com.screentrans.app.model.OcrScript
 import com.screentrans.app.model.PixelBox
 import com.screentrans.app.model.RegionStatus
+import com.screentrans.app.model.SmartIdleDelay
 import com.screentrans.app.model.TranslationItem
+import com.screentrans.app.model.TranslationTriggerMode
 import com.screentrans.app.model.TranslatorSessionConfig
 import com.screentrans.app.ocr.FrameChangeDetector
 import com.screentrans.app.ocr.GrayscaleSample
 import com.screentrans.app.ocr.MlKitOcrEngine
 import com.screentrans.app.overlay.FloatingBallView
 import com.screentrans.app.overlay.TranslationOverlayView
+import com.screentrans.app.overlay.feedbackLabel
 import com.screentrans.app.translator.TranslationException
 import com.screentrans.app.translator.TranslatorRegistry
 import java.util.Locale
@@ -84,11 +87,16 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         const val EXTRA_TARGET_LANG = "extra_target_lang"
         const val EXTRA_PROVIDER_ID = "extra_provider_id"
         const val EXTRA_AUTO_ENABLED = "extra_auto_enabled"
+        const val EXTRA_TRIGGER_MODE = "extra_trigger_mode"
+        const val EXTRA_SMART_IDLE_DELAY_MS = "extra_smart_idle_delay_ms"
         const val EXTRA_DISPLAY_MODE = "extra_display_mode"
         const val EXTRA_DEBUG_OVERLAY = "extra_debug_overlay"
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+        private val _activeTriggerMode = MutableStateFlow(TranslationTriggerMode.MANUAL)
+        val activeTriggerMode: StateFlow<TranslationTriggerMode> = _activeTriggerMode.asStateFlow()
 
         private val _lastActiveEngineLabel = MutableStateFlow("")
         val lastActiveEngineLabel: StateFlow<String> = _lastActiveEngineLabel.asStateFlow()
@@ -130,6 +138,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     private var lastDisplayRotation = -1
     private var acceptFastSamplesAfterNanos = 0L
     private var cleanCaptureInProgress = false
+    private var fastSamplingActive = false
     private var session = TranslatorSessionConfig()
     private var lastRenderFrame: InPlaceRenderFrame? = null
     private var lastCapturedMeta: FrameCaptureMetadata? = null
@@ -167,7 +176,8 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     private fun startSession(intent: Intent) {
-        promoteToForeground()
+        val initial = readSession(intent)
+        promoteToForeground(initial)
         val code = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
         val data = IntentCompat.getParcelableExtra(intent, EXTRA_RESULT_DATA, Intent::class.java)
         if (code != Activity.RESULT_OK || data == null) {
@@ -199,7 +209,10 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
             context,
             onSingleTap = ::requestManualFrame,
             onToggleAuto = {
-                updateSession(session.copy(autoTranslateEnabled = !session.autoTranslateEnabled))
+                val mode = if (session.isSmartIdleMode) TranslationTriggerMode.MANUAL
+                    else TranslationTriggerMode.SMART_IDLE
+                updateSession(session.withTriggerMode(mode))
+                toast("已切换：${mode.feedbackLabel(session.smartIdleDelayMs)}")
             },
             onCloseRequest = ::stopSession
         )
@@ -208,7 +221,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         overlay.onOccupiedScreenBoxesChanged = ::refreshProbeExclusions
         lastDisplayRotation = displayRotationDegrees()
         refreshProbeGeometry()
-        updateSession(readSession(intent))
+        updateSession(initial)
         _isRunning.value = true
         scope.launch {
             capture.awaitStop()
@@ -226,7 +239,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         )
     }
 
-    private fun promoteToForeground() {
+    private fun promoteToForeground(config: TranslatorSessionConfig) {
         val name = getString(R.string.app_name)
         val manager = requireNotNull(getSystemService(NotificationManager::class.java))
         manager.createNotificationChannel(
@@ -243,7 +256,8 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setContentTitle(name)
-            .setContentText("屏幕共享中，点按悬浮球翻译，长按切换自动连翻")
+            .setContentText("${config.triggerMode.feedbackLabel(config.smartIdleDelayMs)}，点按悬浮球立即翻译，长按切换模式")
+            .setOnlyAlertOnce(true)
             .setContentIntent(open)
             .setOngoing(true)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
@@ -263,15 +277,24 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         targetLang = LangCode.fromCode(intent.getStringExtra(EXTRA_TARGET_LANG))
             .takeUnless { it == LangCode.AUTO } ?: session.targetLang,
         providerId = intent.getStringExtra(EXTRA_PROVIDER_ID) ?: session.providerId,
-        autoTranslateEnabled = intent.getBooleanExtra(EXTRA_AUTO_ENABLED, session.autoTranslateEnabled),
+        smartIdleDelayMs = SmartIdleDelay.sanitizeMillis(
+            intent.getLongExtra(EXTRA_SMART_IDLE_DELAY_MS, SmartIdleDelay.DEFAULT_MILLIS)
+        ),
         displayMode = DisplayMode.fromId(intent.getStringExtra(EXTRA_DISPLAY_MODE) ?: session.displayMode.id),
         debugOverlayEnabled = intent.getBooleanExtra(EXTRA_DEBUG_OVERLAY, session.debugOverlayEnabled)
+    ).withTriggerMode(
+        intent.getStringExtra(EXTRA_TRIGGER_MODE)?.let { TranslationTriggerMode.fromId(it) }
+            ?: if (intent.getBooleanExtra(EXTRA_AUTO_ENABLED, session.isSmartIdleMode)) {
+                TranslationTriggerMode.SMART_IDLE
+            } else {
+                TranslationTriggerMode.MANUAL
+            }
     )
 
     private fun updateSession(next: TranslatorSessionConfig, refreshUnchangedConfig: Boolean = false) {
         val previous = session
-        val translationSettingsChanged = previous.copy(
-            autoTranslateEnabled = next.autoTranslateEnabled,
+        val translationSettingsChanged = previous.withTriggerMode(next.triggerMode).copy(
+            smartIdleDelayMs = next.smartIdleDelayMs,
             autoIntervalMillis = next.autoIntervalMillis,
             displayMode = next.displayMode,
             debugOverlayEnabled = next.debugOverlayEnabled
@@ -279,6 +302,8 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         val presentationChanged = previous.displayMode != next.displayMode ||
             previous.debugOverlayEnabled != next.debugOverlayEnabled
         session = next
+        coordinator.setSmartIdleDelayMs(session.smartIdleDelayMs)
+        _activeTriggerMode.value = next.triggerMode
         // The API settings live on a separate screen and can change without changing the session fields.
         if (translationSettingsChanged || (refreshUnchangedConfig && previous == next)) {
             coordinator.onConfigChanged(clearOverlay = translationSettingsChanged)
@@ -286,13 +311,17 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         } else if (presentationChanged) {
             refreshDisplayedFramePresentation()
         }
-        if (previous.autoTranslateEnabled != next.autoTranslateEnabled) {
-            setFastSampling(next.autoTranslateEnabled)
+        val starting = !_isRunning.value
+        val modeChanged = previous.triggerMode != next.triggerMode
+        val delayChanged = previous.smartIdleDelayMs != next.smartIdleDelayMs
+        if (starting || modeChanged) {
+            syncFastSampling(forceReset = true)
         }
-        if (previous.autoTranslateEnabled != next.autoTranslateEnabled ||
-            previous.autoIntervalMillis != next.autoIntervalMillis
-        ) {
-            ball.setAutoMode(next.autoTranslateEnabled)
+        if (starting || modeChanged || delayChanged) {
+            ball.setTriggerMode(next.triggerMode, next.smartIdleDelayMs)
+            if (!starting) promoteToForeground(next)
+        }
+        if (starting || modeChanged || delayChanged || previous.autoIntervalMillis != next.autoIntervalMillis) {
             scheduleAuto()
         }
     }
@@ -337,7 +366,18 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         }
     }
 
+    private fun syncFastSampling(forceReset: Boolean = false) {
+        if (!::capture.isInitialized || !::overlay.isInitialized) return
+        val shouldMonitor = session.isSmartIdleMode || overlay.isShowingOverlay() || frameJob?.isActive == true
+        if (shouldMonitor && (!fastSamplingActive || forceReset)) {
+            setFastSampling(true)
+        } else if (!shouldMonitor && (fastSamplingActive || forceReset)) {
+            setFastSampling(false)
+        }
+    }
+
     private fun setFastSampling(enabled: Boolean) {
+        fastSamplingActive = enabled
         acceptFastSamplesAfterNanos = System.nanoTime()
         pendingFastProbe.set(null)
         if (!enabled) {
@@ -368,8 +408,10 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
 
     private fun handleFastProbe(probe: PendingFastProbe) {
         val fast = probe.frame
+        val manualClearOnly = !session.isSmartIdleMode
         // All View state and coordinator host callbacks are confined to the main thread.
-        if (!session.autoTranslateEnabled || cleanCaptureInProgress || ball.interacting ||
+        if ((manualClearOnly && !overlay.isShowingOverlay() && frameJob?.isActive != true) ||
+            cleanCaptureInProgress || ball.interacting ||
             fast.capturedNanos < acceptFastSamplesAfterNanos
         ) return
         val rotation = displayRotationDegrees()
@@ -393,8 +435,13 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         val contentBounds = map(geometry.safeScreenBounds) ?: frameBounds
         val excluded = geometry.excludedOverlayBoxes.mapNotNull(::map)
         if (coordinator.onFastProbeSample(fast.sample, contentBounds, excluded, fast.frameId, fast.capturedNanos)) {
-            frameJob?.cancel()
             slowSettleJob?.cancel()
+            frameJob?.cancel()
+            if (manualClearOnly) {
+                // 手动翻译模式：翻页/滑动瞬间立即清旧译文与补丁并取消在途旧任务，但绝不自动重新翻译。
+                syncFastSampling()
+                return
+            }
             val contentVersion = coordinator.currentContentVersion()
             val settle = scope.launch(start = CoroutineStart.LAZY) {
                 pipelineLock.withLock { coordinator.onFastChangeSettleAndTranslate(contentVersion) }
@@ -413,25 +460,37 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         coordinator.onEnvironmentChanged(reason)
         frameJob?.cancel()
         refreshProbeGeometry()
-        if (session.autoTranslateEnabled) capture.warmUpReader()
+        syncFastSampling()
+        if (fastSamplingActive) capture.warmUpReader()
     }
 
     private fun fastClearDiagnosticsSummary(): String {
         val requested = AutoTranslateCoordinator.EVT_CLEAR_REQUESTED
         val detect = diagnostics.computeStageLatencyMs(AutoTranslateCoordinator.EVT_FAST_CHANGE_DETECTED, requested)
         val render = diagnostics.computeStageLatencyMs(requested, AutoTranslateCoordinator.EVT_CLEAR_RENDERED)
-        return String.format(Locale.US,
-            "P0-A 检测→请求 中位/最大 %.1f/%.1f ms (n=%d) · 请求→清除 %.1f/%.1f ms (n=%d)",
-            detect.medianMs, detect.maxMs, detect.sampleCount,
-            render.medianMs, render.maxMs, render.sampleCount
-        )
-
+        if (detect.sampleCount == 0 && render.sampleCount == 0) {
+            return "P0-A 清层统计：暂无有效统计样本（翻页或滑动触发清层后自动记录）"
+        }
+        val detectPart = if (detect.sampleCount > 0) {
+            String.format(Locale.US, "检测→请求 %.1f/%.1f ms (n=%d)", detect.medianMs, detect.maxMs, detect.sampleCount)
+        } else {
+            "检测→请求 暂无有效样本"
+        }
+        val renderPart = if (render.sampleCount > 0) {
+            String.format(Locale.US, "请求→清除 %.1f/%.1f ms (n=%d)", render.medianMs, render.maxMs, render.sampleCount)
+        } else {
+            "请求→清除 暂无有效样本"
+        }
+        return "P0-A 清层统计（中位/最大）：$detectPart · $renderPart"
     }
 
     private fun scheduleAuto() {
         autoJob?.cancel()
-        autoJob = scope.launchAutoTicks(session.autoTranslateEnabled, session.autoIntervalMillis) {
-            if (frameJob?.isCompleted != false) {
+        val interval = maxOf(session.autoIntervalMillis, session.smartIdleDelayMs)
+        autoJob = scope.launchAutoTicks(session.isSmartIdleMode, interval) {
+            if (slowSettleJob?.isActive != true && frameJob?.isActive != true &&
+                !coordinator.isIdleCountdownPending()
+            ) {
                 val tick = launch(start = CoroutineStart.LAZY) {
                     pipelineLock.withLock {
                         try {
@@ -455,12 +514,14 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     private fun requestManualFrame() {
+        slowSettleJob?.cancel()
         frameJob?.cancel()
         val manual = scope.launch(start = CoroutineStart.LAZY) {
             // A cancelled ML Kit task may still be reading the bitmap. Let its cleanup finish first.
             pipelineLock.withLock { coordinator.onManualTrigger() }
         }
         frameJob = manual
+        syncFastSampling()
         manual.start()
     }
 
@@ -468,6 +529,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         // Invalidate the generation before cancellation can run the capture cleanup.
         coordinator.onUserDismiss()
         frameJob?.cancel()
+        syncFastSampling()
     }
 
     override fun isUserInteractingWithBall(): Boolean = ball.interacting
@@ -748,6 +810,8 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         )
         lastRenderFrame = synced
         overlay.showInPlaceFrame(synced)
+        // 手动模式下显示译文后自动开启轻量级换页清层监测（仅清旧层，不自动重翻）。
+        syncFastSampling()
     }
 
     override fun hideOverlay() {
@@ -757,6 +821,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         val ver = coordinator.currentContentVersion()
         val fid = coordinator.currentFrameId()
         Choreographer.getInstance().postFrameCallback { coordinator.notifyClearRendered(ver, fid) }
+        syncFastSampling()
     }
 
     override fun setBusy(busy: Boolean) = ball.setBusy(busy)
@@ -800,6 +865,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
             overlay.detachFromWindow(windows)
         }
         _isRunning.value = false
+        _activeTriggerMode.value = TranslationTriggerMode.MANUAL
         _lastActiveEngineLabel.value = ""
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         super.onDestroy()

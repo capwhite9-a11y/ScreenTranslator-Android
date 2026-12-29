@@ -39,16 +39,17 @@ import kotlinx.coroutines.withContext
 
 class MlKitOcrEngine : OcrEngine {
     companion object {
-        private const val MAX_REOCR_REGIONS = 3
-        private const val REOCR_PADDING_PX = 6
+        private const val MAX_REOCR_REGIONS = 5
+        private const val REOCR_PADDING_PX = 10
         private const val REOCR_SCALE = 2
-        private const val REOCR_SMALL_EDGE_PX = 24
-        private const val REOCR_LOW_CONFIDENCE = 0.72f
+        private const val REOCR_SMALL_SCALE = 3
+        private const val REOCR_SMALL_EDGE_PX = 28
+        private const val REOCR_LOW_CONFIDENCE = 0.78f
         private const val REOCR_MIN_AREA_PX = 36L
-        private const val REOCR_MAX_AREA_PX = 180_000L
-        private const val REOCR_MAX_SIDE_PX = 960
-        private const val REOCR_MAX_SCALED_SIDE_PX = 1280
-        private const val REOCR_BORDER_PAD_PX = 10
+        private const val REOCR_MAX_AREA_PX = 220_000L
+        private const val REOCR_MAX_SIDE_PX = 1020
+        private const val REOCR_MAX_SCALED_SIDE_PX = 1440
+        private const val REOCR_BORDER_PAD_PX = 16
     }
 
     private val recognizers = EnumMap<OcrScript, TextRecognizer>(OcrScript::class.java)
@@ -345,8 +346,11 @@ class MlKitOcrEngine : OcrEngine {
             var padded: Bitmap? = null
             try {
                 cropped = Bitmap.createBitmap(image, cropBox.left, cropBox.top, cropBox.width, cropBox.height)
-                val targetW = (cropBox.width * REOCR_SCALE).coerceAtMost(REOCR_MAX_SCALED_SIDE_PX)
-                val targetH = (cropBox.height * REOCR_SCALE).coerceAtMost(REOCR_MAX_SCALED_SIDE_PX)
+                val minColDim = region.columnBoxesInOrder.minOfOrNull { minOf(it.width, it.height) }
+                    ?: minOf(region.sourceBoundsInFrame.width, region.sourceBoundsInFrame.height)
+                val upscale = if (minColDim < REOCR_SMALL_EDGE_PX) REOCR_SMALL_SCALE else REOCR_SCALE
+                val targetW = (cropBox.width * upscale).coerceAtMost(REOCR_MAX_SCALED_SIDE_PX)
+                val targetH = (cropBox.height * upscale).coerceAtMost(REOCR_MAX_SCALED_SIDE_PX)
                 val scaleX = targetW.toFloat() / cropBox.width.toFloat()
                 val scaleY = targetH.toFloat() / cropBox.height.toFloat()
                 scaled = Bitmap.createScaledBitmap(cropped, targetW, targetH, true)
@@ -421,9 +425,28 @@ class MlKitOcrEngine : OcrEngine {
         val minColDim = region.columnBoxesInOrder.minOfOrNull { minOf(it.width, it.height) }
             ?: minOf(box.width, box.height)
         if (minColDim < REOCR_SMALL_EDGE_PX) return true
-        val textLen = region.mergedSourceText.count { !it.isWhitespace() }
-        if (region.orientation == TextOrientation.VERTICAL && textLen <= 4 && box.height >= 120) return true
+        val trimmed = region.mergedSourceText.trim()
+        val textLen = trimmed.count { !it.isWhitespace() }
+        // 竖排过短残字或高框低字密（常见于首尾字漏识）
+        if (region.orientation == TextOrientation.VERTICAL && (textLen <= 3 || (textLen <= 5 && box.height >= 120))) {
+            return true
+        }
+        // 通用文字体系异常信号：日文假名/汉字结尾紧跟孤立 ASCII 数字/句点（常见于 ？/！ 被误识为 9./1.）
+        if (hasTrailingAsciiPunctConfusion(trimmed)) return true
         return false
+    }
+
+    private fun hasTrailingAsciiPunctConfusion(text: String): Boolean {
+        if (text.length < 2) return false
+        val hasJapaneseKana = text.codePoints().anyMatch {
+            val s = UnicodeScript.of(it)
+            s == UnicodeScript.HIRAGANA || s == UnicodeScript.KATAKANA
+        }
+        if (!hasJapaneseKana) return false
+        val tail = text.takeLast(2)
+        return (tail.last() in '0'..'9') ||
+            (tail.last() == '.' && tail.first() in '0'..'9') ||
+            (tail.last() == '!' || tail.last() == '?' || tail.last() == '9')
     }
 
     private fun computeSafeClusterCrop(
@@ -435,8 +458,18 @@ class MlKitOcrEngine : OcrEngine {
         val b = region.sourceBoundsInFrame
         val avgColW = region.columnBoxesInOrder.map { it.width }.average().takeIf { !it.isNaN() }
             ?: b.width.toDouble()
-        val padX = (avgColW * 0.32).toInt().coerceIn(10, 32)
-        val padY = (avgColW * 0.22).toInt().coerceIn(8, 24)
+        val isVertical = region.orientation == TextOrientation.VERTICAL
+        // 竖排上下留出 1+ 字高安全边距以补全被截断的首字与尾标点，同时严格裁切避免带入相邻气泡
+        val padX = if (isVertical) {
+            (avgColW * 0.55).toInt().coerceIn(18, 48)
+        } else {
+            (avgColW * 0.35).toInt().coerceIn(14, 40)
+        }
+        val padY = if (isVertical) {
+            (avgColW * 1.15).toInt().coerceIn(28, 64)
+        } else {
+            (avgColW * 0.45).toInt().coerceIn(14, 36)
+        }
         var left = (b.left - padX).coerceAtLeast(0)
         var top = (b.top - padY).coerceAtLeast(0)
         var right = (b.right + padX).coerceAtMost(frameWidth)

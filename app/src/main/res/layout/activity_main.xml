@@ -236,40 +236,46 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="16dp" />
 
-                    <LinearLayout
+                    <com.google.android.material.textfield.TextInputLayout
+                        style="@style/ConsoleDropdown"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="10dp"
-                        android:gravity="center_vertical"
-                        android:orientation="horizontal">
+                        android:layout_marginTop="12dp"
+                        android:hint="@string/trigger_mode_label">
 
-                        <LinearLayout
-                            android:layout_width="0dp"
+                        <com.google.android.material.textfield.MaterialAutoCompleteTextView
+                            android:id="@+id/triggerModeMenu"
+                            android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginEnd="12dp"
-                            android:layout_weight="1"
-                            android:orientation="vertical">
+                            android:inputType="none"
+                            android:saveEnabled="false"
+                            android:singleLine="true" />
+                    </com.google.android.material.textfield.TextInputLayout>
 
-                            <TextView
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:text="@string/auto_label"
-                                android:textAppearance="?attr/textAppearanceBodyLarge" />
+                    <com.google.android.material.textfield.TextInputLayout
+                        android:id="@+id/idleDelayLayout"
+                        style="@style/ConsoleDropdown"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:visibility="gone"
+                        android:hint="@string/smart_idle_delay_label">
 
-                            <TextView
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:text="@string/auto_detail"
-                                android:textAppearance="@style/SupportingText" />
-                        </LinearLayout>
-
-                        <com.google.android.material.materialswitch.MaterialSwitch
-                            android:id="@+id/autoSwitch"
-                            android:layout_width="wrap_content"
+                        <com.google.android.material.textfield.MaterialAutoCompleteTextView
+                            android:id="@+id/idleDelayMenu"
+                            android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:contentDescription="@string/auto_label"
-                            android:saveEnabled="false" />
-                    </LinearLayout>
+                            android:inputType="none"
+                            android:saveEnabled="false"
+                            android:singleLine="true" />
+                    </com.google.android.material.textfield.TextInputLayout>
+
+                    <TextView
+                        android:id="@+id/triggerModeSummaryText"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:textAppearance="@style/SupportingText" />
 
                     <com.google.android.material.divider.MaterialDivider
                         android:layout_width="match_parent"

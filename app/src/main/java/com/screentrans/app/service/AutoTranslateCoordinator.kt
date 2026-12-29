@@ -68,6 +68,9 @@ class AutoTranslateCoordinator<Frame, Item>(
     @Volatile
     private var dismissedCurrentPage = false
 
+    @Volatile
+    private var idleDelayMs: Long = stabilizeDelayMs.coerceAtLeast(100L)
+
     // Serialize short state transitions and overlay commits only. No suspension or OCR under this lock.
     private val stateLock = Any()
     private var lastCommittedSignature: String? = null
@@ -76,6 +79,7 @@ class AutoTranslateCoordinator<Frame, Item>(
     private var pendingChange: PageChange? = null
     private var dismissedProbe: Probe? = null
     private var settlingVersion: Long? = null
+    private var manualCaptureVersion: Long? = null
 
     private data class Version(val content: Long, val geometry: Long, val frame: Long)
     private data class Probe(val sample: GrayscaleSample, val bounds: PixelBox, val excluded: List<PixelBox>)
@@ -91,6 +95,13 @@ class AutoTranslateCoordinator<Frame, Item>(
     fun currentGeometryVersion(): Long = geometryVersion.get()
     fun currentFrameId(): Long = latestFrameId.get()
     fun isCurrentPageDismissed(): Boolean = dismissedCurrentPage
+
+    fun setSmartIdleDelayMs(millis: Long) {
+        idleDelayMs = millis.coerceAtLeast(100L)
+    }
+
+    fun currentSmartIdleDelayMs(): Long = idleDelayMs
+    fun isIdleCountdownPending(): Boolean = synchronized(stateLock) { pendingChange != null }
 
     fun isTaskValid(contentVersion: Long, geometryVersion: Long = currentGeometryVersion()): Boolean =
         contentVersion == this.contentVersion.get() && geometryVersion == this.geometryVersion.get() &&
@@ -127,6 +138,7 @@ class AutoTranslateCoordinator<Frame, Item>(
             lastCommittedSignature = null
             // A dismissal during settling belongs to the candidate, even before clean capture.
             dismissedProbe = pendingChange?.probe ?: dismissedProbe
+            pendingChange?.let { record(EVT_IDLE_COUNTDOWN_CANCELLED, it.version, "user_dismissed") }
             pendingChange = null
             diffEngine.clearPendingProbe()
             host.hideOverlay()
@@ -180,14 +192,13 @@ class AutoTranslateCoordinator<Frame, Item>(
         frameId: Long = 0L,
         capturedNanos: Long = System.nanoTime()
     ): Boolean = synchronized(stateLock) {
-        if (host.isUserInteractingWithBall() || !diffEngine.hasBaseline()) return false
+        if (host.isUserInteractingWithBall() || manualCaptureVersion == currentContentVersion()) return false
         if (frameId > 0 && frameId <= currentFrameId()) return false
         val probe = Probe(sample, contentBounds, excludedBoxes)
         // During settling the clean baseline is still the previous page. Repeated samples of
         // the candidate must not restart the delay. A return to the clean baseline still changes it.
-        val baselineDiff = probeForChange(probe)
         val previous = pendingChange?.probe
-        val result = if (previous != null) compare(previous, probe) else baselineDiff
+        val result = if (previous != null) compare(previous, probe) else probeForChange(probe)
         if (!result.changed) return false
         latestFrameId.set(frameId)
         beginChange(probe, result, capturedNanos)
@@ -198,8 +209,18 @@ class AutoTranslateCoordinator<Frame, Item>(
         previous.sample, probe.sample, probe.bounds, previous.excluded + probe.excluded, changeThreshold
     )
 
-    private fun probeForChange(probe: Probe): FrameProbeResult = dismissedProbe?.let { compare(it, probe) }
-        ?: diffEngine.probeAgainstBaseline(probe.sample, probe.bounds, probe.excluded, changeThreshold)
+    private fun probeForChange(probe: Probe): FrameProbeResult {
+        dismissedProbe?.let { return compare(it, probe) }
+        if (diffEngine.hasBaseline()) {
+            return diffEngine.probeAgainstBaseline(probe.sample, probe.bounds, probe.excluded, changeThreshold)
+        }
+        if (dismissedCurrentPage) {
+            // Dismissal preceded even the first sample. Anchor it without triggering OCR.
+            dismissedProbe = probe
+            return FrameProbeResult(false, 0.0, 0.0, "dismissed_without_baseline")
+        }
+        return FrameProbeResult(true, 1.0, 1.0, "initial_idle_candidate")
+    }
 
     private fun beginChange(probe: Probe, result: FrameProbeResult, capturedNanos: Long?): PageChange {
         val fast = capturedNanos != null
@@ -207,6 +228,7 @@ class AutoTranslateCoordinator<Frame, Item>(
         val current = version()
         val wasDismissed = pendingChange?.previousDismissed ?: dismissedCurrentPage
         val change = PageChange(current, probe, fast, wasDismissed)
+        pendingChange?.let { record(EVT_IDLE_COUNTDOWN_RESET, it.version, "page_changed") }
         pendingChange = change
         dismissedCurrentPage = false
         lastCommittedSignature = null
@@ -221,12 +243,13 @@ class AutoTranslateCoordinator<Frame, Item>(
         } else {
             record(EVT_PROBE_CHANGE, current, result.reason, mad = result.mad)
         }
-        if (visible) {
+        if (visible || fast) {
             host.hideOverlay()
             val reason = if (fast) "fast_invalidation" else "scroll_or_page_change"
             record(EVT_CLEAR_REQUESTED, current, reason, overlayVisible = false)
-            record(EVT_OVERLAY_HIDE, current, reason, overlayVisible = false)
+            if (visible) record(EVT_OVERLAY_HIDE, current, reason, overlayVisible = false)
         }
+        diffEngine.clearPendingProbe()
         diffEngine.evaluateStability(probe.sample, probe.bounds, probe.excluded, stabilityThreshold)
         return change
     }
@@ -249,15 +272,11 @@ class AutoTranslateCoordinator<Frame, Item>(
                 record(EVT_PROBE_SKIP, version(), "ball_interacting")
                 return
             }
+            if (manualCaptureVersion == currentContentVersion()) return
             pending = pendingChange
-            initial = !diffEngine.hasBaseline()
-            if (initial) {
-                if (dismissedCurrentPage) {
-                    record(EVT_PROBE_SKIP, version(), "dismissed_without_baseline")
-                    return
-                }
-                contentVersion.incrementAndGet()
-            }
+            // Preserve immediate legacy startup. Smart Idle presets start at 500 ms.
+            initial = pending == null && !dismissedCurrentPage && !diffEngine.hasBaseline() && idleDelayMs < 500L
+            if (initial) contentVersion.incrementAndGet()
             start = version()
         }
         if (initial) {
@@ -307,16 +326,29 @@ class AutoTranslateCoordinator<Frame, Item>(
             settlingVersion = expected.content
         }
         try {
-            val confirmAttempts = if (change.fast) 2 else 1
+            val waitMs = idleDelayMs
+            val confirmAttempts = if (change.fast && waitMs < 500L) 2 else 1
             var previous = change.probe
             repeat(confirmAttempts) { attempt ->
-                host.awaitSettleDelay(stabilizeDelayMs)
-                if (!validate(expected, "generation_changed_during_stabilize") || host.isUserInteractingWithBall()) return
+                record(EVT_IDLE_COUNTDOWN_START, expected, "await_stability")
+                try {
+                    host.awaitSettleDelay(waitMs)
+                } catch (_: CancellationException) {
+                    record(EVT_IDLE_COUNTDOWN_CANCELLED, expected, "delay_cancelled")
+                    return
+                }
+                if (!validate(expected, "generation_changed_during_stabilize") || host.isUserInteractingWithBall()) {
+                    record(EVT_IDLE_COUNTDOWN_CANCELLED, expected, "interrupted_during_delay")
+                    return
+                }
                 val confirm = captureProbe()
                 val canTranslate = synchronized(stateLock) {
                     if (!validate(expected, "generation_changed_during_stabilize") ||
                         host.isUserInteractingWithBall()
-                    ) return
+                    ) {
+                        record(EVT_IDLE_COUNTDOWN_CANCELLED, expected, "interrupted_during_confirm")
+                        return
+                    }
                     if (confirm == null) {
                         record(EVT_PROBE_SKIP, expected, "confirm_capture_null")
                         return
@@ -340,7 +372,7 @@ class AutoTranslateCoordinator<Frame, Item>(
                     previous = confirm
                     if (!stability.changed) {
                         record(EVT_PROBE_STABILIZING, expected, stability.reason, mad = stability.mad)
-                        if (!change.fast) {
+                        if (!change.fast && waitMs < 500L) {
                             pendingChange = null
                             dismissedCurrentPage = change.previousDismissed
                         } else if (attempt == confirmAttempts - 1) {
@@ -348,6 +380,7 @@ class AutoTranslateCoordinator<Frame, Item>(
                             pendingChange = change.copy(probe = confirm)
                         }
                     }
+                    if (stability.changed) record(EVT_IDLE_TRIGGERED, expected, "stable_page")
                     stability.changed
                 }
                 if (canTranslate) {
@@ -365,14 +398,22 @@ class AutoTranslateCoordinator<Frame, Item>(
 
     suspend fun onManualTrigger() {
         val expected = synchronized(stateLock) {
+            pendingChange?.let { record(EVT_IDLE_COUNTDOWN_CANCELLED, it.version, "manual_override") }
             contentVersion.incrementAndGet()
+            manualCaptureVersion = currentContentVersion()
             dismissedCurrentPage = false
             pendingChange = null
             dismissedProbe = null
             diffEngine.clearPendingProbe()
             version()
         }
-        executeCleanPipeline(false, "manual_tap", expected)
+        try {
+            executeCleanPipeline(false, "manual_tap", expected)
+        } finally {
+            synchronized(stateLock) {
+                if (manualCaptureVersion == expected.content) manualCaptureVersion = null
+            }
+        }
     }
 
     private suspend fun executeCleanPipeline(automatic: Boolean, triggerReason: String, expected: Version) {
@@ -412,6 +453,7 @@ class AutoTranslateCoordinator<Frame, Item>(
                         record(EVT_OVERLAY_HIDE, expected, "clean_capture_page_change", taskId, overlayVisible = false)
                     }
                     diffEngine.commitBaseline(cleanSample)
+                    manualCaptureVersion = null
                     pendingChange = null
                     dismissedProbe = null
                 }
@@ -483,6 +525,11 @@ class AutoTranslateCoordinator<Frame, Item>(
 
     companion object {
         const val DEFAULT_STABILIZE_DELAY_MS = 350L
+        const val DEFAULT_SMART_IDLE_DELAY_MS = 1_500L
+        const val EVT_IDLE_COUNTDOWN_START = "IDLE_COUNTDOWN_START"
+        const val EVT_IDLE_COUNTDOWN_RESET = "IDLE_COUNTDOWN_RESET"
+        const val EVT_IDLE_COUNTDOWN_CANCELLED = "IDLE_COUNTDOWN_CANCELLED"
+        const val EVT_IDLE_TRIGGERED = "IDLE_TRIGGERED"
 
         const val EVT_PROBE_SKIP = "PROBE_SKIP"
         const val EVT_PROBE_CHANGE = "PROBE_CHANGE"

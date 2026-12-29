@@ -133,6 +133,45 @@ data class TranslatorConfig(
 }
 
 /**
+ * 翻译触发模式：
+ * - [MANUAL]：纯手动翻译（仅点击悬浮球时触发）
+ * - [SMART_IDLE]：智能停留翻译（翻页/滑动瞬间立即清旧层，画面持续稳定达到设定时长后自动翻译一次）
+ */
+enum class TranslationTriggerMode(val id: String, val displayName: String) {
+    MANUAL("manual", "手动翻译"),
+    SMART_IDLE("smart_idle", "智能停留翻译");
+
+    companion object {
+        fun fromId(id: String?): TranslationTriggerMode =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: MANUAL
+    }
+}
+
+/**
+ * 智能停留翻译可选等待时长（默认推荐 1.5 秒）
+ */
+enum class SmartIdleDelay(val millis: Long, val displayName: String) {
+    MS_500(500L, "0.5 秒"),
+    MS_1000(1_000L, "1 秒"),
+    MS_1500(1_500L, "1.5 秒（推荐）"),
+    MS_2000(2_000L, "2 秒"),
+    MS_3000(3_000L, "3 秒"),
+    MS_5000(5_000L, "5 秒");
+
+    companion object {
+        const val DEFAULT_MILLIS = 1_500L
+
+        fun fromMillis(millis: Long): SmartIdleDelay =
+            entries.firstOrNull { it.millis == millis } ?: MS_1500
+
+        fun sanitizeMillis(millis: Long): Long = when {
+            millis <= 0L -> DEFAULT_MILLIS
+            else -> entries.firstOrNull { it.millis == millis }?.millis ?: millis.coerceIn(500L, 5_000L)
+        }
+    }
+}
+
+/**
  * 悬浮翻译运行配置（MainActivity 与 ForegroundService 共享）
  *
  * 默认 providerId = "auto"：
@@ -145,7 +184,21 @@ data class TranslatorSessionConfig(
     val targetLang: LangCode = LangCode.ZH_CN,
     val providerId: String = "auto",
     val autoTranslateEnabled: Boolean = false,
+    val triggerMode: TranslationTriggerMode = if (autoTranslateEnabled) {
+        TranslationTriggerMode.SMART_IDLE
+    } else {
+        TranslationTriggerMode.MANUAL
+    },
+    val smartIdleDelayMs: Long = SmartIdleDelay.DEFAULT_MILLIS,
     val autoIntervalMillis: Long = 1_800L,
     val displayMode: DisplayMode = DisplayMode.MANGA_INPLACE,
     val debugOverlayEnabled: Boolean = false
-)
+) {
+    val isSmartIdleMode: Boolean
+        get() = triggerMode == TranslationTriggerMode.SMART_IDLE || autoTranslateEnabled
+
+    fun withTriggerMode(mode: TranslationTriggerMode): TranslatorSessionConfig = copy(
+        triggerMode = mode,
+        autoTranslateEnabled = (mode == TranslationTriggerMode.SMART_IDLE)
+    )
+}

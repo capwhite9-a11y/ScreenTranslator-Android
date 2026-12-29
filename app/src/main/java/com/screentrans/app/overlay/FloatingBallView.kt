@@ -18,7 +18,15 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.TextView
 import com.screentrans.app.model.PixelBox
+import com.screentrans.app.model.SmartIdleDelay
+import com.screentrans.app.model.TranslationTriggerMode
 import kotlin.math.roundToInt
+
+internal fun TranslationTriggerMode.feedbackLabel(idleDelayMs: Long): String {
+    if (this == TranslationTriggerMode.MANUAL) return displayName
+    val seconds = (SmartIdleDelay.sanitizeMillis(idleDelayMs) / 1000.0).toString().removeSuffix(".0")
+    return "$displayName（${seconds}秒）"
+}
 
 class FloatingBallView(
     context: Context,
@@ -112,14 +120,22 @@ class FloatingBallView(
     }
 
     fun setAutoMode(enabled: Boolean) {
-        ball.text = if (enabled) "自" else "译"
-        ball.background = if (enabled) {
+        setTriggerMode(if (enabled) TranslationTriggerMode.SMART_IDLE else TranslationTriggerMode.MANUAL)
+    }
+
+    fun setTriggerMode(mode: TranslationTriggerMode, idleDelayMs: Long = SmartIdleDelay.DEFAULT_MILLIS) {
+        val smart = mode == TranslationTriggerMode.SMART_IDLE
+        ball.text = if (smart) "智" else "译"
+        ball.background = if (smart) {
             circle(0xFF10B981.toInt(), 0xFF047857.toInt())
         } else {
             circle(0xFF3B82F6.toInt(), 0xFF4338CA.toInt())
         }
-        val mode = if (enabled) "自动翻译已开启" else "手动翻译"
-        ball.contentDescription = "$mode，点击翻译，长按切换自动模式，拖动调整位置"
+        ball.contentDescription = if (smart) {
+            "${mode.feedbackLabel(idleDelayMs)}，点按立即翻译，长按切回手动模式，拖动调整位置"
+        } else {
+            "手动翻译模式，点按立即翻译，长按切换智能停留翻译，拖动调整位置"
+        }
     }
 
     fun setVisibleForCapture(visible: Boolean) {

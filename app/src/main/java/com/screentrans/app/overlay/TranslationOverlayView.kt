@@ -27,6 +27,7 @@ import android.widget.TextView
 import com.screentrans.app.model.DebugPreviewStage
 import com.screentrans.app.model.DisplayMode
 import com.screentrans.app.model.InPlaceRenderFrame
+import com.screentrans.app.model.InPlaceRenderItem
 import com.screentrans.app.model.PixelBox
 import com.screentrans.app.model.Point2i
 import com.screentrans.app.model.RegionStatus
@@ -84,7 +85,13 @@ class TranslationOverlayView(
     private var debugControlPinned = false
     private var debugPinnedFrameId = -1L
 
-    private val patchPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+    private val patchPaint = Paint().apply {
+        alpha = 255
+        isFilterBitmap = false
+        isDither = false
+        xfermode = null
+        colorFilter = null
+    }.apply {
         alpha = 255
         xfermode = null
         colorFilter = null
@@ -290,6 +297,7 @@ class TranslationOverlayView(
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
+            alpha = 1f
             windowAnimations = 0
             applyCutoutMode(this)
         }
@@ -1068,6 +1076,7 @@ class TranslationOverlayView(
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
+            alpha = 1f
             windowAnimations = 0
             applyCutoutMode(this)
         }
@@ -1111,9 +1120,23 @@ class TranslationOverlayView(
         val frame = currentFrame
         if (frame != null) {
             val engineName = frame.engineLabel.ifBlank { "屏幕译文" }
-            readerMetaHeader.text = readerHeader("本次实际引擎：$engineName · 共 ${frame.items.size} 处区域（按阅读顺序）")
+            val totalRegions = frame.items.size
+            val recognizedCount = frame.items.count { it.region.mergedSourceText.isNotBlank() || it.region.rawOcrText.isNotBlank() }
+            val translatedCount = frame.items.count { it.region.translatedText.isNotBlank() }
+            val typesetCount = frame.items.count { it.region.status == RegionStatus.TYPESET_READY }
+            val fallbackTotal = totalRegions - typesetCount
+            val bgProtectedCount = frame.items.count { it.region.status == RegionStatus.FALLBACK_COMPLEX_BG }
+            val unreliableCount = frame.items.count { it.region.status == RegionStatus.FALLBACK_UNRELIABLE_BUBBLE }
+            val overflowCount = frame.items.count { it.region.status == RegionStatus.FALLBACK_TEXT_OVERFLOW }
+            val failedCount = frame.items.count { it.region.status == RegionStatus.FALLBACK_TRANSLATION_FAILED }
+
+            val pageStats = "本次实际引擎：$engineName\n" +
+                "全页统计：检测 $totalRegions · 识别 $recognizedCount · 翻译 $translatedCount · 已提交嵌字 $typesetCount · 保留原文 $fallbackTotal\n" +
+                "保留细分：背景保护 $bgProtectedCount · 边界不可靠 $unreliableCount · 空间不足 $overflowCount · 翻译失败 $failedCount"
+            readerMetaHeader.text = readerHeader(pageStats)
             frame.items.forEach { item ->
                 val region = item.region
+                val diagText = formatRegionDiagnostics(item)
                 val card = buildComparisonCard(
                     badgeText = buildString {
                         append("${region.regionId} · ${region.status.label}")
@@ -1124,6 +1147,7 @@ class TranslationOverlayView(
                     badgeBgColor = statusBadgeBgColor(region.status),
                     badgeTextColor = statusBadgeTextColor(region.status),
                     fallbackReason = region.fallbackReason,
+                    diagnosticsDetail = diagText,
                     columns = region.columnTextsInOrder,
                     rawOcrText = region.rawOcrText,
                     mergedSourceText = region.mergedSourceText,
@@ -1156,6 +1180,43 @@ class TranslationOverlayView(
         return if (timing.isNullOrBlank()) summary else "$summary\n$timing"
     }
 
+    private fun formatRegionDiagnostics(item: InPlaceRenderItem): String {
+        val r = item.region
+        val d = r.diagnostics
+        val src = r.sourceBoundsInFrame
+        val glyphText = d?.glyphMaskBounds?.let { b ->
+            "[${b.left},${b.top},${b.right},${b.bottom}] (${d.glyphMaskPixelCount}px)"
+        } ?: "无"
+        val typesetArea = d?.typesetAreaBounds?.let { b ->
+            "[${b.left},${b.top},${b.right},${b.bottom}] (${b.width}x${b.height})"
+        } ?: "无"
+        val bgStats = if (d != null && d.validBgSampleCount > 0) {
+            String.format(
+                Locale.US,
+                "采样 %dpx · 主色占比 %.1f%% · 亮度 %.1f · 方差 %.1f",
+                d.validBgSampleCount,
+                d.dominantColorRatio * 100f,
+                d.bgLuminance,
+                d.bgVariance
+            )
+        } else {
+            "无有效背景采样"
+        }
+        val fontText = if (d != null) {
+            String.format(Locale.US, "最小 %.1fpx · 最终 %.1fpx", d.minFontSizePx, d.finalFontSizePx)
+        } else {
+            String.format(Locale.US, "最终 %.1fpx", item.fontSizePx)
+        }
+        return buildString {
+            append("原始坐标：[${src.left},${src.top},${src.right},${src.bottom}] (${src.width}x${src.height})\n")
+            append("背景类型：${r.backgroundKind.name} · $bgStats\n")
+            append("保护/判定：${d?.protectionReason?.ifBlank { "无" } ?: "无"}\n")
+            append("字形遮罩：$glyphText · 可排版区：$typesetArea\n")
+            append("字号：$fontText\n")
+            append("结果说明：${d?.outcomeDetail?.ifBlank { r.status.label } ?: r.status.label}")
+        }
+    }
+
     private fun buildComparisonCard(
         badgeText: String,
         badgeBgColor: Int,
@@ -1165,6 +1226,7 @@ class TranslationOverlayView(
         translatedText: String,
         engineLabel: String,
         fallbackReason: String? = null,
+        diagnosticsDetail: String? = null,
         columns: List<String> = emptyList()
     ): LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
@@ -1185,6 +1247,9 @@ class TranslationOverlayView(
 
         if (!fallbackReason.isNullOrBlank()) {
             addSectionText(this, "保留原因", fallbackReason, 13f, 0xFFFDE68A.toInt(), 0xFF94A3B8.toInt())
+        }
+        if (!diagnosticsDetail.isNullOrBlank()) {
+            addSectionText(this, "区域诊断详情", diagnosticsDetail, 11.5f, 0xFFBAE6FD.toInt(), 0xFF94A3B8.toInt())
         }
         if (columns.size > 1) {
             val ordered = columns.mapIndexed { index, text -> "#${index + 1} $text" }.joinToString(" | ")

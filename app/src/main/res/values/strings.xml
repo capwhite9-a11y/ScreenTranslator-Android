@@ -21,8 +21,10 @@
     <string name="ocr_label">OCR 识别语系</string>
     <string name="source_label">源语言</string>
     <string name="target_label">目标语言</string>
-    <string name="auto_label">自动连翻</string>
-    <string name="auto_detail">画面变化超过阈值时自动识别并翻译</string>
+    <string name="trigger_mode_label">翻译触发模式</string>
+    <string name="smart_idle_delay_label">智能停留等待时间</string>
+    <string name="trigger_mode_manual_summary">纯手动模式：仅点击悬浮球时翻译当前画面。</string>
+    <string name="trigger_mode_smart_summary">停止滑动且画面稳定 %1$s 后自动翻译一次；翻页或滑动瞬间立即清除旧译文，倒计时期间点按悬浮球可立即翻译。</string>
     <string name="advanced_options_title">高级与显示选项</string>
     <string name="advanced_options_collapsed">展开 ▾</string>
     <string name="advanced_options_expanded">收起 ▴</string>

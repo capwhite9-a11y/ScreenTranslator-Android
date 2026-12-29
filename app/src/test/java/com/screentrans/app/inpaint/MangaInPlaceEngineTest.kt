@@ -682,6 +682,129 @@ class MangaInPlaceEngineTest {
         assertEquals(RegionStatus.FALLBACK_COMPLEX_BG, item.region.status)
         assertNull(item.patchArgb)
         assertNull(item.patchScreenBox)
+        val diag = requireNotNull(item.region.diagnostics)
+        assertTrue(diag.protectionReason.isNotBlank())
+        assertTrue(diag.outcomeDetail.contains("跳过"))
+    }
+
+    @Test
+    fun connectedThreeWhiteBubblesSurroundedByDarkMangaArtworkAllTypesetIndependently() {
+        // 模拟真实漫画中三个相连的白底黑字气泡（类似实测 f1_r3/f1_r4/f1_r5），四周布满复杂人物线稿与分镜黑框
+        val w = 640
+        val h = 420
+        val image = blankImage(w, h, packArgb(255, 45, 45, 50))
+        // 在画布四周绘制高密斜线/网格漫画线稿
+        for (y in 0 until h) for (x in 0 until w) {
+            if ((x + y) % 7 == 0 || (x - y + 1000) % 11 == 0) {
+                image.setPixel(x, y, packArgb(255, 18, 18, 22))
+            }
+        }
+        // 三个相连白底气泡外框与内部白色连通域（彼此通过白色桥接相连）
+        val centers = listOf(140 to 200, 320 to 200, 500 to 200)
+        for ((cx, cy) in centers) {
+            drawOval(image, cx, cy, 98, 92, packArgb(255, 10, 10, 10))
+        }
+        fillRect(image, 210, 174, 430, 226, packArgb(255, 10, 10, 10))
+        for ((cx, cy) in centers) {
+            drawOval(image, cx, cy, 94, 88, packArgb(255, 255, 255, 255))
+        }
+        // 白色连接桥：三个气泡成为同一个白色连通域
+        fillRect(image, 210, 178, 430, 222, packArgb(255, 255, 255, 255))
+
+        val boxes = listOf(
+            PixelBox(105, 148, 175, 252),
+            PixelBox(285, 148, 355, 252),
+            PixelBox(465, 148, 535, 252)
+        )
+        for (box in boxes) {
+            drawSyntheticHorizontalGlyphs(image, box, packArgb(255, 14, 14, 14))
+        }
+
+        val regions = listOf(
+            makeRegion("f1_r3", boxes[0], listOf(boxes[0]), TextOrientation.VERTICAL, "在房间里"),
+            makeRegion("f1_r4", boxes[1], listOf(boxes[1]), TextOrientation.VERTICAL, "小绿呢？"),
+            makeRegion("f1_r5", boxes[2], listOf(boxes[2]), TextOrientation.VERTICAL, "半路上")
+        )
+        val frame = MangaInPlaceEngine.buildRenderFrameFromArgb(
+            image = image,
+            meta = defaultMeta(w, h),
+            regions = regions,
+            engineLabel = "offline",
+            displayMode = DisplayMode.MANGA_INPLACE,
+            debugEnabled = true,
+            density = 2.0f,
+            measureWidth = ::measureWidth,
+            lineHeight = ::lineHeight
+        )
+        assertEquals(3, frame.items.size)
+        for (item in frame.items) {
+            assertEquals("相连白底气泡 ${item.region.regionId} 不应被误判复杂背景", BackgroundKind.SOLID_BUBBLE, item.region.backgroundKind)
+            assertEquals("相连白底气泡 ${item.region.regionId} 必须完成原位嵌字", RegionStatus.TYPESET_READY, item.region.status)
+            assertNotNull(item.patchArgb)
+            val diag = requireNotNull(item.region.diagnostics)
+            assertTrue(diag.validBgSampleCount >= 32)
+            assertTrue(diag.dominantColorRatio >= 0.88f)
+            assertTrue(diag.bgLuminance >= 240f)
+            assertTrue(diag.finalFontSizePx >= diag.minFontSizePx)
+            assertTrue(diag.glyphMaskPixelCount > 0)
+        }
+        // 验证切分后的三个气泡排版框彼此不重叠
+        val t0 = requireNotNull(frame.items[0].screenTypesetBox)
+        val t1 = requireNotNull(frame.items[1].screenTypesetBox)
+        val t2 = requireNotNull(frame.items[2].screenTypesetBox)
+        assertNull("气泡 0 与气泡 1 排版区域不应重叠", t0.intersect(t1))
+        assertNull("气泡 1 与气泡 2 排版区域不应重叠", t1.intersect(t2))
+    }
+
+    @Test
+    fun openUnclosedWhiteBubbleWithExternalMangaArtworkStillUsesSolidFastPath() {
+        // 开口白底气泡（右边界与页面白边连通，同时 ROI 左侧包含大量黑色漫画线稿）
+        val w = 360
+        val h = 280
+        val image = blankImage(w, h, packArgb(255, 255, 255, 255))
+        // 左侧为高密暗色人物线稿区域
+        for (y in 0 until h) for (x in 0 until 130) {
+            image.setPixel(x, y, if ((x * 3 + y) % 5 == 0) packArgb(255, 16, 16, 16) else packArgb(255, 90, 90, 96))
+        }
+        // 开口弧形左边框，右侧完全敞开直达 ROI 边缘
+        fillRect(image, 130, 30, 135, 250, packArgb(255, 12, 12, 12))
+        val textBox = PixelBox(180, 100, 290, 170)
+        drawSyntheticHorizontalGlyphs(image, textBox, packArgb(255, 18, 18, 18))
+
+        val region = makeRegion("open_white", textBox, listOf(textBox), TextOrientation.HORIZONTAL, "敞口白底对白")
+        val item = renderSynthetic(image, region, true)
+        assertEquals(BackgroundKind.SOLID_BUBBLE, item.region.backgroundKind)
+        assertEquals(RegionStatus.TYPESET_READY, item.region.status)
+        assertNotNull(item.patchArgb)
+        // 验证擦字补丁严格停留在白底安全区内，绝不覆盖左侧黑框 x=130..135
+        val patchBox = requireNotNull(item.patchScreenBox)
+        assertTrue("擦字补丁不得越过左边框 x=135: $patchBox", patchBox.left >= 136)
+    }
+
+    @Test
+    fun glyphGrazingBubbleInnerEdgeStillErasesCleanlyWithoutDamagingBlackOutline() {
+        val w = 240
+        val h = 240
+        val image = blankImage(w, h, packArgb(255, 60, 60, 65))
+        drawOval(image, 120, 120, 74, 74, packArgb(255, 0, 0, 0))
+        drawOval(image, 120, 120, 70, 70, packArgb(255, 255, 255, 255))
+        // 故意让一笔淡灰抗锯齿笔画紧贴内缘（距离黑框仅 3px）
+        val box = PixelBox(70, 95, 170, 145)
+        fillRect(image, 56, 114, 76, 126, packArgb(255, 195, 195, 195))
+        fillRect(image, 62, 117, 72, 123, packArgb(255, 20, 20, 20))
+        drawSyntheticHorizontalGlyphs(image, PixelBox(88, 102, 158, 138), packArgb(255, 20, 20, 20))
+
+        val region = makeRegion("edge_glyph", box, listOf(box), TextOrientation.HORIZONTAL, "测试")
+        val item = renderSynthetic(image, region, false)
+        assertEquals(RegionStatus.TYPESET_READY, item.region.status)
+        val patch = requireNotNull(item.patchArgb)
+        val pb = requireNotNull(item.patchScreenBox)
+        // 紧贴内沿的核心黑笔画 (66, 120) 必须被完全不透明覆盖为纯白，且外部黑框像素 (47, 120) 必须保持透明
+        assertTrue(66 in pb.left until pb.right && 120 in pb.top until pb.bottom)
+        assertEquals(packArgb(255, 255, 255, 255), patch.getPixel(66 - pb.left, 120 - pb.top))
+        if (47 in pb.left until pb.right && 120 in pb.top until pb.bottom) {
+            assertEquals(0, argbAlpha(patch.getPixel(47 - pb.left, 120 - pb.top)))
+        }
     }
 
     private fun renderSynthetic(image: ArgbImage, region: TextRegion, debug: Boolean) =

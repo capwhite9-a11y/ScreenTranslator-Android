@@ -104,11 +104,20 @@ object GlyphMaskExtractor {
         }
 
         if (inkCandidateCount == 0) return null
+        val solid = bubble.kind == BackgroundKind.SOLID_BUBBLE
         val inkPeak = histogramPercentile(inkContrastHist, inkCandidateCount, 0.85)
-        val coreThreshold = (inkPeak * 0.14f).coerceIn(14f, 30f).roundToInt()
-        val edgeThreshold = (inkPeak * 0.06f).coerceIn(8f, 16f).roundToInt()
+        val coreThreshold = if (solid) {
+            (inkPeak * 0.10f).coerceIn(10f, 24f).roundToInt()
+        } else {
+            (inkPeak * 0.14f).coerceIn(14f, 30f).roundToInt()
+        }
+        val edgeThreshold = if (solid) {
+            (inkPeak * 0.04f).coerceIn(5f, 12f).roundToInt()
+        } else {
+            (inkPeak * 0.06f).coerceIn(8f, 16f).roundToInt()
+        }
         val weak = BooleanArray(roiSize) { i ->
-            pixelContrast[i] >= edgeThreshold || pixelColorDiff[i] >= edgeThreshold + 2
+            insideEroded[i] && (pixelContrast[i] >= edgeThreshold || pixelColorDiff[i] >= edgeThreshold + 2)
         }
         val visited = BooleanArray(roiSize)
         val keptGlyph = BooleanArray(roiSize)
@@ -117,7 +126,8 @@ object GlyphMaskExtractor {
             if (!seedMask[start] || !weak[start] || visited[start]) continue
             var head = 0
             var tail = 0
-            var touchesBorder = false
+            var borderContactCount = 0
+            var outsideSeedCount = 0
             var hasCore = false
             visited[start] = true
             queue[tail++] = start
@@ -125,29 +135,52 @@ object GlyphMaskExtractor {
                 val i = queue[head++]
                 val x = i % roiW
                 val y = i / roiW
+                if (!seedMask[i]) outsideSeedCount++
                 if (pixelContrast[i] >= coreThreshold || pixelColorDiff[i] >= coreThreshold + 2) {
                     hasCore = true
                 }
+                var pixelTouchesBorder = false
                 for (dy in -1..1) for (dx in -1..1) {
                     val nx = x + dx
                     val ny = y + dy
                     val next = ny * roiW + nx
                     if (nx !in 0 until roiW || ny !in 0 until roiH || !insideEroded[next]) {
-                        touchesBorder = true
+                        pixelTouchesBorder = true
                     } else if (weak[next] && !visited[next]) {
                         visited[next] = true
                         queue[tail++] = next
                     }
                 }
+                if (pixelTouchesBorder) borderContactCount++
             }
-            // Retain even weak detached marks. Ignore isolated sub-core noise.
-            if (!touchesBorder && (hasCore || tail > 1)) {
-                for (j in 0 until tail) keptGlyph[queue[j]] = true
+            // 仅排除真正属于外部气泡边框/长线稿的连通域（大量像素位于 seedMask 外且紧贴边界）；
+            // 绝不因为字形边缘的抗锯齿灰边擦到 erodedMask 内沿就把整个日文字丢弃导致残影！
+            val isExternalBorderLine = borderContactCount > 0 &&
+                outsideSeedCount * 100 >= tail * 45 &&
+                borderContactCount * 100 >= tail * 35
+            if (!isExternalBorderLine && (hasCore || tail > 1)) {
+                for (j in 0 until tail) {
+                    val px = queue[j]
+                    if (insideEroded[px]) keptGlyph[px] = true
+                }
             }
         }
 
-        val dilateRadius = maxOf(2, (estimatedGlyphSize * 0.08f).roundToInt(),
-            (1.5f * density).roundToInt()).coerceAtMost(5)
+        // 纯色气泡内：seedMask 安全内区残留的任意淡灰抗锯齿/JPEG 压缩晕边像素一并收进字形核心
+        if (solid) {
+            for (idx in seedMask.indices) {
+                if (seedMask[idx] && insideEroded[idx] && weak[idx] && !keptGlyph[idx]) {
+                    keptGlyph[idx] = true
+                }
+            }
+        }
+
+        val baseDilate = maxOf(
+            2,
+            (estimatedGlyphSize * 0.09f).roundToInt(),
+            (1.6f * density).roundToInt()
+        )
+        val dilateRadius = (if (solid) baseDilate + 1 else baseDilate).coerceIn(2, 6)
         val workW = roiW
         val workH = roiH
         val workEroded = insideEroded
@@ -178,7 +211,8 @@ object GlyphMaskExtractor {
                     val ny = cy + dyArr[k]
                     if (nx in 0 until workW && ny in 0 until workH) {
                         val wIdx = ny * workW + nx
-                        if (insideEroded[wIdx] && (!weak[wIdx] || keptGlyph[wIdx])) {
+                        // 严格限制在 erodedMask 安全内区（保护黑框与人物线稿），完整覆盖笔画外围抗锯齿灰边
+                        if (insideEroded[wIdx]) {
                             dilatedCore[wIdx] = true
                         }
                     }

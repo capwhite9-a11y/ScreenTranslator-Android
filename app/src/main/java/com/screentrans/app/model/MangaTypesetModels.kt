@@ -254,6 +254,23 @@ data class OcrBlockInfo(
 )
 
 /**
+ * 单个文本区域的完整诊断统计（供真机诊断面板核查背景复杂度、字形遮罩、排版字号与降级原因）。
+ */
+data class RegionDiagnostics(
+    val validBgSampleCount: Int = 0,
+    val dominantColorRatio: Float = 0f,
+    val bgLuminance: Float = 0f,
+    val bgVariance: Float = 0f,
+    val protectionReason: String = "",
+    val glyphMaskBounds: PixelBox? = null,
+    val glyphMaskPixelCount: Int = 0,
+    val typesetAreaBounds: PixelBox? = null,
+    val minFontSizePx: Float = 0f,
+    val finalFontSizePx: Float = 0f,
+    val outcomeDetail: String = ""
+)
+
+/**
  * 统一的文本区域模型：贯穿 OCR → 气泡分组 → 翻译 → 遮罩/修复 → 排版 → 渲染 → 横排全文对照。
  */
 data class TextRegion(
@@ -282,7 +299,8 @@ data class TextRegion(
     val estimatedBgColor: Int = 0xFFFFFFFF.toInt(),
     val estimatedTextColor: Int = 0xFF181818.toInt(),
     val status: RegionStatus = RegionStatus.FALLBACK_UNRELIABLE_BUBBLE,
-    val fallbackReason: String? = null
+    val fallbackReason: String? = null,
+    val diagnostics: RegionDiagnostics? = null
 )
 
 /**
