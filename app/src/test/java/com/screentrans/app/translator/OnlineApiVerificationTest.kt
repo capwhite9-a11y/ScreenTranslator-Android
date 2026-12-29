@@ -3,8 +3,11 @@ package com.screentrans.app.translator
 import com.screentrans.app.model.ApiProtocol
 import com.screentrans.app.model.AuthMode
 import com.screentrans.app.model.LangCode
+import com.screentrans.app.model.TranslationItem
 import com.screentrans.app.model.TranslationRequest
 import com.screentrans.app.model.TranslatorConfig
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
@@ -245,6 +248,416 @@ class OnlineApiVerificationTest {
         assertRedacted(checkNotNull(parseError))
     }
 
+    @Test
+    fun testOpenAiRegionIdBatch_mapsOutOfOrderResponseById() = runBlocking {
+        val regionItems = listOf(
+            TranslationItem("f1_r0", ocr.texts[0]),
+            TranslationItem("f1_r1", ocr.texts[1]),
+            TranslationItem("f1_r2", ocr.texts[2])
+        )
+        val regionRequest = ocr.copy(items = regionItems)
+
+        val outOfOrder = JSONArray()
+            .put(JSONObject().put("id", "f1_r2").put("translation", translated[2]))
+            .put(JSONObject().put("id", "f1_r0").put("text", translated[0]))
+            .put(JSONObject().put("id", "f1_r1").put("translation", translated[1]))
+        reply = Reply(200, openAiContentReply(outOfOrder.toString()))
+
+        val cfg = config(path = "/v1/chat/completions")
+        assertEquals(translated, online.translateBatch(regionRequest, cfg).getOrThrow())
+
+        val sent = requests.single()
+        val messages = sent.body.getJSONArray("messages")
+        val systemPrompt = messages.getJSONObject(0).getString("content")
+        assertTrue(systemPrompt.contains("""[{"id":"f1_r0","translation":"..."}]"""))
+        val userInput = JSONObject(messages.getJSONObject(1).getString("content"))
+        assertEquals(ocr.sourceLang.code, userInput.getString("source"))
+        assertEquals(ocr.targetLang.code, userInput.getString("target"))
+        assertFalse(userInput.has("texts"))
+        assertEquals(regionItems, openAiInputItems(sent.body))
+
+        // 兼容纯字符串数组响应（长度严格一致）
+        reply = Reply(200, openAiReply(translated))
+        assertEquals(translated, online.translateBatch(regionRequest, cfg).getOrThrow())
+
+        // 兼容单条文本兜底（expected == 1）
+        val singleItem = TranslationItem("f1_r0", ocr.texts[0])
+        val singleReq = TranslationRequest(
+            texts = listOf(singleItem.text),
+            sourceLang = LangCode.JA,
+            targetLang = LangCode.ZH_CN,
+            items = listOf(singleItem)
+        )
+        reply = Reply(200, openAiContentReply(translated[0]))
+        assertEquals(listOf(translated[0]), online.translateBatch(singleReq, cfg).getOrThrow())
+    }
+
+    @Test
+    fun testOpenAiRegionIdBatch_rejectsMissingDuplicateOrUnknownId() = runBlocking {
+        val regionItems = listOf(
+            TranslationItem("f1_r0", ocr.texts[0]),
+            TranslationItem("f1_r1", ocr.texts[1]),
+            TranslationItem("f1_r2", ocr.texts[2])
+        )
+        val regionRequest = ocr.copy(items = regionItems)
+
+        val invalidContents = listOf(
+            // 缺漏 ID
+            JSONArray()
+                .put(JSONObject().put("id", "f1_r0").put("translation", translated[0]))
+                .put(JSONObject().put("id", "f1_r1").put("translation", translated[1]))
+                .toString(),
+            // 重复 ID（长度一致但缺漏 f1_r1）
+            JSONArray()
+                .put(JSONObject().put("id", "f1_r0").put("translation", translated[0]))
+                .put(JSONObject().put("id", "f1_r0").put("translation", translated[1]))
+                .put(JSONObject().put("id", "f1_r2").put("translation", translated[2]))
+                .toString(),
+            // 重复 ID（多余项）
+            JSONArray()
+                .put(JSONObject().put("id", "f1_r0").put("translation", translated[0]))
+                .put(JSONObject().put("id", "f1_r1").put("translation", translated[1]))
+                .put(JSONObject().put("id", "f1_r2").put("translation", translated[2]))
+                .put(JSONObject().put("id", "f1_r0").put("translation", translated[0]))
+                .toString(),
+            // 未知 ID
+            JSONArray()
+                .put(JSONObject().put("id", "f1_r0").put("translation", translated[0]))
+                .put(JSONObject().put("id", "f1_r1").put("translation", translated[1]))
+                .put(JSONObject().put("id", "f1_r999").put("translation", translated[2]))
+                .toString(),
+            // 译文非字符串（数字）
+            JSONArray()
+                .put(JSONObject().put("id", "f1_r0").put("translation", 123))
+                .put(JSONObject().put("id", "f1_r1").put("translation", translated[1]))
+                .put(JSONObject().put("id", "f1_r2").put("translation", translated[2]))
+                .toString(),
+            // 译文非字符串（布尔）
+            JSONArray()
+                .put(JSONObject().put("id", "f1_r0").put("translation", true))
+                .put(JSONObject().put("id", "f1_r1").put("translation", translated[1]))
+                .put(JSONObject().put("id", "f1_r2").put("translation", translated[2]))
+                .toString(),
+            // 缺少译文字段
+            JSONArray()
+                .put(JSONObject().put("id", "f1_r0"))
+                .put(JSONObject().put("id", "f1_r1").put("translation", translated[1]))
+                .put(JSONObject().put("id", "f1_r2").put("translation", translated[2]))
+                .toString(),
+            // id 非字符串
+            JSONArray()
+                .put(JSONObject().put("id", 0).put("translation", translated[0]))
+                .put(JSONObject().put("id", "f1_r1").put("translation", translated[1]))
+                .put(JSONObject().put("id", "f1_r2").put("translation", translated[2]))
+                .toString()
+        )
+
+        val cfg = config()
+        for (content in invalidContents) {
+            reply = Reply(200, openAiContentReply(content))
+            val error = online.translateBatch(regionRequest, cfg).exceptionOrNull()
+            assertTrue("Expected ParseError for: $content", error is TranslationException.ParseError)
+            assertRedacted(checkNotNull(error))
+        }
+        assertEquals(invalidContents.size, requests.size)
+    }
+
+    @Test
+    fun testNetworkDisconnectedOrRefused_returnsNetworkErrorWithoutLeakingKey() = runBlocking {
+        val closedPort = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+        val closedUrl = "http://127.0.0.1:$closedPort/v1/chat/completions"
+
+        val cfg = TranslatorConfig(
+            enabled = true,
+            protocol = ApiProtocol.OPENAI_COMPAT,
+            endpointUrl = closedUrl,
+            apiKey = TEST_KEY,
+            modelOrAppId = MODEL,
+            timeoutMillis = 10_000L,
+            extraHeaders = mapOf("Authorization" to TEST_HEADER)
+        )
+
+        val error = online.translateBatch(ocr, cfg).exceptionOrNull()
+
+        assertTrue(error is TranslationException.NetworkError)
+        assertRedacted(checkNotNull(error))
+        assertFalse(error.stackTraceToString().contains(closedUrl))
+        val msg = error.message.orEmpty()
+        assertTrue(msg.contains("连接") || msg.contains("网络") || msg.contains("超时"))
+    }
+
+    @Test
+    fun testUnexpectedJsonStructure_returnsParseError() = runBlocking {
+        val singleOcr = TranslationRequest(
+            texts = listOf(ocr.texts.first()),
+            sourceLang = LangCode.JA,
+            targetLang = LangCode.ZH_CN,
+            items = listOf(TranslationItem("f1_r0", ocr.texts.first()))
+        )
+
+        val unexpectedOpenAiBodies = listOf(
+            """{"unexpected": 123}""",
+            """[1, 2, 3]""",
+            """{"choices": []}""",
+            """{"choices": [123]}""",
+            """{"choices": [{"message": {}}]}""",
+            """{"choices": [{"message": {"content": 123}}]}""",
+            """{"choices": [{"message": {"content": true}}]}""",
+            openAiContentReply("""{"unexpected": 123}"""),
+            openAiContentReply("""[1, 2, 3]"""),
+            openAiContentReply("""[true, false, true]"""),
+            openAiContentReply("""{"translations": 123}""")
+        )
+        val openAiCfg = config()
+        for (body in unexpectedOpenAiBodies) {
+            reply = Reply(200, body)
+            val batchErr = online.translateBatch(ocr, openAiCfg).exceptionOrNull()
+            assertTrue("Expected ParseError for batch body: $body", batchErr is TranslationException.ParseError)
+            assertRedacted(checkNotNull(batchErr))
+
+            val singleErr = online.translateBatch(singleOcr, openAiCfg).exceptionOrNull()
+            assertTrue("Expected ParseError for single body: $body", singleErr is TranslationException.ParseError)
+            assertRedacted(checkNotNull(singleErr))
+        }
+
+        val deepLCfg = config(ApiProtocol.DEEPL, "/v2/translate")
+        val unexpectedDeepLBodies = listOf(
+            """{"unexpected": 123}""",
+            """[1, 2, 3]""",
+            """{"translations": [1, 2, 3]}""",
+            """{"translations": [{"text": 123}, {"text": 456}, {"text": 789}]}"""
+        )
+        for (body in unexpectedDeepLBodies) {
+            reply = Reply(200, body)
+            val err = online.translateBatch(ocr, deepLCfg).exceptionOrNull()
+            assertTrue("Expected DeepL ParseError for: $body", err is TranslationException.ParseError)
+            assertRedacted(checkNotNull(err))
+        }
+
+        val customCfg = config(ApiProtocol.CUSTOM_JSON, "/custom").copy(
+            requestBodyTemplate = TranslatorConfig.DEFAULT_JSON_BODY_TEMPLATE,
+            responseJsonPath = "translations"
+        )
+        val unexpectedCustomBodies = listOf(
+            """{"unexpected": 123}""",
+            """[1, 2, 3]""",
+            """{"translations": 123}""",
+            """{"translations": [1, 2, 3]}"""
+        )
+        for (body in unexpectedCustomBodies) {
+            reply = Reply(200, body)
+            val err = online.translateBatch(ocr, customCfg).exceptionOrNull()
+            assertTrue("Expected CustomJson ParseError for: $body", err is TranslationException.ParseError)
+            assertRedacted(checkNotNull(err))
+        }
+    }
+
+    @Test
+    fun testRegionTranslationCache_isolatesLanguageAndEngine_andOfflineFallback() = runBlocking {
+        val sharedCache = TranslationMemoryCache()
+        val offline = DynamicOfflineDouble()
+        val items = listOf(
+            TranslationItem("f1_r0", "おはよう。"),
+            TranslationItem("f1_r1", "どこへ行くの？"),
+            TranslationItem("f1_r2", "おはよう。  ")
+        )
+
+        // 1. 未启用在线 API：发 0 网络请求，自动回退离线引擎并去重同文回填全部 regionId
+        val disabledCfg = config().copy(enabled = false)
+        val offlineFallback = TranslatorRegistry.translateRegionsWithCache(
+            items = items,
+            sourceLang = LangCode.JA,
+            targetLang = LangCode.ZH_CN,
+            onlineConfig = disabledCfg,
+            offline = offline,
+            online = online,
+            providerId = TranslatorRegistry.PROVIDER_AUTO,
+            cache = sharedCache
+        ).getOrThrow()
+
+        assertTrue(requests.isEmpty())
+        assertEquals(TranslatorRegistry.PROVIDER_OFFLINE, offlineFallback.engineId)
+        assertEquals("离线机翻 · Google ML Kit", offlineFallback.engineLabel)
+        assertTrue(offlineFallback.usedOfflineFallback)
+        assertEquals(1, offline.received.size)
+        assertEquals(listOf("f1_r0", "f1_r1"), offline.received.single().items.map { it.regionId })
+        assertEquals(
+            mapOf(
+                "f1_r0" to "offline[ja->zh-CN]:おはよう。",
+                "f1_r1" to "offline[ja->zh-CN]:どこへ行くの？",
+                "f1_r2" to "offline[ja->zh-CN]:おはよう。"
+            ),
+            offlineFallback.translationsById
+        )
+
+        // 2. 同引擎同语言再次翻译（换帧号 regionId）：命中缓存，不重复调用引擎
+        val nextFrameHit = TranslatorRegistry.translateRegionsWithCache(
+            items = listOf(
+                TranslationItem("f2_r0", "おはよう。"),
+                TranslationItem("f2_r1", "どこへ行くの？")
+            ),
+            sourceLang = LangCode.JA,
+            targetLang = LangCode.ZH_CN,
+            onlineConfig = disabledCfg,
+            offline = offline,
+            online = online,
+            providerId = TranslatorRegistry.PROVIDER_AUTO,
+            cache = sharedCache
+        ).getOrThrow()
+        assertEquals(1, offline.received.size)
+        assertTrue(requests.isEmpty())
+        assertEquals("offline[ja->zh-CN]:おはよう。", nextFrameHit.translationsById["f2_r0"])
+        assertEquals("offline[ja->zh-CN]:どこへ行くの？", nextFrameHit.translationsById["f2_r1"])
+
+        // 3. 目标语言变化：缓存严格隔离
+        val enOutcome = TranslatorRegistry.translateRegionsWithCache(
+            items = listOf(TranslationItem("f3_r0", "おはよう。")),
+            sourceLang = LangCode.JA,
+            targetLang = LangCode.EN,
+            onlineConfig = disabledCfg,
+            offline = offline,
+            online = online,
+            providerId = TranslatorRegistry.PROVIDER_AUTO,
+            cache = sharedCache
+        ).getOrThrow()
+        assertEquals(2, offline.received.size)
+        assertEquals("offline[ja->en]:おはよう。", enOutcome.translationsById["f3_r0"])
+
+        // 4. 源语言变化：缓存严格隔离
+        val autoOutcome = TranslatorRegistry.translateRegionsWithCache(
+            items = listOf(TranslationItem("f4_r0", "おはよう。")),
+            sourceLang = LangCode.AUTO,
+            targetLang = LangCode.ZH_CN,
+            onlineConfig = disabledCfg,
+            offline = offline,
+            online = online,
+            providerId = TranslatorRegistry.PROVIDER_AUTO,
+            cache = sharedCache
+        ).getOrThrow()
+        assertEquals(3, offline.received.size)
+        assertEquals("offline[auto->zh-CN]:おはよう。", autoOutcome.translationsById["f4_r0"])
+
+        // 5. 切换为已启用在线 API（相同语言对）：不复用离线缓存，按 regionId 归位乱序响应
+        val enabledCfg = config()
+        reply = Reply(
+            200,
+            openAiContentReply(
+                JSONArray()
+                    .put(JSONObject().put("id", "f1_r1").put("translation", "你要去哪里？"))
+                    .put(JSONObject().put("id", "f1_r0").put("translation", "早上好。"))
+                    .toString()
+            )
+        )
+        val onlineOutcome = TranslatorRegistry.translateRegionsWithCache(
+            items = items,
+            sourceLang = LangCode.JA,
+            targetLang = LangCode.ZH_CN,
+            onlineConfig = enabledCfg,
+            offline = offline,
+            online = online,
+            providerId = TranslatorRegistry.PROVIDER_AUTO,
+            cache = sharedCache
+        ).getOrThrow()
+        assertEquals(1, requests.size)
+        assertEquals(TranslatorRegistry.PROVIDER_ONLINE, onlineOutcome.engineId)
+        assertEquals("在线 API · OpenAI 兼容接口", onlineOutcome.engineLabel)
+        assertFalse(onlineOutcome.usedOfflineFallback)
+        assertEquals(
+            mapOf("f1_r0" to "早上好。", "f1_r1" to "你要去哪里？", "f1_r2" to "早上好。"),
+            onlineOutcome.translationsById
+        )
+
+        // 6. 同一在线配置部分命中缓存：仅发送未命中的新区域 f5_r2
+        reply = Reply(
+            200,
+            openAiContentReply(
+                JSONArray()
+                    .put(JSONObject().put("id", "f5_r2").put("translation", "回头见。"))
+                    .toString()
+            )
+        )
+        val partialOutcome = TranslatorRegistry.translateRegionsWithCache(
+            items = listOf(
+                TranslationItem("f5_r0", "おはよう。"),
+                TranslationItem("f5_r1", "どこへ行くの？"),
+                TranslationItem("f5_r2", "またね。")
+            ),
+            sourceLang = LangCode.JA,
+            targetLang = LangCode.ZH_CN,
+            onlineConfig = enabledCfg,
+            offline = offline,
+            online = online,
+            providerId = TranslatorRegistry.PROVIDER_AUTO,
+            cache = sharedCache
+        ).getOrThrow()
+        assertEquals(2, requests.size)
+        assertEquals(listOf(TranslationItem("f5_r2", "またね。")), openAiInputItems(requests.last().body))
+        assertEquals(
+            mapOf("f5_r0" to "早上好。", "f5_r1" to "你要去哪里？", "f5_r2" to "回头见。"),
+            partialOutcome.translationsById
+        )
+
+        // 7. 在线配置切换模型：缓存严格隔离
+        reply = Reply(
+            200,
+            openAiContentReply(
+                JSONArray()
+                    .put(JSONObject().put("id", "f6_r0").put("translation", "早安（新模型）。"))
+                    .toString()
+            )
+        )
+        val otherModelOutcome = TranslatorRegistry.translateRegionsWithCache(
+            items = listOf(TranslationItem("f6_r0", "おはよう。")),
+            sourceLang = LangCode.JA,
+            targetLang = LangCode.ZH_CN,
+            onlineConfig = enabledCfg.copy(modelOrAppId = "other-model"),
+            offline = offline,
+            online = online,
+            providerId = TranslatorRegistry.PROVIDER_AUTO,
+            cache = sharedCache
+        ).getOrThrow()
+        assertEquals(3, requests.size)
+        assertEquals("早安（新模型）。", otherModelOutcome.translationsById["f6_r0"])
+    }
+
+    @Test
+    fun testCustomJson_itemsJsonPlaceholder_mapsOutOfOrderById() = runBlocking {
+        val regionItems = listOf(
+            TranslationItem("f1_r0", ocr.texts[0]),
+            TranslationItem("f1_r1", ocr.texts[1]),
+            TranslationItem("f1_r2", ocr.texts[2])
+        )
+        val custom = config(ApiProtocol.CUSTOM_JSON, "/custom-items").copy(
+            authMode = AuthMode.CUSTOM_HEADER,
+            requestBodyTemplate = """{"from":"{{source}}","to":"{{target}}","items":{{items_json}}}""",
+            responseJsonPath = "translations"
+        )
+        assertTrue(online.isConfigured(custom))
+
+        val outOfOrder = JSONArray()
+            .put(JSONObject().put("id", "f1_r2").put("translation", translated[2]))
+            .put(JSONObject().put("id", "f1_r0").put("translation", translated[0]))
+            .put(JSONObject().put("id", "f1_r1").put("text", translated[1]))
+        reply = Reply(200, JSONObject().put("translations", outOfOrder).toString())
+
+        assertEquals(translated, online.translateBatch(ocr.copy(items = regionItems), custom).getOrThrow())
+        val sent = requests.single()
+        assertEquals("/custom-items", sent.path)
+        val sentItems = sent.body.getJSONArray("items")
+        assertEquals(3, sentItems.length())
+        assertEquals("f1_r0", sentItems.getJSONObject(0).getString("id"))
+        assertEquals(ocr.texts[0], sentItems.getJSONObject(0).getString("text"))
+
+        reply = Reply(
+            200,
+            JSONObject().put(
+                "translations",
+                JSONArray().put(JSONObject().put("id", "item_0").put("translation", "你好，世界！"))
+            ).toString()
+        )
+        assertEquals("你好，世界！", online.testConnection(custom.copy(enabled = false)).getOrThrow())
+    }
+
     private fun config(protocol: ApiProtocol = ApiProtocol.OPENAI_COMPAT, path: String = "/translate") =
         TranslatorConfig(
             enabled = true,
@@ -254,14 +667,26 @@ class OnlineApiVerificationTest {
             modelOrAppId = MODEL
         )
 
-    private fun openAiReply(texts: List<String>): String {
-        val message = JSONObject().put("content", JSONArray(texts).toString())
+    private fun openAiReply(texts: List<String>): String =
+        openAiContentReply(JSONArray(texts).toString())
+
+    private fun openAiContentReply(content: String): String {
+        val message = JSONObject().put("content", content)
         return JSONObject().put("choices", JSONArray().put(JSONObject().put("message", message))).toString()
     }
 
     private fun openAiInput(body: JSONObject): List<String> {
         val content = body.getJSONArray("messages").getJSONObject(1).getString("content")
         return JSONObject(content).getJSONArray("texts").strings()
+    }
+
+    private fun openAiInputItems(body: JSONObject): List<TranslationItem> {
+        val content = body.getJSONArray("messages").getJSONObject(1).getString("content")
+        val array = JSONObject(content).getJSONArray("items")
+        return List(array.length()) { index ->
+            val obj = array.getJSONObject(index)
+            TranslationItem(obj.getString("id"), obj.getString("text"))
+        }
     }
 
     private fun JSONArray.strings(): List<String> = List(length()) { getString(it) }
@@ -287,6 +712,23 @@ class OnlineApiVerificationTest {
         ): Result<List<String>> {
             received += request
             return Result.success(translations)
+        }
+    }
+
+    private class DynamicOfflineDouble : TranslationEngine {
+        override val id = TranslatorRegistry.PROVIDER_OFFLINE
+        override val displayName = "Dynamic offline test double"
+        override val description = "Returns engine and language tagged outputs"
+        val received = mutableListOf<TranslationRequest>()
+
+        override suspend fun translateBatch(
+            request: TranslationRequest,
+            config: TranslatorConfig
+        ): Result<List<String>> {
+            received += request
+            return Result.success(
+                request.texts.map { "offline[${request.sourceLang.code}->${request.targetLang.code}]:$it" }
+            )
         }
     }
 

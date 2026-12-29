@@ -8,7 +8,9 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.graphics.Bitmap
+import android.content.res.Configuration
+import android.graphics.Paint
+import android.graphics.Point
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.IBinder
@@ -22,12 +24,16 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.IntentCompat
 import com.screentrans.app.MainActivity
 import com.screentrans.app.R
+import com.screentrans.app.capture.CapturedFrame
 import com.screentrans.app.capture.ScreenCaptureManager
+import com.screentrans.app.inpaint.MangaInPlaceEngine
+import com.screentrans.app.model.DisplayMode
+import com.screentrans.app.model.InPlaceRenderFrame
 import com.screentrans.app.model.LangCode
 import com.screentrans.app.model.OcrScript
 import com.screentrans.app.model.PixelBox
-import com.screentrans.app.model.TranslatedOverlayBlock
-import com.screentrans.app.model.TranslationRequest
+import com.screentrans.app.model.RegionStatus
+import com.screentrans.app.model.TranslationItem
 import com.screentrans.app.model.TranslatorSessionConfig
 import com.screentrans.app.ocr.FrameChangeDetector
 import com.screentrans.app.ocr.GrayscaleSample
@@ -36,6 +42,8 @@ import com.screentrans.app.overlay.FloatingBallView
 import com.screentrans.app.overlay.TranslationOverlayView
 import com.screentrans.app.translator.TranslationException
 import com.screentrans.app.translator.TranslatorRegistry
+import kotlin.math.ceil
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -53,8 +61,9 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
-class TranslatorForegroundService : Service(), AutoTranslateHost<Bitmap, TranslatedOverlayBlock> {
+class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, InPlaceRenderFrame> {
     companion object {
         const val ACTION_START = "com.screentrans.app.action.START"
         const val ACTION_STOP = "com.screentrans.app.action.STOP"
@@ -66,6 +75,8 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<Bitmap, Transla
         const val EXTRA_TARGET_LANG = "extra_target_lang"
         const val EXTRA_PROVIDER_ID = "extra_provider_id"
         const val EXTRA_AUTO_ENABLED = "extra_auto_enabled"
+        const val EXTRA_DISPLAY_MODE = "extra_display_mode"
+        const val EXTRA_DEBUG_OVERLAY = "extra_debug_overlay"
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
@@ -86,11 +97,14 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<Bitmap, Transla
     private val coordinator = AutoTranslateCoordinator(this, diagnostics = diagnostics)
     private val pipelineLock = Mutex()
     private val ocr = MlKitOcrEngine()
+    private lateinit var displayContext: Context
     private lateinit var capture: ScreenCaptureManager
     private lateinit var windows: WindowManager
     private lateinit var overlay: TranslationOverlayView
     private lateinit var ball: FloatingBallView
     private var session = TranslatorSessionConfig()
+    private var lastRenderFrame: InPlaceRenderFrame? = null
+    private var lastCapturedMeta: com.screentrans.app.model.FrameCaptureMetadata? = null
     private var autoJob: Job? = null
     private var frameJob: Job? = null
     private var restoreOverlayAfterCapture = false
@@ -116,6 +130,14 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<Bitmap, Transla
         return START_NOT_STICKY
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (!_isRunning.value) return
+        lastRenderFrame = null
+        coordinator.onEnvironmentChanged("configuration_changed")
+        frameJob?.cancel()
+    }
+
     private fun startSession(intent: Intent) {
         promoteToForeground()
         val code = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
@@ -132,10 +154,16 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<Bitmap, Transla
         }
 
         val context = overlayContext()
+        displayContext = context
         windows = requireNotNull(context.getSystemService(WindowManager::class.java))
         capture = ScreenCaptureManager(context, code, data)
-        // 先挂载全屏译文，再挂载悬浮球，保证显示译文时仍能操作悬浮球。
-        overlay = TranslationOverlayView(context, onDismiss = ::dismissOverlay)
+        // 先挂载全屏译文与顶部控制条，再挂载悬浮球，保证显示译文时仍能操作悬浮球。
+        overlay = TranslationOverlayView(
+            context = context,
+            onDismiss = ::dismissOverlay,
+            onToggleDisplayMode = ::onOverlayToggleDisplayMode,
+            onToggleDebug = ::onOverlayToggleDebug
+        )
         overlay.attachToWindow(windows)
         ball = FloatingBallView(
             context,
@@ -201,26 +229,60 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<Bitmap, Transla
         targetLang = LangCode.fromCode(intent.getStringExtra(EXTRA_TARGET_LANG))
             .takeUnless { it == LangCode.AUTO } ?: session.targetLang,
         providerId = intent.getStringExtra(EXTRA_PROVIDER_ID) ?: session.providerId,
-        autoTranslateEnabled = intent.getBooleanExtra(EXTRA_AUTO_ENABLED, session.autoTranslateEnabled)
+        autoTranslateEnabled = intent.getBooleanExtra(EXTRA_AUTO_ENABLED, session.autoTranslateEnabled),
+        displayMode = DisplayMode.fromId(intent.getStringExtra(EXTRA_DISPLAY_MODE) ?: session.displayMode.id),
+        debugOverlayEnabled = intent.getBooleanExtra(EXTRA_DEBUG_OVERLAY, session.debugOverlayEnabled)
     )
 
     private fun updateSession(next: TranslatorSessionConfig, refreshUnchangedConfig: Boolean = false) {
         val previous = session
         val translationSettingsChanged = previous.copy(
             autoTranslateEnabled = next.autoTranslateEnabled,
-            autoIntervalMillis = next.autoIntervalMillis
+            autoIntervalMillis = next.autoIntervalMillis,
+            displayMode = next.displayMode,
+            debugOverlayEnabled = next.debugOverlayEnabled
         ) != next
+        val presentationChanged = previous.displayMode != next.displayMode ||
+            previous.debugOverlayEnabled != next.debugOverlayEnabled
         session = next
         // The API settings live on a separate screen and can change without changing the session fields.
         if (translationSettingsChanged || (refreshUnchangedConfig && previous == next)) {
             coordinator.onConfigChanged(clearOverlay = translationSettingsChanged)
             frameJob?.cancel()
+        } else if (presentationChanged) {
+            refreshDisplayedFramePresentation()
         }
         if (previous.autoTranslateEnabled != next.autoTranslateEnabled ||
             previous.autoIntervalMillis != next.autoIntervalMillis
         ) {
             ball.setAutoMode(next.autoTranslateEnabled)
             scheduleAuto()
+        }
+    }
+
+    private fun onOverlayToggleDisplayMode(mode: DisplayMode) {
+        if (session.displayMode != mode) {
+            session = session.copy(displayMode = mode)
+        }
+        refreshDisplayedFramePresentation()
+    }
+
+    private fun onOverlayToggleDebug(enabled: Boolean) {
+        if (session.debugOverlayEnabled != enabled) {
+            session = session.copy(debugOverlayEnabled = enabled)
+        }
+        refreshDisplayedFramePresentation()
+    }
+
+    private fun refreshDisplayedFramePresentation() {
+        val current = lastRenderFrame ?: return
+        val updated = current.copy(
+            displayMode = session.displayMode,
+            debugEnabled = session.debugOverlayEnabled
+        )
+        lastRenderFrame = updated
+        if (::overlay.isInitialized && overlay.isShowingOverlay()) {
+            overlay.showInPlaceFrame(updated)
         }
     }
 
@@ -271,13 +333,18 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<Bitmap, Transla
     override fun isOverlayShowing(): Boolean = overlay.isShowingOverlay()
 
     @Suppress("DEPRECATION")
-    override fun getContentBounds(frame: Bitmap): PixelBox {
+    private fun computeSafeScreenBounds(): PixelBox {
+        val screenWidth: Int
+        val screenHeight: Int
         var left: Int
         var top: Int
         var right: Int
         var bottom: Int
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val insets = windows.maximumWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
+            val metrics = windows.maximumWindowMetrics
+            screenWidth = metrics.bounds.width()
+            screenHeight = metrics.bounds.height()
+            val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
                 WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars() or
                     WindowInsets.Type.displayCutout()
             )
@@ -286,6 +353,10 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<Bitmap, Transla
             right = insets.right
             bottom = insets.bottom
         } else {
+            val size = Point()
+            windows.defaultDisplay.getRealSize(size)
+            screenWidth = size.x
+            screenHeight = size.y
             val insets = ball.rootWindowInsets
             left = insets?.stableInsetLeft ?: 0
             right = insets?.stableInsetRight ?: 0
@@ -304,14 +375,33 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<Bitmap, Transla
                 }
             }
         }
-
-        left = left.coerceIn(0, frame.width - 1)
-        top = top.coerceIn(0, frame.height - 1)
+        if (screenWidth <= 0 || screenHeight <= 0) return PixelBox(0, 0, 0, 0)
+        left = left.coerceIn(0, screenWidth - 1)
+        top = top.coerceIn(0, screenHeight - 1)
         return PixelBox(
-            left, top,
-            (frame.width - right).coerceIn(left + 1, frame.width),
-            (frame.height - bottom).coerceIn(top + 1, frame.height)
+            left = left,
+            top = top,
+            right = (screenWidth - right).coerceIn(left + 1, screenWidth),
+            bottom = (screenHeight - bottom).coerceIn(top + 1, screenHeight)
         )
+    }
+
+    override fun getContentBounds(frame: CapturedFrame): PixelBox {
+        val full = PixelBox(0, 0, frame.bitmap.width, frame.bitmap.height)
+        val meta = frame.meta
+        val contentInFrame = meta.contentBoundsInFrame.intersect(full) ?: full
+        if (meta.screenWidth <= 0 || meta.screenHeight <= 0 || meta.safeScreenBounds.isEmpty) {
+            return contentInFrame
+        }
+        val sx = contentInFrame.width.toDouble() / meta.screenWidth.toDouble()
+        val sy = contentInFrame.height.toDouble() / meta.screenHeight.toDouble()
+        val safeInFrame = PixelBox(
+            left = (contentInFrame.left + meta.safeScreenBounds.left * sx).roundToInt(),
+            top = (contentInFrame.top + meta.safeScreenBounds.top * sy).roundToInt(),
+            right = (contentInFrame.left + meta.safeScreenBounds.right * sx).roundToInt(),
+            bottom = (contentInFrame.top + meta.safeScreenBounds.bottom * sy).roundToInt()
+        )
+        return contentInFrame.intersect(safeInFrame) ?: contentInFrame
     }
 
     private fun systemBarHeight(name: String): Int {
@@ -319,22 +409,51 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<Bitmap, Transla
         return if (id != 0) resources.getDimensionPixelSize(id) else 0
     }
 
-    override fun getExcludedOverlayBoxes(): List<PixelBox> =
-        listOf(ball.getScreenBounds()).filterNot { it.isEmpty } + overlay.getOccupiedScreenBoxes()
+    override fun getExcludedOverlayBoxes(): List<PixelBox> {
+        val screenBoxes = listOf(ball.getScreenBounds()).filterNot { it.isEmpty } + overlay.getOccupiedScreenBoxes()
+        val meta = lastCapturedMeta ?: return screenBoxes
+        if (meta.screenWidth <= 0 || meta.screenHeight <= 0) return screenBoxes
+        val contentInFrame = meta.contentBoundsInFrame
+        if (contentInFrame.left == 0 && contentInFrame.top == 0 &&
+            contentInFrame.width == meta.screenWidth && contentInFrame.height == meta.screenHeight
+        ) {
+            return screenBoxes
+        }
+        val sx = contentInFrame.width.toDouble() / meta.screenWidth.toDouble()
+        val sy = contentInFrame.height.toDouble() / meta.screenHeight.toDouble()
+        return screenBoxes.mapNotNull { box ->
+            val mapped = PixelBox(
+                left = (contentInFrame.left + box.left * sx).roundToInt(),
+                top = (contentInFrame.top + box.top * sy).roundToInt(),
+                right = (contentInFrame.left + box.right * sx).roundToInt(),
+                bottom = (contentInFrame.top + box.bottom * sy).roundToInt()
+            )
+            mapped.takeUnless { it.isEmpty }
+        }
+    }
 
-    override fun extractSample(frame: Bitmap): GrayscaleSample = detector.extractSample(frame)
+    override fun extractSample(frame: CapturedFrame): GrayscaleSample = detector.extractSample(frame.bitmap)
 
-    override fun recycleFrame(frame: Bitmap) = frame.recycle()
+    override fun recycleFrame(frame: CapturedFrame) {
+        if (!frame.bitmap.isRecycled) frame.bitmap.recycle()
+    }
 
-    override suspend fun captureProbeFrame(): Bitmap? = capture.captureFrame(waitForFreshFrame = false)
+    override suspend fun captureProbeFrame(): CapturedFrame? =
+        capture.captureFrameWithMeta(
+            waitForFreshFrame = false,
+            safeScreenBounds = computeSafeScreenBounds()
+        )?.also { lastCapturedMeta = it.meta }
 
-    override suspend fun captureCleanFrame(): Bitmap? {
+    override suspend fun captureCleanFrame(): CapturedFrame? {
         restoreOverlayAfterCapture = overlay.isShowingOverlay()
         try {
             ball.setVisibleForCapture(false)
             overlay.setVisibleForCapture(false)
             delay(120L)
-            return capture.captureFrame(waitForFreshFrame = true)
+            return capture.captureFrameWithMeta(
+                waitForFreshFrame = true,
+                safeScreenBounds = computeSafeScreenBounds()
+            )?.also { lastCapturedMeta = it.meta }
         } finally {
             ball.setVisibleForCapture(true)
             // Restore the retained layout so capture failure and identical results can keep it.
@@ -345,13 +464,13 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<Bitmap, Transla
     }
 
     override suspend fun runOcrAndTranslate(
-        frame: Bitmap,
+        frame: CapturedFrame,
         taskId: Long,
         generation: Long
-    ): OverlayRenderPayload<TranslatedOverlayBlock>? {
+    ): OverlayRenderPayload<InPlaceRenderFrame>? {
         val config = session
-        val blocks = try {
-            ocr.recognize(frame, config.ocrScript)
+        val recognizedRegions = try {
+            ocr.recognizeStructured(frame.bitmap, frame.meta, config.ocrScript)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -359,15 +478,23 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<Bitmap, Transla
         }
         if (generation != coordinator.currentGeneration()) return null
         currentCoroutineContext().ensureActive()
-        if (blocks.isEmpty()) return null
+        if (recognizedRegions.isEmpty()) return null
 
-        val request = TranslationRequest(
-            texts = blocks.map { it.text },
-            sourceLang = config.sourceLang,
-            targetLang = config.targetLang
-        )
+        val translationItems = recognizedRegions.mapNotNull { region ->
+            val sourceText = region.mergedSourceText.ifBlank { region.rawOcrText }.trim()
+            if (sourceText.isEmpty()) null else TranslationItem(region.regionId, sourceText)
+        }
+        if (translationItems.isEmpty()) return null
+
         val outcome = try {
-            TranslatorRegistry.translateWithCacheAndMeta(this, request, config.providerId).getOrThrow()
+            TranslatorRegistry.translateRegionsWithCache(
+                context = this,
+                items = translationItems,
+                sourceLang = config.sourceLang,
+                targetLang = config.targetLang,
+                providerId = config.providerId,
+                glossary = emptyMap()
+            ).getOrThrow()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: TranslationException.NotConfigured) {
@@ -377,38 +504,79 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<Bitmap, Transla
         }
         if (generation != coordinator.currentGeneration()) return null
         currentCoroutineContext().ensureActive()
-        if (outcome.translations.size != blocks.size) throw IllegalStateException(TRANSLATION_FAILED)
         _lastActiveEngineLabel.value = outcome.engineLabel
 
-        val items = blocks.mapIndexed { index, block ->
-            TranslatedOverlayBlock(
-                id = block.id,
-                originalText = block.text,
-                translatedText = outcome.translations[index],
-                boundingBox = block.boundingBox,
-                backgroundColor = block.backgroundColor,
-                textColor = block.textColor
+        val translatedRegions = recognizedRegions.map { region ->
+            val translated = outcome.translationsById[region.regionId]?.trim().orEmpty()
+            if (translated.isEmpty()) {
+                region.copy(
+                    translatedText = "",
+                    status = RegionStatus.FALLBACK_TRANSLATION_FAILED,
+                    fallbackReason = "未返回译文"
+                )
+            } else {
+                region.copy(translatedText = translated)
+            }
+        }
+
+        val density = (if (::displayContext.isInitialized) displayContext else this)
+            .resources.displayMetrics.density
+        val latestConfig = session
+        val renderFrame = withContext(Dispatchers.Default) {
+            ensureActive()
+            val measurePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
+            MangaInPlaceEngine.buildRenderFrame(
+                frameBitmap = frame.bitmap,
+                meta = frame.meta,
+                regions = translatedRegions,
+                engineLabel = outcome.engineLabel,
+                displayMode = latestConfig.displayMode,
+                debugEnabled = latestConfig.debugOverlayEnabled,
+                density = density,
+                measureWidth = { text, sizePx ->
+                    measurePaint.textSize = sizePx
+                    measurePaint.measureText(text)
+                },
+                lineHeight = { sizePx ->
+                    measurePaint.textSize = sizePx
+                    val fm = measurePaint.fontMetrics
+                    ceil(maxOf(fm.bottom - fm.top, 1.25f * sizePx))
+                }
             )
         }
+        if (generation != coordinator.currentGeneration()) return null
+        currentCoroutineContext().ensureActive()
+        if (renderFrame.items.isEmpty() && renderFrame.compatBlocks.isEmpty()) return null
+
         val signature = AutoTranslateCoordinator.computeSignature(buildList {
             add(outcome.engineLabel)
-            for (item in items) {
-                val box = item.boundingBox
+            add(renderFrame.displayMode.id)
+            add(renderFrame.debugEnabled.toString())
+            for (item in renderFrame.items) {
+                val box = item.screenSourceBox
+                add(item.region.status.name)
                 add("${box.left},${box.top},${box.right},${box.bottom}")
-                add(item.backgroundColor.toString())
+                item.patchScreenBox?.let { p -> add("p:${p.left},${p.top},${p.right},${p.bottom}") }
                 add(item.textColor.toString())
-                add(item.translatedText.trim())
+                add(item.region.translatedText.trim())
             }
         })
-        return OverlayRenderPayload(items, signature, outcome.engineLabel)
+        return OverlayRenderPayload(listOf(renderFrame), signature, outcome.engineLabel)
     }
 
-    override fun showOverlay(payload: OverlayRenderPayload<TranslatedOverlayBlock>) {
-        overlay.showBlocks(payload.items, payload.engineLabel)
+    override fun showOverlay(payload: OverlayRenderPayload<InPlaceRenderFrame>) {
+        val renderFrame = payload.items.firstOrNull() ?: return
+        val synced = renderFrame.copy(
+            displayMode = session.displayMode,
+            debugEnabled = session.debugOverlayEnabled
+        )
+        lastRenderFrame = synced
+        overlay.showInPlaceFrame(synced)
     }
 
     override fun hideOverlay() {
         restoreOverlayAfterCapture = false
+        lastRenderFrame = null
         overlay.clearBlocks()
     }
 
@@ -438,6 +606,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<Bitmap, Transla
 
     override fun onDestroy() {
         scope.cancel()
+        lastRenderFrame = null
         if (::capture.isInitialized) capture.release()
         runCatching { ocr.close() }
         runCatching { TranslatorRegistry.closeOfflineTranslators() }

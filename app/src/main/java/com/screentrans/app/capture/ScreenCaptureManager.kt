@@ -15,15 +15,32 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.util.DisplayMetrics
 import android.util.Size
+import android.view.Surface
 import android.view.WindowManager
+import com.screentrans.app.model.FrameCaptureMetadata
+import com.screentrans.app.model.PixelBox
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+
+/**
+ * 带全链路帧元数据的截屏结果。
+ *
+ * 注意：MediaProjection 的 VirtualDisplay(AUTO_MIRROR) 已按当前物理屏幕方向输出正向画面，
+ * 因此 [meta.rotationDegrees] 为 0（与 OCR 输入相对无额外旋转），而当前显示器的物理旋转角
+ * （0/90/180/270）记录在 [displayRotationDegrees]，供服务层检测屏幕旋转事件。
+ */
+data class CapturedFrame(
+    val bitmap: Bitmap,
+    val meta: FrameCaptureMetadata,
+    val displayRotationDegrees: Int = 0
+)
 
 /** One consent token owns one projection and at most one virtual display. */
 class ScreenCaptureManager(
@@ -41,8 +58,17 @@ class ScreenCaptureManager(
     private val released = AtomicBoolean(false)
     private val stopped = CompletableDeferred<Unit>()
     private val captureLock = Mutex()
+    private val frameIdSeq = AtomicLong(0L)
 
     private data class Geometry(val size: Size, val rotation: Int, val densityDpi: Int)
+
+    private data class PendingCapture(
+        val continuation: CancellableContinuation<CapturedFrame?>,
+        val waitForFreshFrame: Boolean,
+        val safeScreenBounds: PixelBox?,
+        val screenSize: Size,
+        val displayRotationDegrees: Int
+    )
 
     // Only the capture thread touches these fields, including during shutdown.
     private var display: VirtualDisplay? = null
@@ -50,7 +76,7 @@ class ScreenCaptureManager(
     private var readerGeometry: Geometry? = null
     private var reportedContent: Pair<Geometry, Size>? = null
     private var latestImage: Image? = null
-    private var pending: CancellableContinuation<Bitmap?>? = null
+    private var pending: PendingCapture? = null
     private var pendingTimeout: Runnable? = null
 
     private val callback = object : MediaProjection.Callback() {
@@ -84,11 +110,17 @@ class ScreenCaptureManager(
 
     suspend fun captureOnce(): Bitmap? = captureFrame(waitForFreshFrame = true)
 
-    suspend fun captureFrame(waitForFreshFrame: Boolean = true): Bitmap? = captureLock.withLock {
+    suspend fun captureFrame(waitForFreshFrame: Boolean = true): Bitmap? =
+        captureFrameWithMeta(waitForFreshFrame = waitForFreshFrame)?.bitmap
+
+    suspend fun captureFrameWithMeta(
+        waitForFreshFrame: Boolean = true,
+        safeScreenBounds: PixelBox? = null
+    ): CapturedFrame? = captureLock.withLock {
         if (released.get()) return@withLock null
         suspendCancellableCoroutine { request ->
             request.invokeOnCancellation {
-                handler.post { if (pending === request) finish(null) }
+                handler.post { if (pending?.continuation === request) finish(null) }
             }
             val posted = handler.post {
                 if (!request.isActive) return@post
@@ -96,11 +128,17 @@ class ScreenCaptureManager(
                     request.resume(null)
                     return@post
                 }
-                pending = request
                 try {
                     val screen = screenGeometry()
                     // Rotation may happen before the new captured-content size is reported.
                     val size = reportedContent?.takeIf { it.first == screen }?.second ?: screen.size
+                    pending = PendingCapture(
+                        continuation = request,
+                        waitForFreshFrame = waitForFreshFrame,
+                        safeScreenBounds = safeScreenBounds,
+                        screenSize = screen.size,
+                        displayRotationDegrees = surfaceRotationToDegrees(screen.rotation)
+                    )
                     val source = ensureReader(screen.copy(size = size))
 
                     // Drain queued buffers. For a clean capture this frame is only a timeout fallback.
@@ -111,7 +149,7 @@ class ScreenCaptureManager(
                     }
 
                     val timeout = Runnable {
-                        if (pending === request) {
+                        if (pending?.continuation === request) {
                             try {
                                 reader?.let { cacheLatest(it) }
                                 finishFromLatest()
@@ -124,7 +162,11 @@ class ScreenCaptureManager(
                     val timeoutMs = if (waitForFreshFrame) FRESH_FRAME_TIMEOUT_MS else PROBE_TIMEOUT_MS
                     if (!handler.postDelayed(timeout, timeoutMs)) finish(null)
                 } catch (_: RuntimeException) {
-                    finish(null)
+                    if (pending?.continuation === request) {
+                        finish(null)
+                    } else if (request.isActive) {
+                        request.resume(null)
+                    }
                 }
             }
             if (!posted) request.resume(null)
@@ -212,12 +254,74 @@ class ScreenCaptureManager(
     }
 
     private fun finishFromLatest() {
-        val bitmap = if (pending?.isActive == true && !released.get()) {
-            latestImage?.let(::copyPixels)
+        val current = pending
+        val frame = if (current != null && current.continuation.isActive && !released.get()) {
+            latestImage?.let { image ->
+                val bitmap = copyPixels(image)
+                try {
+                    buildCapturedFrame(bitmap, current)
+                } catch (error: RuntimeException) {
+                    bitmap.recycle()
+                    throw error
+                }
+            }
         } else {
             null
         }
-        finish(bitmap)
+        finish(frame)
+    }
+
+    private fun buildCapturedFrame(bitmap: Bitmap, request: PendingCapture): CapturedFrame {
+        val frameId = frameIdSeq.incrementAndGet()
+        val timestampMs = System.currentTimeMillis()
+        val captureWidth = bitmap.width
+        val captureHeight = bitmap.height
+        val contentBounds = if (request.waitForFreshFrame) {
+            FrameCoordinateMapper.detectContentBounds(captureWidth, captureHeight, bitmap::getPixel)
+        } else {
+            PixelBox(0, 0, captureWidth, captureHeight)
+        }
+        val latestGeometry = runCatching { screenGeometry() }.getOrNull()
+            ?.takeIf { readerGeometry == null || it.rotation == readerGeometry?.rotation }
+        val screenSize = latestGeometry?.size ?: request.screenSize
+        val screenWidth = screenSize.width.coerceAtLeast(1)
+        val screenHeight = screenSize.height.coerceAtLeast(1)
+        val fullScreen = PixelBox(0, 0, screenWidth, screenHeight)
+        val safeBounds = request.safeScreenBounds
+            ?.intersect(fullScreen)
+            ?.takeUnless { it.isEmpty }
+            ?: fullScreen
+        val displayRotationDegrees = latestGeometry?.let { surfaceRotationToDegrees(it.rotation) }
+            ?: request.displayRotationDegrees
+        val meta = FrameCaptureMetadata(
+            frameId = frameId,
+            timestampMs = timestampMs,
+            captureWidth = captureWidth,
+            captureHeight = captureHeight,
+            contentBoundsInFrame = contentBounds,
+            ocrInputWidth = captureWidth,
+            ocrInputHeight = captureHeight,
+            cropLeft = 0,
+            cropTop = 0,
+            scaleX = 1f,
+            scaleY = 1f,
+            rotationDegrees = 0,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            safeScreenBounds = safeBounds
+        )
+        return CapturedFrame(
+            bitmap = bitmap,
+            meta = meta,
+            displayRotationDegrees = displayRotationDegrees
+        )
+    }
+
+    private fun surfaceRotationToDegrees(rotation: Int): Int = when (rotation) {
+        Surface.ROTATION_90 -> 90
+        Surface.ROTATION_180 -> 180
+        Surface.ROTATION_270 -> 270
+        else -> 0
     }
 
     private fun copyPixels(image: Image): Bitmap {
@@ -261,16 +365,17 @@ class ScreenCaptureManager(
         }
     }
 
-    private fun finish(bitmap: Bitmap?) {
-        val request = pending
+    private fun finish(frame: CapturedFrame?) {
+        val current = pending
         pending = null
         pendingTimeout?.let { handler.removeCallbacks(it) }
         pendingTimeout = null
+        val request = current?.continuation
         if (request != null && request.isActive && !released.get()) {
-            // Cancellation may win after resume, before the service receives the bitmap.
-            request.resume(bitmap) { _, dropped, _ -> dropped?.recycle() }
+            // Cancellation may win after resume, before the service receives the frame.
+            request.resume(frame) { _, dropped, _ -> dropped?.bitmap?.recycle() }
         } else {
-            bitmap?.recycle()
+            frame?.bitmap?.recycle()
             if (request != null && request.isActive) request.resume(null)
         }
     }

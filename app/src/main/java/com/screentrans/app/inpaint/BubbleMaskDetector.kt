@@ -1,0 +1,1047 @@
+package com.screentrans.app.inpaint
+
+import com.screentrans.app.model.ArgbImage
+import com.screentrans.app.model.BackgroundKind
+import com.screentrans.app.model.Mask2D
+import com.screentrans.app.model.PixelBox
+import com.screentrans.app.model.RegionRole
+import com.screentrans.app.model.TextRegion
+import kotlin.math.abs
+import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+/**
+ * 气泡遮罩与局部背景安全性分析结果。
+ */
+data class BubbleAnalysis(
+    val kind: BackgroundKind,
+    val bubbleBounds: PixelBox?,
+    val interiorMask: Mask2D?,
+    val erodedMask: Mask2D?,
+    val bgColor: Int,
+    val isDarkBackground: Boolean,
+    val reason: String
+)
+
+/**
+ * 基于受控局部 ROI 的漫画气泡连通域检测器：
+ * 1. 从文本框内采样低梯度、非极值背景种子像素，自适应识别浅底深字 / 深底浅字与彩色气泡；
+ * 2. 以 4 连通双阈值（相邻平滑容差 + 种子全局漂移上限）漫水填充识别气泡内部，遇黑框/线稿/分镜线停止；
+ * 3. 通过外部逆向填充闭合气泡内的字形笔画与汉字中空洞，还原完整内部区域；
+ * 4. 综合邻域灰度跃变率、边缘密度、局部拉普拉斯/方差、非文本区空洞率与 ROI 边界泄漏率，
+ *    区分 [BackgroundKind.SOLID_BUBBLE]、[BackgroundKind.LIGHT_GRADIENT] 与 [BackgroundKind.COMPLEX_OR_UNSAFE]；
+ * 5. 对安全气泡执行 2~3px 形态学腐蚀得到 [BubbleAnalysis.erodedMask]，100% 保护气泡黑框与相邻线稿。
+ */
+object BubbleMaskDetector {
+    private const val MIN_ROI_PAD = 80
+    private const val ROI_PAD_X_FACTOR = 1.2f
+    private const val ROI_PAD_Y_FACTOR = 0.8f
+
+    private const val STEP_MAX_CHANNEL_TOL = 20
+    private const val STEP_RGB_L1_TOL = 46
+    private const val GLOBAL_MAX_CHANNEL_TOL = 56
+    private const val GLOBAL_RGB_L1_TOL = 130
+
+    private const val DARK_BG_LUMINANCE_THRESHOLD = 0.20
+
+    fun detect(
+        image: ArgbImage,
+        region: TextRegion,
+        contentBounds: PixelBox? = null
+    ): BubbleAnalysis {
+        val imageBounds = PixelBox(0, 0, image.width, image.height)
+        val effectiveBounds = contentBounds?.intersect(imageBounds) ?: imageBounds
+        val sourceBox = region.sourceBoundsInFrame.intersect(effectiveBounds)
+            ?: return unsafe(
+                bgColor = 0xFFFFFFFF.toInt(),
+                isDark = false,
+                reason = "unreliable_bubble:empty_source_bounds"
+            )
+        if (sourceBox.width < 4 || sourceBox.height < 4) {
+            return unsafe(
+                bgColor = 0xFFFFFFFF.toInt(),
+                isDark = false,
+                reason = "unreliable_bubble:source_too_small"
+            )
+        }
+
+        val padX = maxOf(MIN_ROI_PAD, (sourceBox.width * ROI_PAD_X_FACTOR).roundToInt())
+        val padY = maxOf(MIN_ROI_PAD, (sourceBox.height * ROI_PAD_Y_FACTOR).roundToInt())
+        val roi = sourceBox.expand(padX, padY).intersect(effectiveBounds)
+            ?: return unsafe(
+                bgColor = 0xFFFFFFFF.toInt(),
+                isDark = false,
+                reason = "unreliable_bubble:empty_roi"
+            )
+
+        val roiW = roi.width
+        val roiH = roi.height
+        val roiSize = roiW * roiH
+        val roiPixels = IntArray(roiSize)
+        val roiLuma = IntArray(roiSize)
+        for (ly in 0 until roiH) {
+            val gy = roi.top + ly
+            val srcRow = gy * image.width + roi.left
+            val dstRow = ly * roiW
+            for (lx in 0 until roiW) {
+                val argb = image.pixels[srcRow + lx]
+                roiPixels[dstRow + lx] = argb
+                roiLuma[dstRow + lx] = fastLuma(argb)
+            }
+        }
+
+        val lineBoxes = region.sourceLineBoxesInFrame
+            .mapNotNull { it.intersect(roi) }
+            .ifEmpty { listOf(sourceBox) }
+
+        // 1. 采样非极值、低梯度背景种子颜色
+        val seedInfo = estimateSeedBackground(roiPixels, roiW, roiH, roi, sourceBox)
+            ?: return unsafe(
+                bgColor = 0xFFFFFFFF.toInt(),
+                isDark = false,
+                reason = "complex_bg:no_stable_background_seed"
+            )
+
+        val seedColor = seedInfo.bgColor
+        val isDarkBg = relativeLuminance(argbRed(seedColor), argbGreen(seedColor), argbBlue(seedColor)) <
+            DARK_BG_LUMINANCE_THRESHOLD
+
+        // 文本区局部低梯度率过低通常是高密棋盘格/高频网点
+        if (seedInfo.totalSampleCount >= 180 && seedInfo.lowGradRatio < 0.08) {
+            return unsafe(
+                bgColor = seedColor,
+                isDark = isDarkBg,
+                reason = "complex_bg:high_frequency_text_region"
+            )
+        }
+
+        // 2. 从文本框内核心区域多点启动 4 连通 BFS，避免四角溢出误吞外部留白
+        val compId = IntArray(roiSize)
+        val queue = IntArray(roiSize)
+        val seedIndices = collectCoreSeedIndices(roiPixels, roiW, roiH, roi, sourceBox, lineBoxes, seedColor)
+        if (seedIndices.isEmpty()) {
+            return unsafe(
+                bgColor = seedColor,
+                isDark = isDarkBg,
+                reason = "unreliable_bubble:no_bfs_seed"
+            )
+        }
+
+        val srcLeft = sourceBox.left - roi.left
+        val srcTop = sourceBox.top - roi.top
+        val srcRight = sourceBox.right - roi.left
+        val srcBottom = sourceBox.bottom - roi.top
+
+        val components = mutableListOf<ComponentStats>()
+        var nextCid = 0
+        for (startIdx in seedIndices) {
+            if (compId[startIdx] != 0) continue
+            val cid = ++nextCid
+            var head = 0
+            var tail = 0
+            compId[startIdx] = cid
+            queue[tail++] = startIdx
+
+            var area = 0
+            var inSourceCount = 0
+            var borderPixels = 0
+            var sidesMask = 0
+
+            while (head < tail) {
+                val idx = queue[head++]
+                val lx = idx % roiW
+                val ly = idx / roiW
+                val currColor = roiPixels[idx]
+                area++
+
+                if (lx in srcLeft until srcRight && ly in srcTop until srcBottom) {
+                    inSourceCount++
+                }
+                var onBorder = false
+                if (lx == 0) {
+                    sidesMask = sidesMask or 1
+                    onBorder = true
+                }
+                if (lx == roiW - 1) {
+                    sidesMask = sidesMask or 2
+                    onBorder = true
+                }
+                if (ly == 0) {
+                    sidesMask = sidesMask or 4
+                    onBorder = true
+                }
+                if (ly == roiH - 1) {
+                    sidesMask = sidesMask or 8
+                    onBorder = true
+                }
+                if (onBorder) borderPixels++
+
+                if (lx > 0) {
+                    val nIdx = idx - 1
+                    if (compId[nIdx] == 0 && canStep(currColor, roiPixels[nIdx], seedColor)) {
+                        compId[nIdx] = cid
+                        queue[tail++] = nIdx
+                    }
+                }
+                if (lx + 1 < roiW) {
+                    val nIdx = idx + 1
+                    if (compId[nIdx] == 0 && canStep(currColor, roiPixels[nIdx], seedColor)) {
+                        compId[nIdx] = cid
+                        queue[tail++] = nIdx
+                    }
+                }
+                if (ly > 0) {
+                    val nIdx = idx - roiW
+                    if (compId[nIdx] == 0 && canStep(currColor, roiPixels[nIdx], seedColor)) {
+                        compId[nIdx] = cid
+                        queue[tail++] = nIdx
+                    }
+                }
+                if (ly + 1 < roiH) {
+                    val nIdx = idx + roiW
+                    if (compId[nIdx] == 0 && canStep(currColor, roiPixels[nIdx], seedColor)) {
+                        compId[nIdx] = cid
+                        queue[tail++] = nIdx
+                    }
+                }
+            }
+            components.add(ComponentStats(cid, area, inSourceCount, borderPixels, sidesMask))
+        }
+
+        if (components.isEmpty()) {
+            return unsafe(
+                bgColor = seedColor,
+                isDark = isDarkBg,
+                reason = "unreliable_bubble:empty_components"
+            )
+        }
+
+        val roiPerimeter = (2 * (roiW + roiH)).coerceAtLeast(1)
+        val maxInSource = components.maxOf { it.inSourceCount }
+        val chosen = components
+            .filter { it.inSourceCount >= maxOf(6, (maxInSource * 0.45).toInt()) }
+            .sortedWith(
+                compareBy<ComponentStats>(
+                    { it.touchedSidesMask.countOneBits() >= 3 || it.borderPixels.toDouble() / roiPerimeter > 0.22 },
+                    { it.touchedSidesMask.countOneBits() },
+                    { -it.inSourceCount },
+                    { -it.area }
+                )
+            )
+            .firstOrNull()
+            ?: components.maxBy { it.inSourceCount }
+
+        val bgVisited = BooleanArray(roiSize) { compId[it] == chosen.id }
+
+        // 3. 外部逆向 4 连通填充：完整闭合气泡内的文字笔画与封闭孔洞，绝不吞并气泡外框
+        val exterior = BooleanArray(roiSize)
+        var extHead = 0
+        var extTail = 0
+        fun enqueueExterior(lx: Int, ly: Int) {
+            val idx = ly * roiW + lx
+            if (!bgVisited[idx] && !exterior[idx]) {
+                exterior[idx] = true
+                queue[extTail++] = idx
+            }
+        }
+        for (lx in 0 until roiW) {
+            enqueueExterior(lx, 0)
+            enqueueExterior(lx, roiH - 1)
+        }
+        for (ly in 0 until roiH) {
+            enqueueExterior(0, ly)
+            enqueueExterior(roiW - 1, ly)
+        }
+        while (extHead < extTail) {
+            val idx = queue[extHead++]
+            val lx = idx % roiW
+            val ly = idx / roiW
+            if (lx > 0) {
+                val nIdx = idx - 1
+                if (!bgVisited[nIdx] && !exterior[nIdx]) {
+                    exterior[nIdx] = true
+                    queue[extTail++] = nIdx
+                }
+            }
+            if (lx + 1 < roiW) {
+                val nIdx = idx + 1
+                if (!bgVisited[nIdx] && !exterior[nIdx]) {
+                    exterior[nIdx] = true
+                    queue[extTail++] = nIdx
+                }
+            }
+            if (ly > 0) {
+                val nIdx = idx - roiW
+                if (!bgVisited[nIdx] && !exterior[nIdx]) {
+                    exterior[nIdx] = true
+                    queue[extTail++] = nIdx
+                }
+            }
+            if (ly + 1 < roiH) {
+                val nIdx = idx + roiW
+                if (!bgVisited[nIdx] && !exterior[nIdx]) {
+                    exterior[nIdx] = true
+                    queue[extTail++] = nIdx
+                }
+            }
+        }
+
+        val filledInterior = BooleanArray(roiSize) { !exterior[it] }
+
+        // 4. 覆盖度检查（气泡连通域必须有效包裹源文本区域）
+        val sourceArea = sourceBox.width * sourceBox.height
+        var filledInSource = 0
+        var filledTotal = 0
+        for (ly in 0 until roiH) {
+            val row = ly * roiW
+            val inSrcY = ly in srcTop until srcBottom
+            for (lx in 0 until roiW) {
+                if (filledInterior[row + lx]) {
+                    filledTotal++
+                    if (inSrcY && lx in srcLeft until srcRight) {
+                        filledInSource++
+                    }
+                }
+            }
+        }
+        val sourceCoverage = filledInSource.toDouble() / sourceArea.coerceAtLeast(1)
+        val bgInSourceRatio = chosen.inSourceCount.toDouble() / sourceArea.coerceAtLeast(1)
+        if (filledTotal < 64 || sourceCoverage < 0.55 || bgInSourceRatio < 0.22) {
+            return unsafe(
+                bgColor = seedColor,
+                isDark = isDarkBg,
+                reason = "unreliable_bubble:coverage_too_low"
+            )
+        }
+
+        // 5. 统计背景色分布、局部高频跃变率、边缘密度、局部方差与边界泄漏
+        val textZone = BooleanArray(roiSize)
+        for (lb in lineBoxes) {
+            val ex = lb.expand(3, 3).intersect(roi) ?: continue
+            for (gy in ex.top until ex.bottom) {
+                val row = (gy - roi.top) * roiW
+                for (gx in ex.left until ex.right) {
+                    textZone[row + (gx - roi.left)] = true
+                }
+            }
+        }
+
+        val histR = IntArray(256)
+        val histG = IntArray(256)
+        val histB = IntArray(256)
+        val histL = IntArray(256)
+        var bgCount = 0
+        var lumaSum = 0.0
+        var lumaSqSum = 0.0
+        var bgPairCount = 0
+        var bgJumpCount = 0
+
+        var outerCount = 0
+        var outerHoleCount = 0
+        var outerPairCount = 0
+        var outerJumpCount = 0
+        var outerEdgeCount = 0
+        var outerLaplacianSum = 0.0
+        var outerLaplacianCount = 0
+        var outerLocalVarSum = 0.0
+        var outerLocalVarCount = 0
+
+        for (ly in 0 until roiH) {
+            val row = ly * roiW
+            for (lx in 0 until roiW) {
+                val idx = row + lx
+                val c = roiPixels[idx]
+                val l = roiLuma[idx]
+
+                if (bgVisited[idx]) {
+                    histR[argbRed(c)]++
+                    histG[argbGreen(c)]++
+                    histB[argbBlue(c)]++
+                    histL[l]++
+                    bgCount++
+                    lumaSum += l
+                    lumaSqSum += l.toDouble() * l
+
+                    if (lx + 1 < roiW && bgVisited[idx + 1]) {
+                        bgPairCount++
+                        if (abs(l - roiLuma[idx + 1]) >= 16 || maxChannelDiff(c, roiPixels[idx + 1]) >= 20) {
+                            bgJumpCount++
+                        }
+                    }
+                    if (ly + 1 < roiH && bgVisited[idx + roiW]) {
+                        bgPairCount++
+                        if (abs(l - roiLuma[idx + roiW]) >= 16 || maxChannelDiff(c, roiPixels[idx + roiW]) >= 20) {
+                            bgJumpCount++
+                        }
+                    }
+                }
+
+                if (filledInterior[idx] && !textZone[idx]) {
+                    outerCount++
+                    if (!bgVisited[idx]) {
+                        outerHoleCount++
+                    }
+
+                    if (lx + 1 < roiW && filledInterior[idx + 1] && !textZone[idx + 1]) {
+                        outerPairCount++
+                        if (abs(l - roiLuma[idx + 1]) >= 16 || maxChannelDiff(c, roiPixels[idx + 1]) >= 20) {
+                            outerJumpCount++
+                        }
+                    }
+                    if (ly + 1 < roiH && filledInterior[idx + roiW] && !textZone[idx + roiW]) {
+                        outerPairCount++
+                        if (abs(l - roiLuma[idx + roiW]) >= 16 || maxChannelDiff(c, roiPixels[idx + roiW]) >= 20) {
+                            outerJumpCount++
+                        }
+                    }
+
+                    var maxDiff = 0
+                    if (lx > 0 && filledInterior[idx - 1]) {
+                        maxDiff = maxOf(maxDiff, maxChannelDiff(c, roiPixels[idx - 1]))
+                    }
+                    if (lx + 1 < roiW && filledInterior[idx + 1]) {
+                        maxDiff = maxOf(maxDiff, maxChannelDiff(c, roiPixels[idx + 1]))
+                    }
+                    if (ly > 0 && filledInterior[idx - roiW]) {
+                        maxDiff = maxOf(maxDiff, maxChannelDiff(c, roiPixels[idx - roiW]))
+                    }
+                    if (ly + 1 < roiH && filledInterior[idx + roiW]) {
+                        maxDiff = maxOf(maxDiff, maxChannelDiff(c, roiPixels[idx + roiW]))
+                    }
+                    if (maxDiff >= 24) {
+                        outerEdgeCount++
+                    }
+
+                    if (lx in 1 until roiW - 1 && ly in 1 until roiH - 1 &&
+                        filledInterior[idx - 1] && filledInterior[idx + 1] &&
+                        filledInterior[idx - roiW] && filledInterior[idx + roiW] &&
+                        !textZone[idx - 1] && !textZone[idx + 1] &&
+                        !textZone[idx - roiW] && !textZone[idx + roiW]
+                    ) {
+                        val lL = roiLuma[idx - 1]
+                        val lR = roiLuma[idx + 1]
+                        val lU = roiLuma[idx - roiW]
+                        val lD = roiLuma[idx + roiW]
+                        val mean4 = (lL + lR + lU + lD) / 4.0
+                        outerLaplacianSum += abs(l - mean4)
+                        outerLaplacianCount++
+
+                        val mean5 = (l + lL + lR + lU + lD) / 5.0
+                        val d0 = l - mean5
+                        val d1 = lL - mean5
+                        val d2 = lR - mean5
+                        val d3 = lU - mean5
+                        val d4 = lD - mean5
+                        outerLocalVarSum += (d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4) / 5.0
+                        outerLocalVarCount++
+                    }
+                }
+            }
+        }
+
+        if (bgCount < 16) {
+            return unsafe(
+                bgColor = seedColor,
+                isDark = isDarkBg,
+                reason = "unreliable_bubble:too_few_background_pixels"
+            )
+        }
+
+        val medR = histogramPercentile(histR, bgCount, 0.50)
+        val medG = histogramPercentile(histG, bgCount, 0.50)
+        val medB = histogramPercentile(histB, bgCount, 0.50)
+        val finalBgColor = packArgb(255, medR, medG, medB)
+        val finalIsDark = relativeLuminance(medR, medG, medB) < DARK_BG_LUMINANCE_THRESHOLD
+
+        val spanR = histogramPercentile(histR, bgCount, 0.95) - histogramPercentile(histR, bgCount, 0.05)
+        val spanG = histogramPercentile(histG, bgCount, 0.95) - histogramPercentile(histG, bgCount, 0.05)
+        val spanB = histogramPercentile(histB, bgCount, 0.95) - histogramPercentile(histB, bgCount, 0.05)
+        val maxChannelSpan = maxOf(spanR, spanG, spanB)
+        val lumaSpan = histogramPercentile(histL, bgCount, 0.95) - histogramPercentile(histL, bgCount, 0.05)
+
+        val lumaMean = lumaSum / bgCount
+        val lumaVariance = (lumaSqSum / bgCount - lumaMean * lumaMean).coerceAtLeast(0.0)
+        val lumaStdDev = sqrt(lumaVariance)
+
+        val bgJumpRate = if (bgPairCount > 0) bgJumpCount.toDouble() / bgPairCount else 0.0
+        val outerHoleRatio = if (outerCount > 0) outerHoleCount.toDouble() / outerCount else 0.0
+        val outerJumpRate = if (outerPairCount > 0) outerJumpCount.toDouble() / outerPairCount else 0.0
+        val outerEdgeDensity = if (outerCount > 0) outerEdgeCount.toDouble() / outerCount else 0.0
+        val outerMeanLaplacian = if (outerLaplacianCount > 0) outerLaplacianSum / outerLaplacianCount else 0.0
+        val outerMeanLocalVar = if (outerLocalVarCount > 0) outerLocalVarSum / outerLocalVarCount else 0.0
+
+        // 高频纹理 / 网点 / 杂线检测
+        if (bgJumpRate > 0.045) {
+            return unsafe(finalBgColor, finalIsDark, "complex_bg:high_bg_jump_rate")
+        }
+        if (outerCount >= 40) {
+            if (outerHoleRatio > 0.08) {
+                return unsafe(finalBgColor, finalIsDark, "complex_bg:screentone_or_artwork_holes")
+            }
+            if (outerJumpRate > 0.045) {
+                return unsafe(finalBgColor, finalIsDark, "complex_bg:high_outer_jump_rate")
+            }
+            if (outerEdgeDensity > 0.065) {
+                return unsafe(finalBgColor, finalIsDark, "complex_bg:high_edge_density")
+            }
+            if (outerMeanLaplacian > 6.5 || outerMeanLocalVar > 120.0) {
+                return unsafe(finalBgColor, finalIsDark, "complex_bg:high_local_variance")
+            }
+        }
+
+        // 边界泄漏检测
+        val leakedSides = chosen.touchedSidesMask.countOneBits()
+        val leakRatio = chosen.borderPixels.toDouble() / roiPerimeter
+        var effectiveInterior = filledInterior
+
+        if (leakedSides >= 3 || leakRatio > 0.22) {
+            if (region.role == RegionRole.SFX_OR_DISPLAY) {
+                return unsafe(finalBgColor, finalIsDark, "complex_bg:sfx_boundary_leak")
+            }
+            val roiCleanStats = measureRoiOutsideTextCleanliness(roiPixels, roiW, roiH, textZone, finalBgColor)
+            val isPureUniformOpenCanvas = maxChannelSpan <= 14 &&
+                lumaSpan <= 12 &&
+                lumaStdDev <= 4.2 &&
+                roiCleanStats.cleanRatio >= 0.96 &&
+                roiCleanStats.edgeDensity <= 0.015 &&
+                outerHoleRatio <= 0.015
+
+            if (!isPureUniformOpenCanvas) {
+                return unsafe(finalBgColor, finalIsDark, "complex_bg:unframed_boundary_leak")
+            }
+            // 无框但整片极度纯净的纯色区域：将遮罩收敛到文本框安全邻域，避免侵占其他气泡
+            val clampPadX = minOf(48, maxOf(16, sourceBox.width / 2))
+            val clampPadY = minOf(36, maxOf(12, sourceBox.height / 2))
+            val clampBox = sourceBox.expand(clampPadX, clampPadY).intersect(roi) ?: sourceBox
+            effectiveInterior = BooleanArray(roiSize) { idx ->
+                val lx = idx % roiW
+                val ly = idx / roiW
+                val gx = roi.left + lx
+                val gy = roi.top + ly
+                filledInterior[idx] &&
+                    gx in clampBox.left until clampBox.right &&
+                    gy in clampBox.top until clampBox.bottom
+            }
+        } else if (leakedSides == 2 && leakRatio > 0.12) {
+            if (region.role == RegionRole.SFX_OR_DISPLAY) {
+                return unsafe(finalBgColor, finalIsDark, "complex_bg:sfx_partial_leak")
+            }
+            if (outerHoleRatio > 0.04 || outerJumpRate > 0.03 || outerEdgeDensity > 0.04) {
+                return unsafe(finalBgColor, finalIsDark, "complex_bg:partial_leak_textured")
+            }
+        }
+
+        // 区分 SOLID_BUBBLE 与 LIGHT_GRADIENT
+        val isSolid = maxChannelSpan <= 14 && lumaSpan <= 12 && lumaStdDev <= 4.5
+        val isLightGradient = !isSolid &&
+            maxChannelSpan <= 95 &&
+            lumaSpan <= 85 &&
+            outerMeanLaplacian <= 5.5 &&
+            outerMeanLocalVar <= 90.0 &&
+            outerJumpRate <= 0.04 &&
+            bgJumpRate <= 0.04 &&
+            outerEdgeDensity <= 0.06
+
+        if (region.role == RegionRole.SFX_OR_DISPLAY) {
+            val closedSolid = isSolid &&
+                leakedSides == 0 &&
+                outerHoleRatio <= 0.03 &&
+                outerEdgeDensity <= 0.03 &&
+                outerJumpRate <= 0.02
+            if (!closedSolid) {
+                return unsafe(finalBgColor, finalIsDark, "complex_bg:sfx_requires_closed_solid_bubble")
+            }
+        }
+
+        val backgroundKind = when {
+            isSolid -> BackgroundKind.SOLID_BUBBLE
+            isLightGradient -> BackgroundKind.LIGHT_GRADIENT
+            else -> return unsafe(finalBgColor, finalIsDark, "complex_bg:non_uniform_background")
+        }
+
+        val interiorMask = toTightMask(effectiveInterior, roiW, roiH, roi.left, roi.top)
+            ?: return unsafe(finalBgColor, finalIsDark, "unreliable_bubble:empty_interior_mask")
+
+        // 6. 对有效 interiorMask 执行 2~3px 形态学腐蚀得到 erodedMask，100% 保护气泡外框与相邻线稿
+        val erodeRadius = if (minOf(interiorMask.width, interiorMask.height) >= 80) 3 else 2
+        val erodedBool = erodeDisk(effectiveInterior, roiW, roiH, erodeRadius)
+        val filteredEroded = keepComponentsOverlapping(erodedBool, roiW, roiH, srcLeft, srcTop, srcRight, srcBottom)
+        val erodedMask = toTightMask(filteredEroded, roiW, roiH, roi.left, roi.top)
+        if (erodedMask == null || erodedMask.width < 12 || erodedMask.height < 12 || erodedMask.activePixelCount() < 64) {
+            return unsafe(finalBgColor, finalIsDark, "unreliable_bubble:eroded_mask_too_small")
+        }
+
+        return BubbleAnalysis(
+            kind = backgroundKind,
+            bubbleBounds = interiorMask.bounds,
+            interiorMask = interiorMask,
+            erodedMask = erodedMask,
+            bgColor = finalBgColor,
+            isDarkBackground = finalIsDark,
+            reason = "ok:${backgroundKind.name.lowercase()}"
+        )
+    }
+
+    private fun unsafe(bgColor: Int, isDark: Boolean, reason: String): BubbleAnalysis = BubbleAnalysis(
+        kind = BackgroundKind.COMPLEX_OR_UNSAFE,
+        bubbleBounds = null,
+        interiorMask = null,
+        erodedMask = null,
+        bgColor = bgColor,
+        isDarkBackground = isDark,
+        reason = reason
+    )
+
+    private data class ComponentStats(
+        val id: Int,
+        val area: Int,
+        val inSourceCount: Int,
+        val borderPixels: Int,
+        val touchedSidesMask: Int
+    )
+
+    private data class SeedEstimate(
+        val bgColor: Int,
+        val totalSampleCount: Int,
+        val lowGradRatio: Double
+    )
+
+    private fun estimateSeedBackground(
+        roiPixels: IntArray,
+        roiW: Int,
+        roiH: Int,
+        roi: PixelBox,
+        sourceBox: PixelBox
+    ): SeedEstimate? {
+        val sampleBox = sourceBox.expand(2, 2).intersect(roi) ?: sourceBox
+        val sx0 = sampleBox.left - roi.left
+        val sy0 = sampleBox.top - roi.top
+        val sx1 = sampleBox.right - roi.left
+        val sy1 = sampleBox.bottom - roi.top
+
+        val sampleW = sx1 - sx0
+        val sampleH = sy1 - sy0
+        val totalPixels = sampleW * sampleH
+        if (totalPixels <= 0) return null
+
+        val step = if (totalPixels > 6400) sqrt(totalPixels / 4000.0).toInt().coerceAtLeast(1) else 1
+
+        val lowGradHist = IntArray(4096)
+        val allHist = IntArray(4096)
+        var sampledCount = 0
+        var lowGradCount = 0
+
+        var ly = sy0
+        while (ly < sy1) {
+            val row = ly * roiW
+            var lx = sx0
+            while (lx < sx1) {
+                val idx = row + lx
+                val c = roiPixels[idx]
+                val bin = colorBin16(c)
+                allHist[bin]++
+                sampledCount++
+                if (maxNeighborDiff4(roiPixels, roiW, roiH, lx, ly) <= 18) {
+                    lowGradHist[bin]++
+                    lowGradCount++
+                }
+                lx += step
+            }
+            ly += step
+        }
+
+        if (sampledCount == 0) return null
+        val useLowGrad = lowGradCount >= maxOf(8, sampledCount / 15)
+        val hist = if (useLowGrad) lowGradHist else allHist
+
+        // 在 3x3x3 邻域上聚合寻找主色模式，避免箱边界分裂
+        var bestBin = -1
+        var bestSum = -1
+        for (br in 0 until 16) {
+            for (bg in 0 until 16) {
+                for (bb in 0 until 16) {
+                    val centerBin = (br shl 8) or (bg shl 4) or bb
+                    if (hist[centerBin] == 0) continue
+                    var sum = 0
+                    for (dr in -1..1) {
+                        val nr = br + dr
+                        if (nr !in 0 until 16) continue
+                        for (dg in -1..1) {
+                            val ng = bg + dg
+                            if (ng !in 0 until 16) continue
+                            for (db in -1..1) {
+                                val nb = bb + db
+                                if (nb !in 0 until 16) continue
+                                sum += hist[(nr shl 8) or (ng shl 4) or nb]
+                            }
+                        }
+                    }
+                    if (sum > bestSum) {
+                        bestSum = sum
+                        bestBin = centerBin
+                    }
+                }
+            }
+        }
+        if (bestBin < 0 || bestSum <= 0) return null
+
+        val modeR = ((bestBin ushr 8) and 0xF) * 16 + 8
+        val modeG = ((bestBin ushr 4) and 0xF) * 16 + 8
+        val modeB = (bestBin and 0xF) * 16 + 8
+        val modeColor = packArgb(255, modeR, modeG, modeB)
+
+        // 对主簇像素做非极值中位数估计
+        val rHist = IntArray(256)
+        val gHist = IntArray(256)
+        val bHist = IntArray(256)
+        var clusterCount = 0
+
+        ly = sy0
+        while (ly < sy1) {
+            val row = ly * roiW
+            var lx = sx0
+            while (lx < sx1) {
+                val c = roiPixels[row + lx]
+                val okGrad = !useLowGrad || maxNeighborDiff4(roiPixels, roiW, roiH, lx, ly) <= 18
+                if (okGrad && maxChannelDiff(c, modeColor) <= 26) {
+                    rHist[argbRed(c)]++
+                    gHist[argbGreen(c)]++
+                    bHist[argbBlue(c)]++
+                    clusterCount++
+                }
+                lx += step
+            }
+            ly += step
+        }
+
+        val bgColor = if (clusterCount > 0) {
+            packArgb(
+                255,
+                histogramPercentile(rHist, clusterCount, 0.50),
+                histogramPercentile(gHist, clusterCount, 0.50),
+                histogramPercentile(bHist, clusterCount, 0.50)
+            )
+        } else {
+            modeColor
+        }
+
+        return SeedEstimate(
+            bgColor = bgColor,
+            totalSampleCount = sampledCount,
+            lowGradRatio = lowGradCount.toDouble() / sampledCount
+        )
+    }
+
+    private fun collectCoreSeedIndices(
+        roiPixels: IntArray,
+        roiW: Int,
+        roiH: Int,
+        roi: PixelBox,
+        sourceBox: PixelBox,
+        lineBoxes: List<PixelBox>,
+        seedColor: Int
+    ): IntArray {
+        val result = ArrayList<Int>(64)
+        val added = HashSet<Int>()
+
+        fun addFromEllipse(box: PixelBox, rxScale: Double, ryScale: Double, maxDiff: Int, maxL1: Int, maxGrad: Int) {
+            val x0 = box.left - roi.left
+            val y0 = box.top - roi.top
+            val x1 = box.right - roi.left
+            val y1 = box.bottom - roi.top
+            val cx = (x0 + x1 - 1) / 2.0
+            val cy = (y0 + y1 - 1) / 2.0
+            val rx = maxOf(1.0, (x1 - x0) * rxScale)
+            val ry = maxOf(1.0, (y1 - y0) * ryScale)
+            val step = maxOf(1, minOf(x1 - x0, y1 - y0) / 14)
+
+            var ly = y0
+            while (ly < y1) {
+                val dy = (ly - cy) / ry
+                val dy2 = dy * dy
+                if (dy2 <= 1.0) {
+                    val row = ly * roiW
+                    var lx = x0
+                    while (lx < x1) {
+                        val dx = (lx - cx) / rx
+                        if (dx * dx + dy2 <= 1.0) {
+                            val idx = row + lx
+                            val c = roiPixels[idx]
+                            if (maxChannelDiff(c, seedColor) <= maxDiff &&
+                                rgbL1(c, seedColor) <= maxL1 &&
+                                (maxGrad < 0 || maxNeighborDiff4(roiPixels, roiW, roiH, lx, ly) <= maxGrad) &&
+                                added.add(idx)
+                            ) {
+                                result.add(idx)
+                            }
+                        }
+                        lx += step
+                    }
+                }
+                ly += step
+            }
+        }
+
+        // 优先从内接椭圆与各文本行内部采集低梯度种子，避免外框矩形四角漏入气泡外
+        addFromEllipse(sourceBox, 0.42, 0.42, maxDiff = 22, maxL1 = 48, maxGrad = 20)
+        for (lb in lineBoxes) {
+            addFromEllipse(lb, 0.44, 0.44, maxDiff = 22, maxL1 = 48, maxGrad = 20)
+        }
+        if (result.isEmpty()) {
+            // 退化兜底：放宽梯度与内接范围
+            addFromEllipse(sourceBox, 0.48, 0.48, maxDiff = 30, maxL1 = 68, maxGrad = -1)
+        }
+        if (result.isEmpty()) {
+            val x0 = sourceBox.left - roi.left
+            val y0 = sourceBox.top - roi.top
+            val x1 = sourceBox.right - roi.left
+            val y1 = sourceBox.bottom - roi.top
+            for (ly in y0 until y1) {
+                val row = ly * roiW
+                for (lx in x0 until x1) {
+                    val idx = row + lx
+                    val c = roiPixels[idx]
+                    if (maxChannelDiff(c, seedColor) <= 34 && rgbL1(c, seedColor) <= 80 && added.add(idx)) {
+                        result.add(idx)
+                    }
+                }
+            }
+        }
+        return result.toIntArray()
+    }
+
+    private fun canStep(currColor: Int, nextColor: Int, seedColor: Int): Boolean =
+        maxChannelDiff(currColor, nextColor) <= STEP_MAX_CHANNEL_TOL &&
+            rgbL1(currColor, nextColor) <= STEP_RGB_L1_TOL &&
+            maxChannelDiff(seedColor, nextColor) <= GLOBAL_MAX_CHANNEL_TOL &&
+            rgbL1(seedColor, nextColor) <= GLOBAL_RGB_L1_TOL
+
+    private data class RoiCleanStats(val cleanRatio: Double, val edgeDensity: Double)
+
+    private fun measureRoiOutsideTextCleanliness(
+        roiPixels: IntArray,
+        roiW: Int,
+        roiH: Int,
+        textZone: BooleanArray,
+        bgColor: Int
+    ): RoiCleanStats {
+        var total = 0
+        var clean = 0
+        var edges = 0
+        for (ly in 0 until roiH) {
+            val row = ly * roiW
+            for (lx in 0 until roiW) {
+                val idx = row + lx
+                if (textZone[idx]) continue
+                total++
+                val c = roiPixels[idx]
+                if (maxChannelDiff(c, bgColor) <= 14) {
+                    clean++
+                }
+                if (maxNeighborDiff4(roiPixels, roiW, roiH, lx, ly) >= 24) {
+                    edges++
+                }
+            }
+        }
+        if (total == 0) return RoiCleanStats(cleanRatio = 1.0, edgeDensity = 0.0)
+        return RoiCleanStats(
+            cleanRatio = clean.toDouble() / total,
+            edgeDensity = edges.toDouble() / total
+        )
+    }
+
+    private fun erodeDisk(mask: BooleanArray, w: Int, h: Int, radius: Int): BooleanArray {
+        val out = BooleanArray(w * h)
+        val r2 = radius * radius
+        val offsetsX = ArrayList<Int>()
+        val offsetsY = ArrayList<Int>()
+        for (dy in -radius..radius) {
+            for (dx in -radius..radius) {
+                if (dx * dx + dy * dy <= r2) {
+                    offsetsX.add(dx)
+                    offsetsY.add(dy)
+                }
+            }
+        }
+        val dxArr = offsetsX.toIntArray()
+        val dyArr = offsetsY.toIntArray()
+        val kCount = dxArr.size
+
+        for (ly in radius until h - radius) {
+            val row = ly * w
+            for (lx in radius until w - radius) {
+                if (!mask[row + lx]) continue
+                var allInside = true
+                for (k in 0 until kCount) {
+                    val nx = lx + dxArr[k]
+                    val ny = ly + dyArr[k]
+                    if (!mask[ny * w + nx]) {
+                        allInside = false
+                        break
+                    }
+                }
+                if (allInside) {
+                    out[row + lx] = true
+                }
+            }
+        }
+        return out
+    }
+
+    private fun keepComponentsOverlapping(
+        mask: BooleanArray,
+        w: Int,
+        h: Int,
+        srcLeft: Int,
+        srcTop: Int,
+        srcRight: Int,
+        srcBottom: Int
+    ): BooleanArray {
+        val size = w * h
+        val visited = BooleanArray(size)
+        val kept = BooleanArray(size)
+        val queue = IntArray(size)
+
+        for (ly in srcTop.coerceIn(0, h) until srcBottom.coerceIn(0, h)) {
+            val row = ly * w
+            for (lx in srcLeft.coerceIn(0, w) until srcRight.coerceIn(0, w)) {
+                val start = row + lx
+                if (!mask[start] || visited[start]) continue
+                var head = 0
+                var tail = 0
+                visited[start] = true
+                kept[start] = true
+                queue[tail++] = start
+                while (head < tail) {
+                    val idx = queue[head++]
+                    val cx = idx % w
+                    val cy = idx / w
+                    if (cx > 0) {
+                        val n = idx - 1
+                        if (mask[n] && !visited[n]) {
+                            visited[n] = true
+                            kept[n] = true
+                            queue[tail++] = n
+                        }
+                    }
+                    if (cx + 1 < w) {
+                        val n = idx + 1
+                        if (mask[n] && !visited[n]) {
+                            visited[n] = true
+                            kept[n] = true
+                            queue[tail++] = n
+                        }
+                    }
+                    if (cy > 0) {
+                        val n = idx - w
+                        if (mask[n] && !visited[n]) {
+                            visited[n] = true
+                            kept[n] = true
+                            queue[tail++] = n
+                        }
+                    }
+                    if (cy + 1 < h) {
+                        val n = idx + w
+                        if (mask[n] && !visited[n]) {
+                            visited[n] = true
+                            kept[n] = true
+                            queue[tail++] = n
+                        }
+                    }
+                }
+            }
+        }
+        return kept
+    }
+
+    private fun toTightMask(mask: BooleanArray, w: Int, h: Int, originX: Int, originY: Int): Mask2D? {
+        var minX = w
+        var minY = h
+        var maxX = -1
+        var maxY = -1
+        for (ly in 0 until h) {
+            val row = ly * w
+            for (lx in 0 until w) {
+                if (mask[row + lx]) {
+                    if (lx < minX) minX = lx
+                    if (lx > maxX) maxX = lx
+                    if (ly < minY) minY = ly
+                    if (ly > maxY) maxY = ly
+                }
+            }
+        }
+        if (maxX < minX || maxY < minY) return null
+        val tw = maxX - minX + 1
+        val th = maxY - minY + 1
+        val alpha = ByteArray(tw * th)
+        for (y in 0 until th) {
+            val srcRow = (minY + y) * w + minX
+            val dstRow = y * tw
+            for (x in 0 until tw) {
+                if (mask[srcRow + x]) {
+                    alpha[dstRow + x] = 0xFF.toByte()
+                }
+            }
+        }
+        return Mask2D(originX + minX, originY + minY, tw, th, alpha)
+    }
+
+    private fun colorBin16(argb: Int): Int =
+        ((argbRed(argb) ushr 4) shl 8) or ((argbGreen(argb) ushr 4) shl 4) or (argbBlue(argb) ushr 4)
+
+    private fun maxNeighborDiff4(pixels: IntArray, w: Int, h: Int, x: Int, y: Int): Int {
+        val c = pixels[y * w + x]
+        var diff = 0
+        if (x > 0) diff = maxOf(diff, maxChannelDiff(c, pixels[y * w + x - 1]))
+        if (x + 1 < w) diff = maxOf(diff, maxChannelDiff(c, pixels[y * w + x + 1]))
+        if (y > 0) diff = maxOf(diff, maxChannelDiff(c, pixels[(y - 1) * w + x]))
+        if (y + 1 < h) diff = maxOf(diff, maxChannelDiff(c, pixels[(y + 1) * w + x]))
+        return diff
+    }
+}
+
+internal fun argbAlpha(argb: Int): Int = (argb ushr 24) and 0xFF
+internal fun argbRed(argb: Int): Int = (argb ushr 16) and 0xFF
+internal fun argbGreen(argb: Int): Int = (argb ushr 8) and 0xFF
+internal fun argbBlue(argb: Int): Int = argb and 0xFF
+
+internal fun packArgb(a: Int, r: Int, g: Int, b: Int): Int =
+    ((a and 0xFF) shl 24) or ((r and 0xFF) shl 16) or ((g and 0xFF) shl 8) or (b and 0xFF)
+
+internal fun fastLuma(argb: Int): Int {
+    val r = argbRed(argb)
+    val g = argbGreen(argb)
+    val b = argbBlue(argb)
+    return (77 * r + 150 * g + 29 * b) ushr 8
+}
+
+internal fun maxChannelDiff(c1: Int, c2: Int): Int = maxOf(
+    abs(argbRed(c1) - argbRed(c2)),
+    abs(argbGreen(c1) - argbGreen(c2)),
+    abs(argbBlue(c1) - argbBlue(c2))
+)
+
+internal fun rgbL1(c1: Int, c2: Int): Int =
+    abs(argbRed(c1) - argbRed(c2)) +
+        abs(argbGreen(c1) - argbGreen(c2)) +
+        abs(argbBlue(c1) - argbBlue(c2))
+
+internal fun relativeLuminance(r: Int, g: Int, b: Int): Double {
+    fun linear(channel: Int): Double {
+        val s = channel / 255.0
+        return if (s <= 0.04045) s / 12.92 else ((s + 0.055) / 1.055).pow(2.4)
+    }
+    return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+}
+
+internal fun histogramPercentile(hist: IntArray, total: Int, p: Double): Int {
+    if (total <= 0) return 0
+    val target = (total * p).toInt().coerceIn(0, total - 1)
+    var acc = 0
+    for (v in 0 until 256) {
+        acc += hist[v]
+        if (acc > target) return v
+    }
+    return 255
+}

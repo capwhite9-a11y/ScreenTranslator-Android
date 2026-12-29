@@ -1,0 +1,725 @@
+package com.screentrans.app.inpaint
+
+import com.screentrans.app.capture.FrameCoordinateMapper
+import com.screentrans.app.model.ArgbImage
+import com.screentrans.app.model.BackgroundKind
+import com.screentrans.app.model.DisplayMode
+import com.screentrans.app.model.FrameCaptureMetadata
+import com.screentrans.app.model.Mask2D
+import com.screentrans.app.model.PixelBox
+import com.screentrans.app.model.RegionRole
+import com.screentrans.app.model.RegionStatus
+import com.screentrans.app.model.TextRegion
+import com.screentrans.app.ocr.TextOrientation
+import kotlin.math.abs
+import kotlin.math.floor
+import kotlin.math.roundToInt
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class MangaInPlaceEngineTest {
+
+    @Test
+    fun whiteOvalBubbleWithBlackOutlineRestoresGlyphsWithoutTouchingBorderOrOutside() {
+        val width = 400
+        val height = 320
+        val cx = 200
+        val cy = 160
+        val rx = 110
+        val ry = 80
+        val borderThickness = 4
+
+        val image = blankImage(width, height, packArgb(255, 64, 68, 76))
+        drawOval(image, cx, cy, rx + borderThickness, ry + borderThickness, packArgb(255, 0, 0, 0))
+        drawOval(image, cx, cy, rx, ry, packArgb(255, 255, 255, 255))
+
+        val col1 = PixelBox(208, 108, 236, 212)
+        val col2 = PixelBox(164, 112, 192, 208)
+        val glyphPixels = mutableListOf<Pair<Int, Int>>()
+        glyphPixels += drawSyntheticGlyphColumn(image, col1, packArgb(255, 16, 16, 16))
+        glyphPixels += drawSyntheticGlyphColumn(image, col2, packArgb(255, 16, 16, 16))
+
+        val sourceBox = col1.union(col2)
+        val translated = "今天天气真不错，我们一起去散步吧！"
+        val region = makeRegion(
+            id = "r_white_oval",
+            sourceBox = sourceBox,
+            lineBoxes = listOf(col1, col2),
+            orientation = TextOrientation.VERTICAL,
+            translatedText = translated
+        )
+        val meta = defaultMeta(width, height)
+
+        val frame = MangaInPlaceEngine.buildRenderFrameFromArgb(
+            image = image,
+            meta = meta,
+            regions = listOf(region),
+            engineLabel = "test-engine",
+            displayMode = DisplayMode.MANGA_INPLACE,
+            debugEnabled = true,
+            density = 1.0f,
+            measureWidth = ::measureWidth,
+            lineHeight = ::lineHeight
+        )
+
+        val item = frame.items.single()
+        assertEquals(RegionStatus.TYPESET_READY, item.region.status)
+        assertEquals(BackgroundKind.SOLID_BUBBLE, item.region.backgroundKind)
+        assertEquals(BubbleTypesetter.DARK_TEXT_COLOR, item.textColor)
+        assertNotNull(item.patchArgb)
+        assertNotNull(item.patchScreenBox)
+        assertNotNull(item.region.bubbleMask)
+        assertNotNull(item.region.glyphMask)
+        assertTrue(item.fontSizePx in 11.5f..20.0f)
+        assertTrue(item.lines.isNotEmpty())
+
+        val patch = item.patchArgb!!
+        val patchBox = item.patchScreenBox!!
+        val glyphMask = item.region.glyphMask!!
+
+        // 1. 每个绘制的黑色字形像素都被精确恢复为纯白不透明底色
+        assertTrue(glyphPixels.isNotEmpty())
+        for ((gx, gy) in glyphPixels) {
+            assertTrue("字形像素 ($gx,$gy) 应落在补丁范围内", gx in patchBox.left until patchBox.right && gy in patchBox.top until patchBox.bottom)
+            val p = patch.getPixel(gx - patchBox.left, gy - patchBox.top)
+            assertEquals("字形像素应以全不透明 alpha 恢复", 255, argbAlpha(p))
+            assertTrue("字形位置应恢复为白底，实际 RGB=(${argbRed(p)},${argbGreen(p)},${argbBlue(p)})",
+                argbRed(p) >= 252 && argbGreen(p) >= 252 && argbBlue(p) >= 252)
+        }
+
+        // 2. 遮罩 alpha == 0 处补丁像素严格为 0x00000000 全透明
+        for (ly in 0 until patch.height) {
+            for (lx in 0 until patch.width) {
+                val gx = patchBox.left + lx
+                val gy = patchBox.top + ly
+                if (glyphMask.alphaAt(gx, gy) == 0) {
+                    assertEquals(0x00000000, patch.getPixel(lx, ly))
+                }
+            }
+        }
+
+        // 3. 椭圆黑框与外部画布像素 100% 未被覆盖（alpha == 0）
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                if (!isInsideEllipse(x, y, cx, cy, rx, ry)) {
+                    assertEquals("外部或黑框像素 ($x,$y) 绝不能进入 glyphMask", 0, glyphMask.alphaAt(x, y))
+                    if (x in patchBox.left until patchBox.right && y in patchBox.top until patchBox.bottom) {
+                        assertEquals(
+                            "外部或黑框像素 ($x,$y) 补丁必须严格全透明",
+                            0,
+                            argbAlpha(patch.getPixel(x - patchBox.left, y - patchBox.top))
+                        )
+                    }
+                }
+            }
+        }
+
+        // 4. 所有中文译文行均严格位于椭圆内部、水平居中且无截断
+        assertEquals(translated, item.lines.joinToString("") { it.text })
+        val erodedMask = item.region.bubbleMask!!
+        for (line in item.lines) {
+            val leftX = line.xInScreen
+            val rightX = line.xInScreen + line.widthPx
+            val lineCenterX = (leftX + rightX) / 2f
+            val yCheck = line.baselineYInScreen.roundToInt()
+            assertTrue("行左端应严格在椭圆内", isInsideEllipse(leftX.toDouble(), line.baselineYInScreen.toDouble(), cx, cy, rx - 2, ry - 2))
+            assertTrue("行右端应严格在椭圆内", isInsideEllipse(rightX.toDouble(), line.baselineYInScreen.toDouble(), cx, cy, rx - 2, ry - 2))
+            assertTrue("行应居中于椭圆中心附近", abs(lineCenterX - cx) <= 8f)
+            val span = erodedMask.widestHorizontalSpanAt(yCheck)
+            assertNotNull(span)
+            assertTrue(line.widthPx <= (span!!.last - span.first + 1))
+        }
+
+        assertEquals(1, frame.compatBlocks.size)
+        assertEquals(translated, frame.compatBlocks.single().translatedText)
+    }
+
+    @Test
+    fun grayAndBlackSolidBubblesDetectPolarityRestoreBgAndSelectContrastText() {
+        val width = 380
+        val height = 300
+        val cx = 190
+        val cy = 150
+        val rx = 105
+        val ry = 75
+
+        // 用例 A：灰底黑框气泡（浅/中亮底 + 深字）
+        val grayBg = packArgb(255, 180, 180, 180)
+        val grayImage = blankImage(width, height, packArgb(255, 255, 255, 255))
+        drawOval(grayImage, cx, cy, rx + 4, ry + 4, packArgb(255, 0, 0, 0))
+        drawOval(grayImage, cx, cy, rx, ry, grayBg)
+        val grayLine = PixelBox(135, 128, 245, 172)
+        val grayGlyphs = drawSyntheticHorizontalGlyphs(grayImage, grayLine, packArgb(255, 22, 22, 22))
+
+        val grayBubble = BubbleMaskDetector.detect(
+            grayImage,
+            makeRegion("r_gray", grayLine, listOf(grayLine), TextOrientation.HORIZONTAL, "灰底气泡测试译文")
+        )
+        assertEquals(BackgroundKind.SOLID_BUBBLE, grayBubble.kind)
+        assertFalse(grayBubble.isDarkBackground)
+
+        val grayFrame = MangaInPlaceEngine.buildRenderFrameFromArgb(
+            image = grayImage,
+            meta = defaultMeta(width, height),
+            regions = listOf(makeRegion("r_gray", grayLine, listOf(grayLine), TextOrientation.HORIZONTAL, "灰底气泡测试译文")),
+            engineLabel = "test",
+            displayMode = DisplayMode.MANGA_INPLACE,
+            debugEnabled = false,
+            density = 1.0f,
+            measureWidth = ::measureWidth,
+            lineHeight = ::lineHeight
+        )
+        val grayItem = grayFrame.items.single()
+        assertEquals(RegionStatus.TYPESET_READY, grayItem.region.status)
+        assertEquals(BubbleTypesetter.DARK_TEXT_COLOR, grayItem.textColor)
+        val grayPatch = grayItem.patchArgb!!
+        val grayPatchBox = grayItem.patchScreenBox!!
+        for ((gx, gy) in grayGlyphs) {
+            val p = grayPatch.getPixel(gx - grayPatchBox.left, gy - grayPatchBox.top)
+            assertEquals(255, argbAlpha(p))
+            assertTrue(abs(argbRed(p) - 180) <= 2 && abs(argbGreen(p) - 180) <= 2 && abs(argbBlue(p) - 180) <= 2)
+        }
+
+        // 用例 B：黑底纯色气泡（深底 + 浅色白字）
+        val darkBg = packArgb(255, 22, 22, 28)
+        val darkImage = blankImage(width, height, packArgb(255, 250, 250, 250))
+        drawOval(darkImage, cx, cy, rx, ry, darkBg)
+        val darkLine = PixelBox(135, 128, 245, 172)
+        val darkGlyphs = drawSyntheticHorizontalGlyphs(darkImage, darkLine, packArgb(255, 248, 248, 248))
+
+        val darkRegion = makeRegion("r_dark", darkLine, listOf(darkLine), TextOrientation.HORIZONTAL, "深底浅字高对比度测试")
+        val darkAnalysis = BubbleMaskDetector.detect(darkImage, darkRegion)
+        assertEquals(BackgroundKind.SOLID_BUBBLE, darkAnalysis.kind)
+        assertTrue("黑底气泡必须识别为深底", darkAnalysis.isDarkBackground)
+
+        val darkFrame = MangaInPlaceEngine.buildRenderFrameFromArgb(
+            image = darkImage,
+            meta = defaultMeta(width, height),
+            regions = listOf(darkRegion),
+            engineLabel = "test",
+            displayMode = DisplayMode.MANGA_INPLACE,
+            debugEnabled = false,
+            density = 1.0f,
+            measureWidth = ::measureWidth,
+            lineHeight = ::lineHeight
+        )
+        val darkItem = darkFrame.items.single()
+        assertEquals(RegionStatus.TYPESET_READY, darkItem.region.status)
+        assertEquals(BackgroundKind.SOLID_BUBBLE, darkItem.region.backgroundKind)
+        assertEquals("深底气泡应选择纯白高对比度字色", BubbleTypesetter.LIGHT_TEXT_COLOR, darkItem.textColor)
+
+        val darkPatch = darkItem.patchArgb!!
+        val darkPatchBox = darkItem.patchScreenBox!!
+        for ((gx, gy) in darkGlyphs) {
+            val p = darkPatch.getPixel(gx - darkPatchBox.left, gy - darkPatchBox.top)
+            assertEquals(255, argbAlpha(p))
+            assertTrue(abs(argbRed(p) - 22) <= 2 && abs(argbGreen(p) - 22) <= 2 && abs(argbBlue(p) - 28) <= 2)
+        }
+        // 黑底气泡外侧白色页面 100% 不被触碰
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                if (!isInsideEllipse(x, y, cx, cy, rx, ry) &&
+                    x in darkPatchBox.left until darkPatchBox.right &&
+                    y in darkPatchBox.top until darkPatchBox.bottom
+                ) {
+                    assertEquals(0, argbAlpha(darkPatch.getPixel(x - darkPatchBox.left, y - darkPatchBox.top)))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun lightGradientBubbleInterpolatesSmoothlyWithoutFlatColorBlock() {
+        val width = 420
+        val height = 340
+        val cx = 210
+        val cy = 170
+        val rx = 118
+        val ry = 88
+
+        fun gradientColorAt(y: Int): Int {
+            val t = ((y - (cy - ry)).toDouble() / (2 * ry)).coerceIn(0.0, 1.0)
+            val r = (248 - 44 * t).roundToInt()
+            val g = (250 - 34 * t).roundToInt()
+            val b = (255 - 20 * t).roundToInt()
+            return packArgb(255, r, g, b)
+        }
+
+        val image = blankImage(width, height, packArgb(255, 48, 48, 52))
+        drawOval(image, cx, cy, rx + 4, ry + 4, packArgb(255, 0, 0, 0))
+        for (y in (cy - ry)..(cy + ry)) {
+            val rowColor = gradientColorAt(y)
+            for (x in (cx - rx)..(cx + rx)) {
+                if (isInsideEllipse(x, y, cx, cy, rx, ry)) {
+                    image.setPixel(x, y, rowColor)
+                }
+            }
+        }
+
+        val upperLine = PixelBox(145, 118, 275, 142)
+        val lowerLine = PixelBox(145, 198, 275, 222)
+        val upperGlyphs = drawSyntheticHorizontalGlyphs(image, upperLine, packArgb(255, 18, 18, 24))
+        val lowerGlyphs = drawSyntheticHorizontalGlyphs(image, lowerLine, packArgb(255, 18, 18, 24))
+
+        val region = makeRegion(
+            id = "r_grad",
+            sourceBox = upperLine.union(lowerLine),
+            lineBoxes = listOf(upperLine, lowerLine),
+            orientation = TextOrientation.HORIZONTAL,
+            translatedText = "轻渐变背景平滑插值，不应该出现突兀色块。"
+        )
+        val frame = MangaInPlaceEngine.buildRenderFrameFromArgb(
+            image = image,
+            meta = defaultMeta(width, height),
+            regions = listOf(region),
+            engineLabel = "test",
+            displayMode = DisplayMode.MANGA_INPLACE,
+            debugEnabled = false,
+            density = 1.0f,
+            measureWidth = ::measureWidth,
+            lineHeight = ::lineHeight
+        )
+
+        val item = frame.items.single()
+        assertEquals(RegionStatus.TYPESET_READY, item.region.status)
+        assertEquals(BackgroundKind.LIGHT_GRADIENT, item.region.backgroundKind)
+        val patch = item.patchArgb!!
+        val patchBox = item.patchScreenBox!!
+
+        var upperRedSum = 0.0
+        for ((gx, gy) in upperGlyphs) {
+            val restored = patch.getPixel(gx - patchBox.left, gy - patchBox.top)
+            val expected = gradientColorAt(gy)
+            assertEquals(255, argbAlpha(restored))
+            assertTrue(
+                "上行渐变插值偏差过大: got=(${argbRed(restored)},${argbGreen(restored)},${argbBlue(restored)}) vs exp=(${argbRed(expected)},${argbGreen(expected)},${argbBlue(expected)})",
+                maxChannelDiff(restored, expected) <= 5
+            )
+            upperRedSum += argbRed(restored)
+        }
+
+        var lowerRedSum = 0.0
+        for ((gx, gy) in lowerGlyphs) {
+            val restored = patch.getPixel(gx - patchBox.left, gy - patchBox.top)
+            val expected = gradientColorAt(gy)
+            assertEquals(255, argbAlpha(restored))
+            assertTrue(
+                "下行渐变插值偏差过大: got=(${argbRed(restored)},${argbGreen(restored)},${argbBlue(restored)}) vs exp=(${argbRed(expected)},${argbGreen(expected)},${argbBlue(expected)})",
+                maxChannelDiff(restored, expected) <= 5
+            )
+            lowerRedSum += argbRed(restored)
+        }
+
+        val upperMeanR = upperRedSum / upperGlyphs.size
+        val lowerMeanR = lowerRedSum / lowerGlyphs.size
+        assertTrue(
+            "轻渐变上下两行恢复底色应平滑递变而非统一单色块: upper=$upperMeanR lower=$lowerMeanR",
+            upperMeanR - lowerMeanR >= 14.0
+        )
+    }
+
+    @Test
+    fun screentoneCheckerboardAndComplexLineArtAreMarkedUnsafeAndNeverErased() {
+        val width = 360
+        val height = 300
+        val textBox = PixelBox(120, 110, 240, 190)
+
+        // 场景 A：2x2 黑白网点棋盘格背景
+        val checker = blankImage(width, height, packArgb(255, 255, 255, 255))
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                val dark = ((x / 2) + (y / 2)) % 2 == 0
+                checker.setPixel(x, y, if (dark) packArgb(255, 40, 40, 40) else packArgb(255, 245, 245, 245))
+            }
+        }
+        drawSyntheticHorizontalGlyphs(checker, textBox, packArgb(255, 10, 10, 10))
+        val checkerRegion = makeRegion("r_checker", textBox, listOf(textBox), TextOrientation.HORIZONTAL, "网点背景保护")
+        val checkerFrame = MangaInPlaceEngine.buildRenderFrameFromArgb(
+            image = checker,
+            meta = defaultMeta(width, height),
+            regions = listOf(checkerRegion),
+            engineLabel = "test",
+            displayMode = DisplayMode.MANGA_INPLACE,
+            debugEnabled = false,
+            density = 1.0f,
+            measureWidth = ::measureWidth,
+            lineHeight = ::lineHeight
+        )
+        val checkerItem = checkerFrame.items.single()
+        assertEquals(BackgroundKind.COMPLEX_OR_UNSAFE, checkerItem.region.backgroundKind)
+        assertTrue(
+            checkerItem.region.status == RegionStatus.FALLBACK_COMPLEX_BG ||
+                checkerItem.region.status == RegionStatus.FALLBACK_UNRELIABLE_BUBBLE
+        )
+        assertNull("网点背景绝不生成擦除补丁", checkerItem.patchArgb)
+        assertNull(checkerItem.patchScreenBox)
+        assertTrue(checkerItem.lines.isEmpty())
+        assertEquals("网点背景保护", checkerFrame.compatBlocks.single().translatedText)
+
+        // 场景 B：封闭黑框内含稀疏半调网点（2x2 黑点间隔 6px）
+        val halftone = blankImage(width, height, packArgb(255, 255, 255, 255))
+        drawOval(halftone, 180, 150, 114, 84, packArgb(255, 0, 0, 0))
+        drawOval(halftone, 180, 150, 110, 80, packArgb(255, 252, 252, 252))
+        for (y in 72..228) {
+            for (x in 72..288) {
+                if (isInsideEllipse(x, y, 180, 150, 108, 78) && (x % 6 < 2) && (y % 6 < 2)) {
+                    halftone.setPixel(x, y, packArgb(255, 45, 45, 45))
+                }
+            }
+        }
+        drawSyntheticHorizontalGlyphs(halftone, textBox, packArgb(255, 12, 12, 12))
+        val halftoneRegion = makeRegion("r_halftone", textBox, listOf(textBox), TextOrientation.HORIZONTAL, "半调网点保护")
+        val halftoneAnalysis = BubbleMaskDetector.detect(halftone, halftoneRegion)
+        assertEquals(BackgroundKind.COMPLEX_OR_UNSAFE, halftoneAnalysis.kind)
+        assertNull(halftoneAnalysis.interiorMask)
+
+        // 场景 C：无框复杂斜线排线 / 漫画人物线稿背景
+        val lineArt = blankImage(width, height, packArgb(255, 250, 250, 250))
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                if ((x + y) % 10 == 0 || (x - y + 500) % 17 == 0) {
+                    lineArt.setPixel(x, y, packArgb(255, 20, 20, 20))
+                }
+            }
+        }
+        drawSyntheticHorizontalGlyphs(lineArt, textBox, packArgb(255, 10, 10, 10))
+        val lineArtRegion = makeRegion("r_lineart", textBox, listOf(textBox), TextOrientation.HORIZONTAL, "复杂线稿保护")
+        val lineArtFrame = MangaInPlaceEngine.buildRenderFrameFromArgb(
+            image = lineArt,
+            meta = defaultMeta(width, height),
+            regions = listOf(lineArtRegion),
+            engineLabel = "test",
+            displayMode = DisplayMode.MANGA_INPLACE,
+            debugEnabled = false,
+            density = 1.0f,
+            measureWidth = ::measureWidth,
+            lineHeight = ::lineHeight
+        )
+        val lineArtItem = lineArtFrame.items.single()
+        assertEquals(BackgroundKind.COMPLEX_OR_UNSAFE, lineArtItem.region.backgroundKind)
+        assertNull("复杂线稿背景绝不生成擦除补丁", lineArtItem.patchArgb)
+        assertTrue(lineArtItem.lines.isEmpty())
+
+        // 场景 D：拟声词 / 艺术字（SFX_OR_DISPLAY）在不封闭背景上必须安全降级
+        val sfxOpen = blankImage(width, height, packArgb(255, 255, 255, 255))
+        drawSyntheticHorizontalGlyphs(sfxOpen, textBox, packArgb(255, 15, 15, 15))
+        val sfxRegion = makeRegion(
+            id = "r_sfx",
+            sourceBox = textBox,
+            lineBoxes = listOf(textBox),
+            orientation = TextOrientation.HORIZONTAL,
+            translatedText = "轰隆！",
+            role = RegionRole.SFX_OR_DISPLAY
+        )
+        val sfxAnalysis = BubbleMaskDetector.detect(sfxOpen, sfxRegion)
+        assertEquals(BackgroundKind.COMPLEX_OR_UNSAFE, sfxAnalysis.kind)
+        assertNull(sfxAnalysis.interiorMask)
+    }
+
+    @Test
+    fun smallBubbleWithOverlongTranslationFallsBackWithoutErasingOriginalGlyphs() {
+        val width = 300
+        val height = 260
+        val cx = 150
+        val cy = 130
+        val rx = 42
+        val ry = 30
+
+        val image = blankImage(width, height, packArgb(255, 80, 80, 84))
+        drawOval(image, cx, cy, rx + 3, ry + 3, packArgb(255, 0, 0, 0))
+        drawOval(image, cx, cy, rx, ry, packArgb(255, 255, 255, 255))
+
+        val smallBox = PixelBox(124, 114, 176, 146)
+        drawSyntheticHorizontalGlyphs(image, smallBox, packArgb(255, 15, 15, 15))
+
+        val longText = "这是一段非常长的漫画台词译文，在小气泡内部即使缩到最小可读字号也绝对无法完整放下，必须保留原日文绝不先擦除。"
+        val region = makeRegion("r_overflow", smallBox, listOf(smallBox), TextOrientation.HORIZONTAL, longText)
+
+        // 先确认气泡与字形本身均有效，说明降级确实发生在排版校验阶段
+        val analysis = BubbleMaskDetector.detect(image, region)
+        assertEquals(BackgroundKind.SOLID_BUBBLE, analysis.kind)
+        assertNotNull(GlyphMaskExtractor.extract(image, region, analysis))
+
+        val frame = MangaInPlaceEngine.buildRenderFrameFromArgb(
+            image = image,
+            meta = defaultMeta(width, height),
+            regions = listOf(region),
+            engineLabel = "test",
+            displayMode = DisplayMode.MANGA_INPLACE,
+            debugEnabled = true,
+            density = 2.0f,
+            measureWidth = ::measureWidth,
+            lineHeight = ::lineHeight
+        )
+        val item = frame.items.single()
+        assertEquals(RegionStatus.FALLBACK_TEXT_OVERFLOW, item.region.status)
+        assertNull("空间不足时绝不能先擦原文再降级，patchArgb 必须为 null", item.patchArgb)
+        assertNull(item.patchScreenBox)
+        assertTrue(item.lines.isEmpty())
+        assertEquals("完整译文仍应保留在 compatBlocks 供横排全文展示", longText, frame.compatBlocks.single().translatedText)
+    }
+
+    @Test
+    fun kinsokuPunctuationAndEnglishWordIntegrityAreStrictlyEnforcedInsideOval() {
+        val noLineStart = "，。！？、；：）》」』】…—,.!?;:"
+        val noLineEnd = "（《「『【(["
+
+        // 1. 构造椭圆遮罩直接测试 BubbleTypesetter
+        val mask = buildOvalMask(originX = 50, originY = 40, rx = 92, ry = 76)
+        val text = "他说：「检查Translator状态，API-Key（请勿修改），Don't放弃Model12！」"
+
+        val result = BubbleTypesetter.typeset(
+            translatedText = text,
+            erodedMask = mask,
+            bgColor = packArgb(255, 255, 255, 255),
+            density = 1.0f,
+            measureWidth = ::measureWidth,
+            lineHeight = ::lineHeight
+        )
+
+        assertTrue("椭圆气泡应能完整放下测试译文", result.fit)
+        assertTrue("应折成多行以检验跨行避头尾约束", result.lines.size >= 2)
+        assertEquals(
+            text.filterNot(Char::isWhitespace),
+            result.lines.joinToString("") { it.text.filterNot(Char::isWhitespace) }
+        )
+
+        // 英文单词绝不从中间断开
+        for (word in listOf("Translator", "API-Key", "Don't", "Model12")) {
+            assertEquals("英文单词 '$word' 必须完整出现在同一行", 1, result.lines.count { word in it.text })
+        }
+
+        // 中文标点避头尾 + 每行测量宽度 <= 气泡轮廓可用宽度 + 四角严格在椭圆内
+        for ((index, line) in result.lines.withIndex()) {
+            assertTrue(line.text.isNotEmpty())
+            if (index > 0) {
+                assertFalse("第 $index 行行首不应出现禁首标点: '${line.text}'", line.text.first() in noLineStart)
+            }
+            if (index < result.lines.lastIndex) {
+                assertFalse("第 $index 行行尾不应出现禁尾标点: '${line.text}'", line.text.last() in noLineEnd)
+            }
+            val measured = measureWidth(line.text, result.fontSizePx)
+            assertTrue(
+                "行宽 $measured 不得超过气泡轮廓可用宽度 ${line.availableWidthPx}",
+                measured <= line.availableWidthPx
+            )
+            val topY = floor(line.topInFrame).toInt()
+            val botY = (kotlin.math.ceil(line.bottomInFrame).toInt() - 1).coerceAtLeast(topY)
+            val leftX = floor(line.xInFrame).toInt()
+            val rightX = (kotlin.math.ceil(line.xInFrame + line.widthPx).toInt() - 1).coerceAtLeast(leftX)
+            assertTrue(mask.isInside(leftX, topY))
+            assertTrue(mask.isInside(rightX, topY))
+            assertTrue(mask.isInside(leftX, botY))
+            assertTrue(mask.isInside(rightX, botY))
+        }
+
+        // 2. 紧逼边界宽度测试：专门在标点与英文词边界处施压
+        val tightText = "测试，「你好！」（世界）API-Key与Don't。"
+        val fontSize = 14f
+        val widths = FloatArray(10) { 64f }
+        val wrapped = BubbleTypesetter.wrapIntoWidths(tightText, widths) { s -> measureWidth(s, fontSize) }
+        assertNotNull(wrapped)
+        val lines = wrapped!!
+        assertTrue(lines.size >= 3)
+        for ((i, l) in lines.withIndex()) {
+            assertTrue(measureWidth(l, fontSize) <= widths[i])
+            if (i > 0) assertFalse("紧宽度测试行首出现禁首标点: '$l'", l.first() in noLineStart)
+            if (i < lines.lastIndex) assertFalse("紧宽度测试行尾出现禁尾标点: '$l'", l.last() in noLineEnd)
+        }
+        assertEquals(1, lines.count { "API-Key" in it })
+        assertEquals(1, lines.count { "Don't" in it })
+    }
+
+    @Test
+    fun scaledAndLetterboxedMetadataMapsAllCoordinatesViaFrameCoordinateMapper() {
+        val frameW = 400
+        val frameH = 360
+        val contentBox = PixelBox(0, 30, 400, 330) // 上下各 30px 留黑，内容高 300
+        val screenW = 800 // 2x X 缩放
+        val screenH = 600 // 2x Y 缩放
+        val meta = FrameCaptureMetadata(
+            frameId = 42L,
+            timestampMs = 1_000L,
+            captureWidth = frameW,
+            captureHeight = frameH,
+            contentBoundsInFrame = contentBox,
+            screenWidth = screenW,
+            screenHeight = screenH
+        )
+        val mapper = FrameCoordinateMapper(meta)
+
+        val image = blankImage(frameW, frameH, packArgb(255, 0, 0, 0))
+        // 在有效画面区内画灰背景和白底黑框椭圆
+        for (y in contentBox.top until contentBox.bottom) {
+            for (x in contentBox.left until contentBox.right) {
+                image.setPixel(x, y, packArgb(255, 90, 90, 95))
+            }
+        }
+        val cx = 200
+        val cy = 180
+        drawOval(image, cx, cy, 104, 74, packArgb(255, 0, 0, 0))
+        drawOval(image, cx, cy, 100, 70, packArgb(255, 255, 255, 255))
+        val lineBox = PixelBox(150, 158, 250, 202)
+        drawSyntheticHorizontalGlyphs(image, lineBox, packArgb(255, 16, 16, 16))
+
+        val region = makeRegion("r_scaled", lineBox, listOf(lineBox), TextOrientation.HORIZONTAL, "坐标统一映射验证")
+        val renderFrame = MangaInPlaceEngine.buildRenderFrameFromArgb(
+            image = image,
+            meta = meta,
+            regions = listOf(region),
+            engineLabel = "test",
+            displayMode = DisplayMode.MANGA_INPLACE,
+            debugEnabled = true,
+            density = 2.0f,
+            measureWidth = ::measureWidth,
+            lineHeight = ::lineHeight
+        )
+        val item = renderFrame.items.single()
+        assertEquals(RegionStatus.TYPESET_READY, item.region.status)
+        assertEquals(mapper.rawFrameBoxToScreen(lineBox), item.screenSourceBox)
+        assertEquals(mapper.rawFrameBoxToScreen(item.region.bubbleBoundsInFrame!!), item.screenBubbleBounds)
+        assertEquals(mapper.rawFrameBoxToScreen(item.region.glyphMask!!.bounds), item.patchScreenBox)
+
+        // 气泡中心在帧内 (200, 180) 对应屏幕 ((200-0)*2, (180-30)*2) = (400, 300)
+        val screenBubble = item.screenBubbleBounds!!
+        assertTrue(abs(screenBubble.centerX - 400) <= 4)
+        assertTrue(abs(screenBubble.centerY - 300) <= 4)
+        for (line in item.lines) {
+            assertTrue(line.xInScreen >= screenBubble.left && line.xInScreen + line.widthPx <= screenBubble.right)
+            assertTrue(line.baselineYInScreen >= screenBubble.top && line.baselineYInScreen <= screenBubble.bottom)
+        }
+    }
+
+    private fun defaultMeta(width: Int, height: Int): FrameCaptureMetadata = FrameCaptureMetadata(
+        frameId = 1L,
+        timestampMs = 0L,
+        captureWidth = width,
+        captureHeight = height,
+        contentBoundsInFrame = PixelBox(0, 0, width, height),
+        screenWidth = width,
+        screenHeight = height
+    )
+
+    private fun makeRegion(
+        id: String,
+        sourceBox: PixelBox,
+        lineBoxes: List<PixelBox>,
+        orientation: TextOrientation,
+        translatedText: String,
+        role: RegionRole = RegionRole.DIALOGUE
+    ): TextRegion = TextRegion(
+        regionId = id,
+        frameId = 1L,
+        rawOcrText = "テスト原文",
+        mergedSourceText = "テスト原文",
+        translatedText = translatedText,
+        sourceBoundsInFrame = sourceBox,
+        orientation = orientation,
+        role = role,
+        sourceLineBoxesInFrame = lineBoxes
+    )
+
+    private fun blankImage(width: Int, height: Int, fillArgb: Int): ArgbImage =
+        ArgbImage(width, height, IntArray(width * height) { fillArgb })
+
+    private fun drawOval(image: ArgbImage, cx: Int, cy: Int, rx: Int, ry: Int, argb: Int) {
+        val minY = (cy - ry).coerceAtLeast(0)
+        val maxY = (cy + ry).coerceAtMost(image.height - 1)
+        val minX = (cx - rx).coerceAtLeast(0)
+        val maxX = (cx + rx).coerceAtMost(image.width - 1)
+        for (y in minY..maxY) {
+            for (x in minX..maxX) {
+                if (isInsideEllipse(x, y, cx, cy, rx, ry)) {
+                    image.setPixel(x, y, argb)
+                }
+            }
+        }
+    }
+
+    private fun buildOvalMask(originX: Int, originY: Int, rx: Int, ry: Int): Mask2D {
+        val w = rx * 2 + 1
+        val h = ry * 2 + 1
+        val alpha = ByteArray(w * h)
+        for (ly in 0 until h) {
+            for (lx in 0 until w) {
+                if (isInsideEllipse(lx, ly, rx, ry, rx, ry)) {
+                    alpha[ly * w + lx] = 0xFF.toByte()
+                }
+            }
+        }
+        return Mask2D(originX, originY, w, h, alpha)
+    }
+
+    private fun isInsideEllipse(x: Int, y: Int, cx: Int, cy: Int, rx: Int, ry: Int): Boolean =
+        isInsideEllipse(x.toDouble(), y.toDouble(), cx, cy, rx, ry)
+
+    private fun isInsideEllipse(x: Double, y: Double, cx: Int, cy: Int, rx: Int, ry: Int): Boolean {
+        val dx = (x - cx) / rx.toDouble()
+        val dy = (y - cy) / ry.toDouble()
+        return dx * dx + dy * dy <= 1.0
+    }
+
+    private fun drawSyntheticGlyphColumn(image: ArgbImage, box: PixelBox, color: Int): List<Pair<Int, Int>> {
+        val drawn = mutableListOf<Pair<Int, Int>>()
+        val cellH = 22
+        var top = box.top + 4
+        while (top + 16 <= box.bottom - 2) {
+            val l = box.left + 4
+            val r = box.right - 4
+            val midX = (l + r) / 2
+            val midY = top + 8
+            // 绘制类似「日/十/口」的横竖笔画（宽 3px）
+            drawn += fillRect(image, l, top, r, top + 3, color)
+            drawn += fillRect(image, l, top + 13, r, top + 16, color)
+            drawn += fillRect(image, midX - 1, top, midX + 2, top + 16, color)
+            drawn += fillRect(image, l, midY - 1, r, midY + 2, color)
+            top += cellH
+        }
+        return drawn
+    }
+
+    private fun drawSyntheticHorizontalGlyphs(image: ArgbImage, box: PixelBox, color: Int): List<Pair<Int, Int>> {
+        val drawn = mutableListOf<Pair<Int, Int>>()
+        val cellW = 20
+        var left = box.left + 4
+        val top = box.top + 4
+        val bottom = (box.bottom - 4).coerceAtLeast(top + 10)
+        val midY = (top + bottom) / 2
+        while (left + 14 <= box.right - 2) {
+            val r = left + 14
+            val midX = (left + r) / 2
+            drawn += fillRect(image, left, top, r, top + 3, color)
+            drawn += fillRect(image, left, bottom - 3, r, bottom, color)
+            drawn += fillRect(image, left, top, left + 3, bottom, color)
+            drawn += fillRect(image, midX - 1, top, midX + 2, bottom, color)
+            drawn += fillRect(image, left, midY - 1, r, midY + 2, color)
+            left += cellW
+        }
+        return drawn
+    }
+
+    private fun fillRect(image: ArgbImage, left: Int, top: Int, right: Int, bottom: Int, color: Int): List<Pair<Int, Int>> {
+        val out = mutableListOf<Pair<Int, Int>>()
+        for (y in top.coerceAtLeast(0) until bottom.coerceAtMost(image.height)) {
+            for (x in left.coerceAtLeast(0) until right.coerceAtMost(image.width)) {
+                image.setPixel(x, y, color)
+                out.add(x to y)
+            }
+        }
+        return out
+    }
+
+    private fun measureWidth(text: String, fontSize: Float): Float = text.sumOf { c ->
+        when {
+            c.isWhitespace() -> 0.32
+            c.code < 128 -> 0.55
+            else -> 1.0
+        }
+    }.toFloat() * fontSize
+
+    private fun lineHeight(fontSize: Float): Float = fontSize * 1.25f
+}

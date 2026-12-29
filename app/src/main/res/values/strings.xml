@@ -23,6 +23,12 @@
     <string name="target_label">目标语言</string>
     <string name="auto_label">自动连翻</string>
     <string name="auto_detail">画面变化超过阈值时自动识别并翻译</string>
+    <string name="advanced_options_title">高级与显示选项</string>
+    <string name="advanced_options_collapsed">展开 ▾</string>
+    <string name="advanced_options_expanded">收起 ▴</string>
+    <string name="display_mode_label">译文显示模式</string>
+    <string name="debug_overlay_label">同帧坐标调试对照</string>
+    <string name="debug_overlay_detail">叠加显示 OCR 框、气泡区域与字形遮罩，用于排查坐标偏移与气泡遮罩</string>
 
     <string name="engine_card_title">翻译引擎</string>
     <string name="engine_badge_offline">离线机翻</string>

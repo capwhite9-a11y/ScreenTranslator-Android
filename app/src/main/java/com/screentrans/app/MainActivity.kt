@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.View
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -23,6 +24,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.google.android.material.textfield.MaterialAutoCompleteTextView
 import com.screentrans.app.databinding.ActivityMainBinding
+import com.screentrans.app.model.DisplayMode
 import com.screentrans.app.model.LangCode
 import com.screentrans.app.model.OcrScript
 import com.screentrans.app.model.TranslatorSessionConfig
@@ -41,6 +43,7 @@ class MainActivity : AppCompatActivity() {
     private val prefs by lazy { getPreferences(MODE_PRIVATE) }
     private var session = TranslatorSessionConfig()
     private var startAfterOverlay = false
+    private var advancedExpanded = false
     private var starting = false
     private var downloadingOffline = false
     private val running get() = TranslatorForegroundService.isRunning.value
@@ -92,6 +95,7 @@ class MainActivity : AppCompatActivity() {
         applySystemInsets()
 
         startAfterOverlay = savedInstanceState?.getBoolean(START_AFTER_OVERLAY) ?: false
+        advancedExpanded = savedInstanceState?.getBoolean(ADVANCED_EXPANDED) ?: false
         restoreSession()
         bindConfiguration()
         binding.overlayButton.setOnClickListener { openOverlaySettings(start = false) }
@@ -141,6 +145,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putBoolean(START_AFTER_OVERLAY, startAfterOverlay)
+        outState.putBoolean(ADVANCED_EXPANDED, advancedExpanded)
         super.onSaveInstanceState(outState)
     }
 
@@ -221,6 +226,12 @@ class MainActivity : AppCompatActivity() {
             providerId = TranslatorRegistry.PROVIDER_AUTO,
             autoTranslateEnabled = prefs.getBoolean(
                 TranslatorForegroundService.EXTRA_AUTO_ENABLED, session.autoTranslateEnabled
+            ),
+            displayMode = DisplayMode.fromId(
+                prefs.getString(TranslatorForegroundService.EXTRA_DISPLAY_MODE, session.displayMode.id)
+            ),
+            debugOverlayEnabled = prefs.getBoolean(
+                TranslatorForegroundService.EXTRA_DEBUG_OVERLAY, session.debugOverlayEnabled
             )
         )
     }
@@ -234,6 +245,8 @@ class MainActivity : AppCompatActivity() {
             putString(TranslatorForegroundService.EXTRA_TARGET_LANG, next.targetLang.code)
             putString(TranslatorForegroundService.EXTRA_PROVIDER_ID, next.providerId)
             putBoolean(TranslatorForegroundService.EXTRA_AUTO_ENABLED, next.autoTranslateEnabled)
+            putString(TranslatorForegroundService.EXTRA_DISPLAY_MODE, next.displayMode.id)
+            putBoolean(TranslatorForegroundService.EXTRA_DEBUG_OVERLAY, next.debugOverlayEnabled)
         }
         if (running) {
             sendCommand(TranslatorForegroundService.ACTION_UPDATE_CONFIG, R.string.update_failed)
@@ -255,6 +268,25 @@ class MainActivity : AppCompatActivity() {
         autoSwitch.setOnCheckedChangeListener { _, enabled ->
             updateSession(session.copy(autoTranslateEnabled = enabled))
         }
+        advancedToggleRow.setOnClickListener {
+            advancedExpanded = !advancedExpanded
+            renderAdvancedSection()
+        }
+        displayModeMenu.bindMenu(DisplayMode.entries, session.displayMode, { it.displayName }) {
+            updateSession(session.copy(displayMode = it))
+        }
+        debugOverlaySwitch.isChecked = session.debugOverlayEnabled
+        debugOverlaySwitch.setOnCheckedChangeListener { _, enabled ->
+            updateSession(session.copy(debugOverlayEnabled = enabled))
+        }
+        renderAdvancedSection()
+    }
+
+    private fun renderAdvancedSection() = with(binding) {
+        advancedSection.visibility = if (advancedExpanded) View.VISIBLE else View.GONE
+        advancedToggleIndicator.setText(
+            if (advancedExpanded) R.string.advanced_options_expanded else R.string.advanced_options_collapsed
+        )
     }
 
     private fun <T> MaterialAutoCompleteTextView.bindMenu(
@@ -362,6 +394,8 @@ class MainActivity : AppCompatActivity() {
             putExtra(TranslatorForegroundService.EXTRA_TARGET_LANG, session.targetLang.code)
             putExtra(TranslatorForegroundService.EXTRA_PROVIDER_ID, session.providerId)
             putExtra(TranslatorForegroundService.EXTRA_AUTO_ENABLED, session.autoTranslateEnabled)
+            putExtra(TranslatorForegroundService.EXTRA_DISPLAY_MODE, session.displayMode.id)
+            putExtra(TranslatorForegroundService.EXTRA_DEBUG_OVERLAY, session.debugOverlayEnabled)
         }
 
     private fun startTranslation(resultCode: Int, data: Intent) {
@@ -421,6 +455,7 @@ class MainActivity : AppCompatActivity() {
 
     private companion object {
         const val START_AFTER_OVERLAY = "start_after_overlay"
+        const val ADVANCED_EXPANDED = "advanced_expanded"
         const val ASKED_NOTIFICATIONS = "asked_notifications"
     }
 }

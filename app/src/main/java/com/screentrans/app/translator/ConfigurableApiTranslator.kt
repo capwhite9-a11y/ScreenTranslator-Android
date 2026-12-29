@@ -3,10 +3,13 @@ package com.screentrans.app.translator
 import com.screentrans.app.model.ApiProtocol
 import com.screentrans.app.model.AuthMode
 import com.screentrans.app.model.LangCode
+import com.screentrans.app.model.TranslationItem
 import com.screentrans.app.model.TranslationRequest
 import com.screentrans.app.model.TranslatorConfig
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.ConnectException
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
@@ -32,7 +35,7 @@ import org.json.JSONObject
  * 所有参数均在 App 内「配置翻译 API」页面配置并持久化，支持三种免改代码模式：
  * 1. [ApiProtocol.OPENAI_COMPAT]：OpenAI / DeepSeek / 硅基流动 / 本地 Ollama 等 `/v1/chat/completions` 接口；
  * 2. [ApiProtocol.DEEPL]：DeepL Free / Pro `/v2/translate` 接口；
- * 3. [ApiProtocol.CUSTOM_JSON]：自定义 HTTP JSON 模板（支持 `{{texts_json}}` 批量或 `{{text}}` 逐条）+ 响应 JSON 路径提取。
+ * 3. [ApiProtocol.CUSTOM_JSON]：自定义 HTTP JSON 模板（支持 `{{items_json}}`、`{{texts_json}}` 批量或 `{{text}}` 逐条）+ 响应 JSON 路径提取。
  */
 class ConfigurableApiTranslator : TranslationEngine {
     override val id = PROVIDER_ID
@@ -50,7 +53,8 @@ class ConfigurableApiTranslator : TranslationEngine {
             ApiProtocol.OPENAI_COMPAT -> config.modelOrAppId.isNotBlank()
             ApiProtocol.DEEPL -> config.apiKey.isNotBlank()
             ApiProtocol.CUSTOM_JSON ->
-                (config.requestBodyTemplate.contains("{{texts_json}}") ||
+                (config.requestBodyTemplate.contains("{{items_json}}") ||
+                    config.requestBodyTemplate.contains("{{texts_json}}") ||
                     config.requestBodyTemplate.contains("{{text}}")) && config.responseJsonPath.isNotBlank()
         }
     }
@@ -88,11 +92,15 @@ class ConfigurableApiTranslator : TranslationEngine {
             } catch (e: TranslationException) {
                 Result.failure(e)
             } catch (_: InterruptedIOException) {
-                // 同时覆盖 OkHttp 整次调用超时和子类 SocketTimeoutException。
+                // 同时覆盖 OkHttp 整次调用超时和子类 SocketTimeoutException，绝不透传原始 cause。
                 Result.failure(TranslationException.NetworkError("在线 API 请求超时，请检查网络或增大超时时间"))
+            } catch (_: UnknownHostException) {
+                Result.failure(TranslationException.NetworkError("网络不可用或无法解析接口域名，请检查网络连接与接口地址"))
+            } catch (_: ConnectException) {
+                Result.failure(TranslationException.NetworkError("无法连接到在线 API 服务，请检查网络状态或接口地址"))
             } catch (_: IOException) {
-                // 第三方异常可能包含 URL、请求头或响应原文，不传递原消息或 cause。
-                Result.failure(TranslationException.NetworkError("在线 API 请求失败，请检查网络和接口地址"))
+                // 第三方异常可能包含 URL、请求头或响应原文，绝不传递原消息或 cause。
+                Result.failure(TranslationException.NetworkError("网络连接中断或请求失败，请检查网络和接口地址"))
             } catch (_: JSONException) {
                 Result.failure(TranslationException.ParseError("响应 JSON 解析失败，请检查接口响应格式"))
             } catch (_: IllegalArgumentException) {
@@ -125,13 +133,21 @@ class ConfigurableApiTranslator : TranslationEngine {
         request: TranslationRequest,
         config: TranslatorConfig
     ): List<String> {
+        val alignedItems = alignedItemsOrNull(request)
+        val useRegionIds = alignedItems != null
         val systemContent = config.systemPrompt.trim().ifBlank {
-            buildDefaultOpenAiPrompt(request.sourceLang, request.targetLang, request.glossary)
+            buildDefaultOpenAiPrompt(request.sourceLang, request.targetLang, request.glossary, useRegionIds)
         }
         val userPayload = JSONObject()
             .put("source", request.sourceLang.code)
             .put("target", request.targetLang.code)
-            .put("texts", JSONArray(request.texts))
+            .apply {
+                if (alignedItems != null) {
+                    put("items", buildItemsJsonArray(alignedItems))
+                } else {
+                    put("texts", JSONArray(request.texts))
+                }
+            }
             .toString()
 
         val messages = JSONArray()
@@ -144,18 +160,23 @@ class ConfigurableApiTranslator : TranslationEngine {
             .put("messages", messages)
 
         val body = awaitBody(client.newCall(buildPostRequest(config, payload.toString())))
-        val root = JSONObject(body)
+        val trimmedBody = body.trim()
+        if (!trimmedBody.startsWith("{")) {
+            throw TranslationException.ParseError("响应体不是有效的 JSON 对象")
+        }
+        val root = JSONObject(trimmedBody)
         val choices = root.optJSONArray("choices")
             ?: throw TranslationException.ParseError("响应中缺少 choices 字段")
         if (choices.length() == 0) {
             throw TranslationException.ParseError("响应 choices 为空")
         }
-        val rawContent = choices.getJSONObject(0)
-            .optJSONObject("message")
-            ?.optString("content")
-            ?: throw TranslationException.ParseError("响应中缺少 choices[0].message.content")
+        val messageObj = choices.optJSONObject(0)?.optJSONObject("message")
+            ?: throw TranslationException.ParseError("响应中缺少 choices[0].message")
+        val rawContent = messageObj.opt("content") as? String
+            ?: throw TranslationException.ParseError("响应中缺少字符串类型的 choices[0].message.content")
 
-        return parseOpenAiTranslationList(rawContent, request.texts.size)
+        val expectedIds = alignedItems?.map { it.regionId }.orEmpty()
+        return parseOpenAiTranslationList(rawContent, request.texts.size, expectedIds)
     }
 
     private suspend fun executeDeepL(
@@ -174,13 +195,20 @@ class ConfigurableApiTranslator : TranslationEngine {
             config
         }
         val body = awaitBody(client.newCall(buildPostRequest(effectiveConfig, payload.toString())))
-        val items = JSONObject(body).optJSONArray("translations")
+        val trimmedBody = body.trim()
+        if (!trimmedBody.startsWith("{")) {
+            throw TranslationException.ParseError("DeepL 响应不是有效的 JSON 对象")
+        }
+        val items = JSONObject(trimmedBody).optJSONArray("translations")
             ?: throw TranslationException.ParseError("DeepL 响应缺少 translations 数组")
         if (items.length() != request.texts.size) {
             throw TranslationException.ParseError("预期 ${request.texts.size} 条译文，DeepL 返回 ${items.length()} 条")
         }
         return List(items.length()) { index ->
-            items.getJSONObject(index).optString("text", "")
+            val itemObj = items.optJSONObject(index)
+                ?: throw TranslationException.ParseError("DeepL 响应第 $index 项不是合法对象")
+            itemObj.opt("text") as? String
+                ?: throw TranslationException.ParseError("DeepL 响应第 $index 项缺少字符串类型的 text 字段")
         }
     }
 
@@ -191,18 +219,29 @@ class ConfigurableApiTranslator : TranslationEngine {
     ): List<String> {
         val template = config.requestBodyTemplate.trim()
         val responsePath = config.responseJsonPath.trim()
+        val alignedItems = alignedItemsOrNull(request)
+        val hasItemsPlaceholder = template.contains("{{items_json}}")
+        val hasTextsPlaceholder = template.contains("{{texts_json}}")
         return when {
-            template.contains("{{texts_json}}") -> {
+            hasItemsPlaceholder || hasTextsPlaceholder -> {
+                val effectiveItems = alignedItems
+                    ?: request.texts.mapIndexed { index, text -> TranslationItem("item_$index", text) }
                 val payload = renderTemplate(
                     template = template,
                     source = request.sourceLang.code,
                     target = request.targetLang.code,
                     model = config.modelOrAppId.trim(),
                     textsJson = JSONArray(request.texts).toString(),
-                    singleText = null
+                    singleText = null,
+                    itemsJson = buildItemsJsonArray(effectiveItems).toString()
                 )
                 val body = awaitBody(client.newCall(buildPostRequest(config, payload)))
-                extractByPath(body, responsePath, request.texts.size)
+                val expectedIds = if (hasItemsPlaceholder || alignedItems != null) {
+                    effectiveItems.map { it.regionId }
+                } else {
+                    emptyList()
+                }
+                extractByPath(body, responsePath, request.texts.size, expectedIds)
             }
             template.contains("{{text}}") -> {
                 val results = ArrayList<String>(request.texts.size)
@@ -214,7 +253,8 @@ class ConfigurableApiTranslator : TranslationEngine {
                         target = request.targetLang.code,
                         model = config.modelOrAppId.trim(),
                         textsJson = null,
-                        singleText = item
+                        singleText = item,
+                        itemsJson = null
                     )
                     val body = awaitBody(client.newCall(buildPostRequest(config, payload)))
                     val extracted = extractByPath(body, responsePath, 1)
@@ -223,7 +263,7 @@ class ConfigurableApiTranslator : TranslationEngine {
                 results
             }
             else -> throw TranslationException.NotConfigured(
-                "自定义请求体模板必须包含 {{texts_json}}（批量模式）或 {{text}}（逐条模式）占位符"
+                "自定义请求体模板必须包含 {{items_json}}、{{texts_json}}（批量模式）或 {{text}}（逐条模式）占位符"
             )
         }
     }
@@ -284,7 +324,8 @@ class ConfigurableApiTranslator : TranslationEngine {
     private fun buildDefaultOpenAiPrompt(
         source: LangCode,
         target: LangCode,
-        glossary: Map<String, String>
+        glossary: Map<String, String>,
+        useRegionIds: Boolean = false
     ): String {
         val srcName = if (source == LangCode.AUTO) "auto-detected language" else source.displayName
         val glossaryPart = if (glossary.isEmpty()) {
@@ -293,10 +334,18 @@ class ConfigurableApiTranslator : TranslationEngine {
             val pairs = glossary.entries.joinToString("; ") { "${it.key} => ${it.value}" }
             " Follow this glossary strictly: $pairs."
         }
-        return "You are a concise, accurate screen translator. Translate every string inside the input JSON's " +
-            "\"texts\" array from $srcName into ${target.displayName}.$glossaryPart " +
-            "Return ONLY a valid JSON array of translated strings with the exact same length and order as \"texts\". " +
-            "Do not add markdown fences or explanations."
+        return if (useRegionIds) {
+            "You are a concise, accurate screen translator. Translate every object's \"text\" inside the input JSON's " +
+                "\"items\" array from $srcName into ${target.displayName}.$glossaryPart " +
+                "Return ONLY a valid JSON array of objects in the schema [{\"id\":\"f1_r0\",\"translation\":\"...\"}] " +
+                "covering every input \"id\" exactly once without omitting or inventing IDs. " +
+                "Do not add markdown fences or explanations."
+        } else {
+            "You are a concise, accurate screen translator. Translate every string inside the input JSON's " +
+                "\"texts\" array from $srcName into ${target.displayName}.$glossaryPart " +
+                "Return ONLY a valid JSON array of translated strings with the exact same length and order as \"texts\". " +
+                "Do not add markdown fences or explanations."
+        }
     }
 
     private fun toDeepLTargetCode(lang: LangCode): String = when (lang) {
@@ -323,13 +372,39 @@ class ConfigurableApiTranslator : TranslationEngine {
         private val CODE_FENCE = Regex("""^```(?:json)?\s*([\s\S]*?)\s*```$""", RegexOption.IGNORE_CASE)
         private val SEGMENT_PATTERN = Regex("""^([^\[.\]]*)(?:\[(\*|\d+)])?$""")
 
+        private fun alignedItemsOrNull(request: TranslationRequest): List<TranslationItem>? {
+            val items = request.items
+            if (items.isEmpty() || items.size != request.texts.size) return null
+            val seenIds = HashSet<String>(items.size)
+            for (index in items.indices) {
+                val item = items[index]
+                if (item.regionId.isBlank() || item.text != request.texts[index] || !seenIds.add(item.regionId)) {
+                    return null
+                }
+            }
+            return items
+        }
+
+        private fun buildItemsJsonArray(items: List<TranslationItem>): JSONArray {
+            val array = JSONArray()
+            for (item in items) {
+                array.put(
+                    JSONObject()
+                        .put("id", item.regionId)
+                        .put("text", item.text)
+                )
+            }
+            return array
+        }
+
         internal fun renderTemplate(
             template: String,
             source: String,
             target: String,
             model: String,
             textsJson: String?,
-            singleText: String?
+            singleText: String?,
+            itemsJson: String? = null
         ): String {
             var rendered = template
                 .replace("{{source}}", escapeJsonString(source))
@@ -337,6 +412,9 @@ class ConfigurableApiTranslator : TranslationEngine {
                 .replace("{{model}}", escapeJsonString(model))
             if (textsJson != null) {
                 rendered = rendered.replace("{{texts_json}}", textsJson)
+            }
+            if (itemsJson != null) {
+                rendered = rendered.replace("{{items_json}}", itemsJson)
             }
             if (singleText != null) {
                 rendered = rendered.replace("{{text}}", escapeJsonString(singleText))
@@ -349,25 +427,47 @@ class ConfigurableApiTranslator : TranslationEngine {
             return if (quoted.length >= 2) quoted.substring(1, quoted.length - 1) else raw
         }
 
-        internal fun parseOpenAiTranslationList(rawContent: String, expected: Int): List<String> {
+        internal fun parseOpenAiTranslationList(
+            rawContent: String,
+            expected: Int,
+            expectedIds: List<String> = emptyList()
+        ): List<String> {
             var cleaned = THINK_BLOCK.replace(rawContent, "").trim()
             CODE_FENCE.matchEntire(cleaned)?.let { cleaned = it.groupValues[1].trim() }
+            if (cleaned.isBlank()) {
+                throw TranslationException.ParseError("模型返回译文内容为空")
+            }
 
             if (cleaned.startsWith("[")) {
-                return extractStringArray(JSONArray(cleaned), expected)
+                val arr = try {
+                    JSONArray(cleaned)
+                } catch (_: JSONException) {
+                    throw TranslationException.ParseError("模型返回内容不是合法的 JSON 数组")
+                }
+                return extractTranslationsFromArray(arr, expected, expectedIds)
             }
             if (cleaned.startsWith("{")) {
-                val obj = JSONObject(cleaned)
-                for (key in listOf("translations", "texts", "result", "data")) {
-                    val arr = obj.optJSONArray(key)
-                    if (arr != null) return extractStringArray(arr, expected)
+                val obj = try {
+                    JSONObject(cleaned)
+                } catch (_: JSONException) {
+                    throw TranslationException.ParseError("模型返回内容不是合法的 JSON 对象")
                 }
+                for (key in listOf("items", "translations", "texts", "result", "data")) {
+                    val arr = obj.optJSONArray(key)
+                    if (arr != null) return extractTranslationsFromArray(arr, expected, expectedIds)
+                }
+                throw TranslationException.ParseError("模型返回的 JSON 对象中缺少译文数组")
             }
             val startBracket = cleaned.indexOf('[')
             val endBracket = cleaned.lastIndexOf(']')
             if (startBracket in 0 until endBracket) {
-                runCatching {
-                    return extractStringArray(JSONArray(cleaned.substring(startBracket, endBracket + 1)), expected)
+                val parsedArray = try {
+                    JSONArray(cleaned.substring(startBracket, endBracket + 1))
+                } catch (_: JSONException) {
+                    null
+                }
+                if (parsedArray != null) {
+                    return extractTranslationsFromArray(parsedArray, expected, expectedIds)
                 }
             }
             if (expected == 1 && cleaned.isNotBlank()) {
@@ -384,7 +484,12 @@ class ConfigurableApiTranslator : TranslationEngine {
          * - `choices[0].message.content`
          * - `result.translatedText`
          */
-        internal fun extractByPath(rawBody: String, path: String, expected: Int): List<String> {
+        internal fun extractByPath(
+            rawBody: String,
+            path: String,
+            expected: Int,
+            expectedIds: List<String> = emptyList()
+        ): List<String> {
             val trimmed = rawBody.trim()
             val root: Any = when {
                 trimmed.startsWith("{") -> JSONObject(trimmed)
@@ -396,6 +501,17 @@ class ConfigurableApiTranslator : TranslationEngine {
             val values = traverse(listOf(root), segments, 0)
             if (values.isEmpty()) {
                 throw TranslationException.ParseError("响应 JSON 中未找到配置的译文路径")
+            }
+
+            if (expectedIds.isNotEmpty()) {
+                if (values.size == 1 && values[0] is JSONArray) {
+                    return extractTranslationsFromArray(values[0] as JSONArray, expected, expectedIds)
+                }
+                if (values.all { it is JSONObject }) {
+                    val array = JSONArray()
+                    values.forEach { array.put(it) }
+                    return extractObjectArrayById(array, expectedIds)
+                }
             }
 
             val flattened = mutableListOf<String>()
@@ -412,8 +528,21 @@ class ConfigurableApiTranslator : TranslationEngine {
                         }
                     }
                     is String -> {
-                        if (expected > 1 && values.size == 1) {
-                            return parseOpenAiTranslationList(value, expected)
+                        if (values.size == 1) {
+                            if (expected > 1) {
+                                return parseOpenAiTranslationList(value, expected, expectedIds)
+                            }
+                            val trimmedValue = value.trim()
+                            if (expected == 1 && expectedIds.isNotEmpty() && trimmedValue.startsWith("[")) {
+                                val parsedArray = try {
+                                    JSONArray(trimmedValue)
+                                } catch (_: JSONException) {
+                                    null
+                                }
+                                if (parsedArray != null) {
+                                    return extractTranslationsFromArray(parsedArray, expected, expectedIds)
+                                }
+                            }
                         }
                         flattened.add(value)
                     }
@@ -461,6 +590,57 @@ class ConfigurableApiTranslator : TranslationEngine {
                 }
             }
             return traverse(nextNodes, segments, depth + 1)
+        }
+
+        private fun extractTranslationsFromArray(
+            array: JSONArray,
+            expected: Int,
+            expectedIds: List<String>
+        ): List<String> {
+            if (expected == 0) {
+                if (array.length() == 0) return emptyList()
+                throw TranslationException.ParseError("预期 0 条译文，实际收到 ${array.length()} 条")
+            }
+            if (array.length() == 0) {
+                throw TranslationException.ParseError("预期 $expected 条译文，实际收到 0 条")
+            }
+            val first = array.opt(0)
+            if (first is JSONObject && expectedIds.isNotEmpty()) {
+                return extractObjectArrayById(array, expectedIds)
+            }
+            return extractStringArray(array, expected)
+        }
+
+        private fun extractObjectArrayById(array: JSONArray, expectedIds: List<String>): List<String> {
+            val expectedIdSet = expectedIds.toHashSet()
+            val mapped = HashMap<String, String>(expectedIds.size)
+            for (index in 0 until array.length()) {
+                val item = array.opt(index) as? JSONObject
+                    ?: throw TranslationException.ParseError("第 $index 项译文不是合法对象")
+                val idValue = item.opt("id")
+                if (idValue !is String || idValue.isBlank()) {
+                    throw TranslationException.ParseError("第 $index 项缺少合法字符串 id")
+                }
+                if (idValue !in expectedIdSet) {
+                    throw TranslationException.ParseError("译文响应包含未知区域 id")
+                }
+                if (mapped.containsKey(idValue)) {
+                    throw TranslationException.ParseError("译文响应包含重复区域 id")
+                }
+                val translatedValue = when {
+                    item.has("translation") -> item.opt("translation")
+                    item.has("text") -> item.opt("text")
+                    else -> null
+                }
+                if (translatedValue !is String) {
+                    throw TranslationException.ParseError("第 $index 项缺少字符串类型的译文字段")
+                }
+                mapped[idValue] = translatedValue
+            }
+            if (mapped.size != expectedIds.size) {
+                throw TranslationException.ParseError("译文响应缺漏区域 id（预期 ${expectedIds.size} 条，实际 ${mapped.size} 条）")
+            }
+            return expectedIds.map { mapped.getValue(it) }
         }
 
         private fun extractStringArray(array: JSONArray, expected: Int): List<String> {

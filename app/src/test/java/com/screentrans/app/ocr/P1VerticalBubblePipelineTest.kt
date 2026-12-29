@@ -1,12 +1,18 @@
 package com.screentrans.app.ocr
 
+import com.screentrans.app.model.ArgbImage
+import com.screentrans.app.model.OcrBlockInfo
+import com.screentrans.app.model.OcrLineInfo
 import com.screentrans.app.model.OcrScript
 import com.screentrans.app.model.PixelBox
+import com.screentrans.app.model.Point2i
+import com.screentrans.app.model.RegionRole
 import com.screentrans.app.overlay.LayoutBlockInput
 import com.screentrans.app.overlay.OverlayLayoutPlanner
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -186,6 +192,224 @@ class P1VerticalBubblePipelineTest {
             assertEquals("扩框不得越出屏幕安全区", p.box, p.box.intersect(safeBounds))
         }
         assertEquals("英文词 Status 不得被拆断", 1, planned[1].lines.count { "Status" in it })
+    }
+
+    @Test
+    fun structured_blackBubbleBorderBetweenAdjacentVerticalBubblesPreventsCrossMerge() {
+        val width = 640
+        val height = 400
+        // 两个极近竖排气泡：气泡间水平缝隙仅 24px（<= 1.35 * 24px），仅靠几何约束会合并；
+        // 在缝隙中间画一条黑色气泡轮廓线后，传入 ArgbImage 必须拒绝跨泡合并。
+        val blocks = listOf(
+            OcrBlockInfo(1, "右の", PixelBox(520, 100, 544, 210), confidence = 0.92f),
+            OcrBlockInfo(2, "気泡。", PixelBox(486, 102, 510, 218), confidence = 0.88f),
+            OcrBlockInfo(3, "左の", PixelBox(438, 100, 462, 212), confidence = 0.91f),
+            OcrBlockInfo(4, "気泡。", PixelBox(404, 104, 428, 220), confidence = 0.89f)
+        )
+
+        val plainWhite = solidImage(width, height, 0xFFFFFFFF.toInt())
+        val mergedWithoutBorder = TextBlockMerger.groupStructuredBlocks(
+            blocks = blocks,
+            frameId = 7L,
+            screenWidth = width,
+            screenHeight = height,
+            script = OcrScript.JAPANESE,
+            image = plainWhite
+        )
+        assertEquals("无边框白底且极近时几何上会合并为 1 个气泡", 1, mergedWithoutBorder.size)
+
+        val bordered = solidImage(width, height, 0xFFFFFFFF.toInt())
+        drawRectFill(bordered, left = 472, top = 80, right = 476, bottom = 240, color = 0xFF101010.toInt())
+        val splitWithBorder = TextBlockMerger.groupStructuredBlocks(
+            blocks = blocks,
+            frameId = 7L,
+            screenWidth = width,
+            screenHeight = height,
+            script = OcrScript.JAPANESE,
+            image = bordered
+        )
+
+        assertEquals("存在黑色气泡边框时必须拒绝跨泡合并", 2, splitWithBorder.size)
+        assertEquals(listOf("f7_r0", "f7_r1"), splitWithBorder.map { it.regionId })
+        assertEquals(listOf("右の気泡。", "左の気泡。"), splitWithBorder.map { it.mergedSourceText })
+        assertTrue(splitWithBorder.all { it.orientation == TextOrientation.VERTICAL && it.role == RegionRole.DIALOGUE })
+        assertEquals(listOf(PixelBox(520, 100, 544, 210), PixelBox(486, 102, 510, 218)), splitWithBorder[0].sourceLineBoxesInFrame)
+        assertEquals(listOf(PixelBox(438, 100, 462, 212), PixelBox(404, 104, 428, 220)), splitWithBorder[1].sourceLineBoxesInFrame)
+    }
+
+    @Test
+    fun structured_curvedBubbleBorderPreventsCrossMerge() {
+        val width = 640
+        val height = 400
+        val blocks = listOf(
+            OcrBlockInfo(1, "右の言葉", PixelBox(490, 100, 514, 220)),
+            OcrBlockInfo(2, "左の言葉", PixelBox(442, 100, 466, 220))
+        )
+        val curvedBorder = solidImage(width, height, 0xFFFFFFFF.toInt())
+        for (y in 90..230) {
+            val dy = (y - 160) / 70.0
+            val curveX = (476 + (dy * dy * 4.0)).toInt()
+            drawRectFill(curvedBorder, curveX, y, curveX + 2, y + 1, 0xFF141414.toInt())
+        }
+
+        val regions = TextBlockMerger.groupStructuredBlocks(
+            blocks = blocks,
+            frameId = 8L,
+            screenWidth = width,
+            screenHeight = height,
+            script = OcrScript.JAPANESE,
+            image = curvedBorder
+        )
+        assertEquals(2, regions.size)
+        assertEquals(listOf("右の言葉", "左の言葉"), regions.map { it.mergedSourceText })
+    }
+
+    @Test
+    fun structured_furiganaSmallNoteDoesNotMergeWithMainDialogue() {
+        val width = 800
+        val height = 600
+        val blocks = listOf(
+            // 主竖排对白（列宽 28px）
+            OcrBlockInfo(1, "吾輩は猫", PixelBox(500, 100, 528, 240), confidence = 0.94f),
+            OcrBlockInfo(2, "である。", PixelBox(462, 102, 490, 236), confidence = 0.92f),
+            // 紧贴主列右侧的振假名小注（列宽 12px <= 0.55 * 28 = 15.4px）
+            OcrBlockInfo(3, "わがはい", PixelBox(532, 104, 544, 168), confidence = 0.80f),
+            // 横排主对白 + 顶部小注
+            OcrBlockInfo(4, "次の章へ進む", PixelBox(100, 420, 320, 448), confidence = 0.95f),
+            OcrBlockInfo(5, "つぎのしょう", PixelBox(110, 402, 196, 414), confidence = 0.78f)
+        )
+
+        val regions = TextBlockMerger.groupStructuredBlocks(
+            blocks = blocks,
+            frameId = 12L,
+            screenWidth = width,
+            screenHeight = height,
+            script = OcrScript.JAPANESE
+        )
+
+        val mainVertical = regions.firstOrNull { it.mergedSourceText == "吾輩は猫である。" }
+        assertNotNull("主对白应正常合并且不包含振假名", mainVertical)
+        assertEquals(RegionRole.DIALOGUE, mainVertical!!.role)
+        assertEquals(2, mainVertical.sourceLineBoxesInFrame.size)
+
+        val verticalFurigana = regions.firstOrNull { it.mergedSourceText == "わがはい" }
+        assertNotNull("竖排振假名应独立保留而不被删除或误并", verticalFurigana)
+        assertEquals(RegionRole.SMALL_NOTE, verticalFurigana!!.role)
+
+        val mainHorizontal = regions.firstOrNull { it.mergedSourceText == "次の章へ進む" }
+        assertNotNull(mainHorizontal)
+        assertEquals(RegionRole.DIALOGUE, mainHorizontal!!.role)
+
+        val horizontalNote = regions.firstOrNull { it.mergedSourceText == "つぎのしょう" }
+        assertNotNull("横排小注应独立保留", horizontalNote)
+        assertEquals(RegionRole.SMALL_NOTE, horizontalNote!!.role)
+    }
+
+    @Test
+    fun structured_preservesEnglishRomajiNamesKatakanaSfxAndStructuredFields() {
+        val width = 1080
+        val height = 1920
+        val canvas = solidImage(width, height, 0xFFFFFFFF.toInt())
+        // 为规整旁白框绘制黑色矩形四边边框
+        drawRectBorder(canvas, left = 96, top = 760, right = 440, bottom = 840, thickness = 3, color = 0xFF101010.toInt())
+
+        val colLeft = PixelBox(610, 102, 634, 194)
+        val colRightTop = PixelBox(645, 98, 669, 170)
+        val colRightMid = PixelBox(645, 174, 669, 198)
+        val colRightBot = PixelBox(645, 202, 670, 227)
+
+        // 明显倾斜（约 25°）的拟声词多边形
+        val tiltedSfxPoly = listOf(
+            Point2i(160, 420),
+            Point2i(268, 370),
+            Point2i(288, 414),
+            Point2i(180, 464)
+        )
+        val tiltedSfxBox = PixelBox(160, 370, 288, 464)
+
+        val blocks = listOf(
+            // 故意按从左到右未重排顺序输入，检验 rawOcrText 与 mergedSourceText 区分及片假名人名/英文/罗马音保留
+            OcrBlockInfo(10, "を確認。", colLeft, lines = listOf(OcrLineInfo("を確認。", colLeft, confidence = 0.90f)), confidence = 0.90f),
+            OcrBlockInfo(11, "ナルトの", colRightTop, lines = listOf(OcrLineInfo("ナルトの", colRightTop, confidence = 0.80f)), confidence = 0.80f),
+            OcrBlockInfo(12, "HP", colRightMid, lines = listOf(OcrLineInfo("HP", colRightMid, confidence = 0.85f)), confidence = 0.85f),
+            OcrBlockInfo(13, "Kage", colRightBot, lines = listOf(OcrLineInfo("Kage", colRightBot, confidence = 0.95f)), confidence = 0.95f),
+            // 倾斜拟声词
+            OcrBlockInfo(20, "ゴゴゴ", tiltedSfxBox, polygon = tiltedSfxPoly, confidence = 0.78f),
+            // 超大号孤立拟声词
+            OcrBlockInfo(21, "ドン!!", PixelBox(760, 520, 880, 620), confidence = 0.92f),
+            // 横排罗马音 + 英文
+            OcrBlockInfo(30, "Sakura OK", PixelBox(120, 650, 300, 678), confidence = 0.88f),
+            // 规整矩形旁白框内的旁白
+            OcrBlockInfo(40, "その夜、風が吹いた。", PixelBox(118, 784, 418, 816), confidence = 0.96f)
+        )
+
+        val regions = TextBlockMerger.groupStructuredBlocks(
+            blocks = blocks,
+            frameId = 42L,
+            screenWidth = width,
+            screenHeight = height,
+            script = OcrScript.JAPANESE,
+            image = canvas
+        )
+
+        assertEquals(5, regions.size)
+        assertEquals((0 until 5).map { "f42_r$it" }, regions.map { it.regionId })
+
+        val dialogue = regions.first { it.mergedSourceText == "ナルトのHP Kageを確認。" }
+        assertEquals(TextOrientation.VERTICAL, dialogue.orientation)
+        assertEquals(RegionRole.DIALOGUE, dialogue.role)
+        assertEquals("を確認。\nナルトの\nHP\nKage", dialogue.rawOcrText)
+        assertEquals(listOf(colRightTop, colRightMid, colRightBot, colLeft), dialogue.sourceLineBoxesInFrame)
+        assertEquals(PixelBox(610, 98, 670, 227), dialogue.sourceBoundsInFrame)
+        assertNotNull(dialogue.confidence)
+        assertEquals(0.875f, dialogue.confidence!!, 0.001f)
+
+        val tiltedSfx = regions.first { it.mergedSourceText == "ゴゴゴ" }
+        assertEquals(RegionRole.SFX_OR_DISPLAY, tiltedSfx.role)
+        assertEquals(tiltedSfxPoly, tiltedSfx.sourcePolygonInFrame)
+        assertEquals("ゴゴゴ", tiltedSfx.rawOcrText)
+
+        val bigSfx = regions.first { it.mergedSourceText == "ドン!!" }
+        assertEquals(RegionRole.SFX_OR_DISPLAY, bigSfx.role)
+        assertEquals("ドン!!", bigSfx.rawOcrText)
+
+        val romajiEnglish = regions.first { it.mergedSourceText == "Sakura OK" }
+        assertEquals(RegionRole.DIALOGUE, romajiEnglish.role)
+        assertEquals("Sakura OK", romajiEnglish.rawOcrText)
+        assertEquals(listOf(PixelBox(120, 650, 300, 678)), romajiEnglish.sourceLineBoxesInFrame)
+
+        val narration = regions.first { it.mergedSourceText == "その夜、風が吹いた。" }
+        assertEquals(RegionRole.NARRATION, narration.role)
+    }
+
+    private fun solidImage(width: Int, height: Int, argb: Int): ArgbImage =
+        ArgbImage(width, height, IntArray(width * height) { argb })
+
+    private fun drawRectFill(image: ArgbImage, left: Int, top: Int, right: Int, bottom: Int, color: Int) {
+        val l = left.coerceIn(0, image.width)
+        val t = top.coerceIn(0, image.height)
+        val r = right.coerceIn(0, image.width)
+        val b = bottom.coerceIn(0, image.height)
+        for (y in t until b) {
+            for (x in l until r) {
+                image.setPixel(x, y, color)
+            }
+        }
+    }
+
+    private fun drawRectBorder(
+        image: ArgbImage,
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+        thickness: Int,
+        color: Int
+    ) {
+        drawRectFill(image, left, top, right, top + thickness, color)
+        drawRectFill(image, left, bottom - thickness, right, bottom, color)
+        drawRectFill(image, left, top, left + thickness, bottom, color)
+        drawRectFill(image, right - thickness, top, right, bottom, color)
     }
 
     private fun merge(items: List<OcrRawItem>, script: OcrScript = OcrScript.JAPANESE): List<MergedTextGroup> =

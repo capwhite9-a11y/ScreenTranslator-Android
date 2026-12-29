@@ -60,10 +60,13 @@ class AutoTranslateCoordinator<Frame, Item>(
     private val stabilizeDelayMs: Long = DEFAULT_STABILIZE_DELAY_MS
 ) {
     private val taskSeq = AtomicLong(0L)
+    @Volatile
     private var generation: Long = 0L
+    @Volatile
     private var dismissedCurrentPage: Boolean = false
     private var lastCommittedSignature: String? = null
     private var lastAutoError: String? = null
+    @Volatile
     private var activeTaskId: Long = 0L
 
     fun currentGeneration(): Long = generation
@@ -107,6 +110,25 @@ class AutoTranslateCoordinator<Frame, Item>(
                 overlayVisible = false
             )
         }
+    }
+
+    /**
+     * 屏幕旋转、窗口尺寸变化、显示模式切换或捕获失效时，立即作废在途任务、重置基准并撤下旧补丁。
+     */
+    fun onEnvironmentChanged(reason: String = "environment_changed") {
+        generation++
+        dismissedCurrentPage = false
+        lastCommittedSignature = null
+        lastAutoError = null
+        diffEngine.reset()
+        host.hideOverlay()
+        diagnostics.record(
+            kind = EVT_OVERLAY_HIDE,
+            taskId = activeTaskId,
+            generation = generation,
+            reason = reason,
+            overlayVisible = false
+        )
     }
 
     /**
@@ -161,6 +183,16 @@ class AutoTranslateCoordinator<Frame, Item>(
             host.recycleFrame(probeFrame)
         }
 
+        if (probeGen != generation) {
+            diagnostics.record(
+                kind = EVT_COMMIT_REJECTED,
+                generation = probeGen,
+                reason = "generation_changed_during_probe",
+                overlayVisible = host.isOverlayShowing()
+            )
+            return
+        }
+
         val probeResult = diffEngine.probeAgainstBaseline(
             sample = sample,
             contentBounds = contentBounds,
@@ -178,28 +210,50 @@ class AutoTranslateCoordinator<Frame, Item>(
             return
         }
 
+        // 页面开始滚动或翻页：递增代际作废旧页在途任务，并立刻撤下旧嵌字补丁防止滚动残影。
+        val activeProbeGen = ++generation
         diagnostics.record(
             kind = EVT_PROBE_CHANGE,
-            generation = probeGen,
+            generation = activeProbeGen,
             reason = probeResult.reason,
             mad = probeResult.mad,
             overlayVisible = host.isOverlayShowing()
         )
+        if (host.isOverlayShowing()) {
+            lastCommittedSignature = null
+            host.hideOverlay()
+            diagnostics.record(
+                kind = EVT_OVERLAY_HIDE,
+                generation = activeProbeGen,
+                reason = "scroll_or_page_change",
+                overlayVisible = false
+            )
+        }
 
-        // 真实变化发生：先做一次短延迟稳定判定，避免翻页动画半途误触发和反复重绘。
+        // 真实变化发生：先做一次短延迟稳定判定，避免翻页/滚动半途误触发和反复重绘。
         diffEngine.evaluateStability(sample, contentBounds, excluded, stabilityThreshold)
         host.awaitSettleDelay(stabilizeDelayMs)
-        if (probeGen != generation) {
+        if (activeProbeGen != generation) {
             diagnostics.record(
                 kind = EVT_COMMIT_REJECTED,
-                generation = probeGen,
+                generation = activeProbeGen,
                 reason = "generation_changed_during_stabilize",
                 overlayVisible = host.isOverlayShowing()
             )
             return
         }
 
-        val confirmFrame = host.captureProbeFrame() ?: return
+        val confirmFrame = host.captureProbeFrame()
+        if (confirmFrame == null) {
+            diffEngine.clearPendingProbe()
+            diagnostics.record(
+                kind = EVT_PROBE_SKIP,
+                generation = activeProbeGen,
+                reason = "confirm_capture_null",
+                overlayVisible = host.isOverlayShowing()
+            )
+            return
+        }
         val confirmSample: GrayscaleSample
         val confirmBounds: PixelBox
         val confirmExcluded: List<PixelBox>
@@ -209,6 +263,17 @@ class AutoTranslateCoordinator<Frame, Item>(
             confirmSample = host.extractSample(confirmFrame)
         } finally {
             host.recycleFrame(confirmFrame)
+        }
+
+        if (activeProbeGen != generation) {
+            diffEngine.clearPendingProbe()
+            diagnostics.record(
+                kind = EVT_COMMIT_REJECTED,
+                generation = activeProbeGen,
+                reason = "generation_changed_during_stabilize",
+                overlayVisible = host.isOverlayShowing()
+            )
+            return
         }
 
         // 再次确认相对旧基准仍存在变化（过滤一闪而过的弹窗或抖动）
@@ -222,7 +287,7 @@ class AutoTranslateCoordinator<Frame, Item>(
             diffEngine.clearPendingProbe()
             diagnostics.record(
                 kind = EVT_PROBE_SKIP,
-                generation = probeGen,
+                generation = activeProbeGen,
                 reason = "transient_change_reverted",
                 mad = stillChanged.mad,
                 overlayVisible = host.isOverlayShowing()
@@ -230,16 +295,18 @@ class AutoTranslateCoordinator<Frame, Item>(
             return
         }
 
+        // 合并撤下前后的覆盖层掩码，避免刚撤下旧补丁导致的局部像素差异误判为仍在滚动。
+        val stabilityExcluded = if (excluded.isEmpty()) confirmExcluded else confirmExcluded + excluded
         val stability = diffEngine.evaluateStability(
             sample = confirmSample,
             contentBounds = confirmBounds,
-            excludedBoxes = confirmExcluded,
+            excludedBoxes = stabilityExcluded,
             stabilityThreshold = stabilityThreshold
         )
         if (!stability.changed) {
             diagnostics.record(
                 kind = EVT_PROBE_STABILIZING,
-                generation = probeGen,
+                generation = activeProbeGen,
                 reason = stability.reason,
                 mad = stability.mad,
                 overlayVisible = host.isOverlayShowing()

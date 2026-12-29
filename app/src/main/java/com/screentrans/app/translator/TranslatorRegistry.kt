@@ -3,6 +3,8 @@ package com.screentrans.app.translator
 import android.content.Context
 import com.screentrans.app.model.ApiProtocol
 import com.screentrans.app.model.AuthMode
+import com.screentrans.app.model.LangCode
+import com.screentrans.app.model.TranslationItem
 import com.screentrans.app.model.TranslationRequest
 import com.screentrans.app.model.TranslatorConfig
 import kotlinx.coroutines.CancellationException
@@ -13,6 +15,13 @@ import org.json.JSONObject
 
 data class TranslationOutcome(
     val translations: List<String>,
+    val engineId: String,
+    val engineLabel: String,
+    val usedOfflineFallback: Boolean
+)
+
+data class RegionTranslationOutcome(
+    val translationsById: Map<String, String>,
     val engineId: String,
     val engineLabel: String,
     val usedOfflineFallback: Boolean
@@ -207,6 +216,171 @@ object TranslatorRegistry {
         return translateResolved(request, providerId, engine, config, TranslationMemoryCache())
     }
 
+    /**
+     * 按稳定区域 ID 批量翻译（带缓存与批内同文去重），切换引擎绝不修改原文坐标。
+     */
+    suspend fun translateRegionsWithCache(
+        context: Context,
+        items: List<TranslationItem>,
+        sourceLang: LangCode,
+        targetLang: LangCode,
+        providerId: String = PROVIDER_AUTO,
+        glossary: Map<String, String> = emptyMap()
+    ): Result<RegionTranslationOutcome> {
+        val (engine, config) = withContext(Dispatchers.IO) {
+            resolveActiveEngine(context, providerId)
+        }
+        val cache = synchronized(this) {
+            if (activeGlossary != glossary) {
+                clearCache()
+                activeGlossary = glossary.toMap()
+            }
+            memory
+        }
+        return translateRegionsResolved(
+            items = items,
+            sourceLang = sourceLang,
+            targetLang = targetLang,
+            glossary = glossary,
+            providerId = providerId,
+            engine = engine,
+            config = config,
+            cache = cache
+        )
+    }
+
+    /** 供纯 JVM 单测复用的按区域 ID 路由、缓存隔离与离线回退入口。 */
+    internal suspend fun translateRegionsWithCache(
+        items: List<TranslationItem>,
+        sourceLang: LangCode,
+        targetLang: LangCode,
+        onlineConfig: TranslatorConfig,
+        offline: TranslationEngine,
+        online: TranslationEngine,
+        providerId: String = PROVIDER_AUTO,
+        glossary: Map<String, String> = emptyMap(),
+        cache: TranslationMemoryCache = TranslationMemoryCache()
+    ): Result<RegionTranslationOutcome> {
+        val (engine, config) = resolveBuiltInEngine(providerId, onlineConfig, offline, online)
+        return translateRegionsResolved(
+            items = items,
+            sourceLang = sourceLang,
+            targetLang = targetLang,
+            glossary = glossary,
+            providerId = providerId,
+            engine = engine,
+            config = config,
+            cache = cache
+        )
+    }
+
+    private fun formatEngineLabel(engine: TranslationEngine, config: TranslatorConfig): String =
+        when (engine.id) {
+            PROVIDER_OFFLINE -> "离线机翻 · Google ML Kit"
+            PROVIDER_ONLINE -> "在线 API · ${config.protocol.displayName.substringBefore('（')}"
+            else -> engine.displayName
+        }
+
+    private fun buildCacheScope(
+        engine: TranslationEngine,
+        config: TranslatorConfig,
+        glossary: Map<String, String>
+    ): String {
+        val baseScope = if (engine.id == PROVIDER_ONLINE) {
+            "${engine.id}:${config.protocol.id}:${config.endpointUrl.trim()}:${config.modelOrAppId.trim()}"
+        } else {
+            engine.id
+        }
+        if (glossary.isEmpty()) return baseScope
+        val glossaryPart = glossary.entries
+            .sortedBy { it.key }
+            .joinToString("|") { "${it.key}=${it.value}" }
+        return "$baseScope:glossary=$glossaryPart"
+    }
+
+    private suspend fun translateRegionsResolved(
+        items: List<TranslationItem>,
+        sourceLang: LangCode,
+        targetLang: LangCode,
+        glossary: Map<String, String>,
+        providerId: String,
+        engine: TranslationEngine,
+        config: TranslatorConfig,
+        cache: TranslationMemoryCache
+    ): Result<RegionTranslationOutcome> {
+        val engineLabel = formatEngineLabel(engine, config)
+        val usedOfflineFallback = engine.id == PROVIDER_OFFLINE && providerId != PROVIDER_OFFLINE
+        if (items.isEmpty()) {
+            return Result.success(
+                RegionTranslationOutcome(
+                    translationsById = emptyMap(),
+                    engineId = engine.id,
+                    engineLabel = engineLabel,
+                    usedOfflineFallback = usedOfflineFallback
+                )
+            )
+        }
+
+        val cacheScope = buildCacheScope(engine, config, glossary)
+        val source = sourceLang.code
+        val target = targetLang.code
+
+        val normalizedKeys = items.map { TranslationMemoryCache.normalize(it.text) }
+        val translationsByNorm = mutableMapOf<String, String>()
+        val missingByNorm = linkedMapOf<String, TranslationItem>()
+
+        items.forEachIndexed { index, item ->
+            val key = normalizedKeys[index]
+            if (key in translationsByNorm || key in missingByNorm) return@forEachIndexed
+            val hit = cache.get(cacheScope, source, target, key)
+            if (hit == null) {
+                missingByNorm[key] = item
+            } else {
+                translationsByNorm[key] = hit
+            }
+        }
+
+        if (missingByNorm.isNotEmpty()) {
+            val pendingItems = missingByNorm.values.toList()
+            val pendingRequest = TranslationRequest(
+                texts = pendingItems.map { it.text },
+                sourceLang = sourceLang,
+                targetLang = targetLang,
+                glossary = glossary,
+                items = pendingItems
+            )
+            val batch = engine.translateBatch(pendingRequest, config).getOrElse {
+                if (it is CancellationException) throw it
+                return Result.failure(it)
+            }
+            if (batch.size != pendingItems.size) {
+                return Result.failure(
+                    TranslationException.ParseError(
+                        "需要 ${pendingItems.size} 条译文，${engine.displayName} 返回了 ${batch.size} 条"
+                    )
+                )
+            }
+            missingByNorm.keys.forEachIndexed { index, key ->
+                val translated = batch[index]
+                translationsByNorm[key] = translated
+                cache.put(cacheScope, source, target, key, translated)
+            }
+        }
+
+        val translationsById = LinkedHashMap<String, String>(items.size)
+        items.forEachIndexed { index, item ->
+            translationsById[item.regionId] = translationsByNorm.getValue(normalizedKeys[index])
+        }
+        return Result.success(
+            RegionTranslationOutcome(
+                translationsById = translationsById,
+                engineId = engine.id,
+                engineLabel = engineLabel,
+                usedOfflineFallback = usedOfflineFallback
+            )
+        )
+    }
+
     private suspend fun translateResolved(
         request: TranslationRequest,
         providerId: String,
@@ -214,33 +388,35 @@ object TranslatorRegistry {
         config: TranslatorConfig,
         cache: TranslationMemoryCache
     ): Result<TranslationOutcome> {
-        val engineLabel = when (engine.id) {
-            PROVIDER_OFFLINE -> "离线机翻 · Google ML Kit"
-            PROVIDER_ONLINE -> "在线 API · ${config.protocol.displayName.substringBefore('（')}"
-            else -> engine.displayName
-        }
+        val engineLabel = formatEngineLabel(engine, config)
         // AUTO 仅在在线配置未启用或不完整时由路由选中离线引擎。
         val usedOfflineFallback = engine.id == PROVIDER_OFFLINE && providerId != PROVIDER_OFFLINE
 
-        val cacheScope = if (engine.id == PROVIDER_ONLINE) {
-            "${engine.id}:${config.protocol.id}:${config.endpointUrl}:${config.modelOrAppId}"
-        } else {
-            engine.id
-        }
+        val cacheScope = buildCacheScope(engine, config, request.glossary)
         val source = request.sourceLang.code
         val target = request.targetLang.code
+        val alignedItems = request.items.takeIf { it.size == request.texts.size }
 
         val keys = request.texts.map { TranslationMemoryCache.normalize(it) }
         val translations = mutableMapOf<String, String>()
         val missing = linkedMapOf<String, String>()
+        val missingItems = if (alignedItems != null) mutableListOf<TranslationItem>() else null
         keys.forEachIndexed { index, key ->
             if (key in translations || key in missing) return@forEachIndexed
             val hit = cache.get(cacheScope, source, target, key)
-            if (hit == null) missing[key] = request.texts[index] else translations[key] = hit
+            if (hit == null) {
+                missing[key] = request.texts[index]
+                alignedItems?.get(index)?.let { missingItems?.add(it) }
+            } else {
+                translations[key] = hit
+            }
         }
 
         if (missing.isNotEmpty()) {
-            val pending = request.copy(texts = missing.values.toList())
+            val pending = request.copy(
+                texts = missing.values.toList(),
+                items = missingItems.orEmpty()
+            )
             val batch = engine.translateBatch(pending, config).getOrElse {
                 if (it is CancellationException) throw it
                 return Result.failure(it)

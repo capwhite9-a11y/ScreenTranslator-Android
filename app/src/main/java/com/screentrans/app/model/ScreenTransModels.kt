@@ -89,13 +89,22 @@ data class TranslatedOverlayBlock(
 )
 
 /**
+ * 单条带稳定区域 ID 的待翻译项（防止在线批量响应乱序错配）
+ */
+data class TranslationItem(
+    val regionId: String,
+    val text: String
+)
+
+/**
  * 批量翻译请求对象
  */
 data class TranslationRequest(
     val texts: List<String>,
     val sourceLang: LangCode = LangCode.AUTO,
     val targetLang: LangCode = LangCode.ZH_CN,
-    val glossary: Map<String, String> = emptyMap()
+    val glossary: Map<String, String> = emptyMap(),
+    val items: List<TranslationItem> = emptyList()
 )
 
 /**
@@ -136,5 +145,7 @@ data class TranslatorSessionConfig(
     val targetLang: LangCode = LangCode.ZH_CN,
     val providerId: String = "auto",
     val autoTranslateEnabled: Boolean = false,
-    val autoIntervalMillis: Long = 1_800L
+    val autoIntervalMillis: Long = 1_800L,
+    val displayMode: DisplayMode = DisplayMode.MANGA_INPLACE,
+    val debugOverlayEnabled: Boolean = false
 )

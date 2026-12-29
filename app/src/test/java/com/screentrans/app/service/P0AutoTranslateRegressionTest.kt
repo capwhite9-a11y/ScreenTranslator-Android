@@ -139,17 +139,28 @@ class P0AutoTranslateRegressionTest {
         val turningTick = launch { coordinator.onAutoTick() }
         runCurrent()
         assertEquals(beforeTurn.cleanCaptures, host.counts.cleanCaptures)
+        // WebToon 滚动/翻页刚开始（PROBE_CHANGE）就必须立刻撤下旧嵌字补丁，杜绝滚动残影。
+        assertEquals(null, host.visibleTranslation)
         host.page = PAGE_2
         advanceTimeBy(AutoTranslateCoordinator.DEFAULT_STABILIZE_DELAY_MS)
         runCurrent()
         turningTick.join()
         assertEquals(1, diagnostics.countOf(EVT_PROBE_STABILIZING))
-        assertEquals(beforeTurn.copy(probes = beforeTurn.probes + 2), host.counts)
-        assertEquals(PAGE_1.translation, host.visibleTranslation)
+        assertEquals(1, diagnostics.countOf(EVT_OVERLAY_HIDE))
+        assertEquals(
+            "scroll_or_page_change",
+            diagnostics.snapshot().single { it.kind == EVT_OVERLAY_HIDE }.reason
+        )
+        assertEquals(
+            beforeTurn.copy(probes = beforeTurn.probes + 2, overlayHides = beforeTurn.overlayHides + 1),
+            host.counts
+        )
+        assertEquals(null, host.visibleTranslation)
 
         val stableTick = launch { coordinator.onAutoTick() }
         runCurrent()
         assertEquals(beforeTurn.cleanCaptures, host.counts.cleanCaptures)
+        assertEquals(null, host.visibleTranslation)
         stableTick.join()
         assertEquals(PAGE_2.translation, host.visibleTranslation)
         assertEquals(beforeTurn.cleanCaptures + 1, host.counts.cleanCaptures)
@@ -168,6 +179,68 @@ class P0AutoTranslateRegressionTest {
         assertEquals("stale_generation", rejected.reason)
         assertEquals(afterTurn, host.counts)
         assertEquals(PAGE_2.translation, host.visibleTranslation)
+    }
+
+    @Test
+    fun testEnvironmentChange_immediatelyClearsPatchesAndInvalidatesInFlightTask() = runTest {
+        val (host, coordinator, diagnostics) = fixture()
+        coordinator.onManualTrigger()
+        assertEquals(PAGE_1.translation, host.visibleTranslation)
+
+        val late = host.holdNextTranslation()
+        val oldTask = launch { coordinator.onManualTrigger() }
+        advanceTimeBy(CLEAN_SETTLE_MS)
+        runCurrent()
+        assertTrue(late.isWaiting)
+        val oldCapture = diagnostics.snapshot().last { it.kind == EVT_CLEAN_CAPTURE_START }
+        val genBeforeEnvChange = coordinator.currentGeneration()
+
+        coordinator.onEnvironmentChanged("screen_rotated")
+        assertTrue(coordinator.currentGeneration() > genBeforeEnvChange)
+        assertEquals(null, host.visibleTranslation)
+        val hideEvent = diagnostics.snapshot().last { it.kind == EVT_OVERLAY_HIDE }
+        assertEquals("screen_rotated", hideEvent.reason)
+        assertFalse(hideEvent.overlayVisible)
+
+        val countsAfterEnvChange = host.counts
+        late.deliver()
+        oldTask.join()
+        val rejected = diagnostics.snapshot().single { it.kind == EVT_COMMIT_REJECTED }
+        assertEquals(oldCapture.taskId, rejected.taskId)
+        assertEquals(oldCapture.generation, rejected.generation)
+        assertEquals("stale_generation", rejected.reason)
+        assertEquals(countsAfterEnvChange, host.counts)
+        assertEquals(null, host.visibleTranslation)
+
+        // 基准已被清空，下一次自动 tick 应干净重建新环境基线并显示新页译文。
+        host.page = PAGE_2
+        coordinator.onAutoTick()
+        assertEquals(PAGE_2.translation, host.visibleTranslation)
+        val rebuilt = diagnostics.snapshot().last { it.kind == EVT_OVERLAY_SHOW }
+        assertEquals("initial_auto_baseline", rebuilt.reason)
+        assertTrue(rebuilt.generation > oldCapture.generation)
+    }
+
+    @Test
+    fun testImmediatePageJump_hidesOldPatchAndStabilizesInSingleTick() = runTest {
+        val (host, coordinator, diagnostics) = fixture()
+        coordinator.onManualTrigger()
+        assertEquals(PAGE_1.translation, host.visibleTranslation)
+        diagnostics.clear()
+
+        host.page = PAGE_2
+        val jumpTick = launch { coordinator.onAutoTick() }
+        runCurrent()
+        assertEquals(null, host.visibleTranslation)
+        advanceTimeBy(AutoTranslateCoordinator.DEFAULT_STABILIZE_DELAY_MS + CLEAN_SETTLE_MS)
+        runCurrent()
+        jumpTick.join()
+
+        assertEquals(PAGE_2.translation, host.visibleTranslation)
+        assertEquals(0, diagnostics.countOf(EVT_PROBE_STABILIZING))
+        assertEquals(1, diagnostics.countOf(EVT_OVERLAY_HIDE))
+        assertEquals("scroll_or_page_change", diagnostics.snapshot().single { it.kind == EVT_OVERLAY_HIDE }.reason)
+        assertEquals("stable_page_change", diagnostics.snapshot().single { it.kind == EVT_OVERLAY_SHOW }.reason)
     }
 
     @Test
