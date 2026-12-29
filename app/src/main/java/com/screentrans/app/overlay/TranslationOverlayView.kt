@@ -512,6 +512,11 @@ class TranslationOverlayView(
         canvas.translate(-origin.x.toFloat(), -origin.y.toFloat())
         try {
             if (frame != null) {
+                if (frame.debugEnabled && frame.debugPreviewStage == DebugPreviewStage.ERASE_ONLY) {
+                    lastDebugHudBox = null
+                    drawInPlaceFrame(canvas, frame)
+                    return
+                }
                 when (frame.displayMode) {
                     DisplayMode.MANGA_INPLACE -> drawInPlaceFrame(canvas, frame)
                     DisplayMode.COMPAT_CARD -> {
@@ -519,8 +524,7 @@ class TranslationOverlayView(
                         drawCompatCards(canvas)
                     }
                 }
-                if (frame.debugEnabled && (frame.displayMode != DisplayMode.MANGA_INPLACE ||
-                        frame.debugPreviewStage != DebugPreviewStage.ERASE_ONLY)) {
+                if (frame.debugEnabled) {
                     drawDebugLayer(canvas, frame, origin)
                 } else {
                     lastDebugHudBox = null
@@ -931,6 +935,7 @@ class TranslationOverlayView(
     private fun debugStatusCode(status: RegionStatus): String = when (status) {
         RegionStatus.TYPESET_READY -> "OK"
         RegionStatus.FALLBACK_UNRELIABLE_BUBBLE -> "BBL"
+        RegionStatus.FALLBACK_UNRELIABLE_TEXT -> "TXT"
         RegionStatus.FALLBACK_COMPLEX_BG -> "BG"
         RegionStatus.FALLBACK_TEXT_OVERFLOW -> "OVF"
         RegionStatus.FALLBACK_TRANSLATION_FAILED -> "ERR"
@@ -1127,12 +1132,13 @@ class TranslationOverlayView(
             val fallbackTotal = totalRegions - typesetCount
             val bgProtectedCount = frame.items.count { it.region.status == RegionStatus.FALLBACK_COMPLEX_BG }
             val unreliableCount = frame.items.count { it.region.status == RegionStatus.FALLBACK_UNRELIABLE_BUBBLE }
+            val unreliableTextCount = frame.items.count { it.region.status == RegionStatus.FALLBACK_UNRELIABLE_TEXT }
             val overflowCount = frame.items.count { it.region.status == RegionStatus.FALLBACK_TEXT_OVERFLOW }
             val failedCount = frame.items.count { it.region.status == RegionStatus.FALLBACK_TRANSLATION_FAILED }
 
             val pageStats = "本次实际引擎：$engineName\n" +
                 "全页统计：检测 $totalRegions · 识别 $recognizedCount · 翻译 $translatedCount · 已提交嵌字 $typesetCount · 保留原文 $fallbackTotal\n" +
-                "保留细分：背景保护 $bgProtectedCount · 边界不可靠 $unreliableCount · 空间不足 $overflowCount · 翻译失败 $failedCount"
+                "保留细分：背景保护 $bgProtectedCount · 边界不可靠 $unreliableCount · 文本质量 $unreliableTextCount · 空间不足 $overflowCount · 翻译失败 $failedCount"
             readerMetaHeader.text = readerHeader(pageStats)
             frame.items.forEach { item ->
                 val region = item.region
@@ -1140,6 +1146,11 @@ class TranslationOverlayView(
                 val card = buildComparisonCard(
                     badgeText = buildString {
                         append("${region.regionId} · ${region.status.label}")
+                        if (region.translationFromCache) {
+                            append(" · 命中缓存")
+                        } else if (region.translatedText.isNotBlank()) {
+                            append(" · 实时翻译")
+                        }
                         if (region.reOcrAttempted) {
                             append(if (region.reOcrImproved) " · 二次 OCR 已改善" else " · 二次 OCR 未改善")
                         }
@@ -1151,6 +1162,9 @@ class TranslationOverlayView(
                     columns = region.columnTextsInOrder,
                     rawOcrText = region.rawOcrText,
                     mergedSourceText = region.mergedSourceText,
+                    sentToTranslatorText = region.sentToTranslatorText,
+                    rawTranslatedText = region.rawTranslatedText,
+                    fromCache = region.translationFromCache,
                     translatedText = region.translatedText,
                     engineLabel = engineName
                 )
@@ -1214,6 +1228,13 @@ class TranslationOverlayView(
             append("字形遮罩：$glyphText · 可排版区：$typesetArea\n")
             append("字号：$fontText\n")
             append("结果说明：${d?.outcomeDetail?.ifBlank { r.status.label } ?: r.status.label}")
+            val inkRatio = d?.unrecognizedInkRatio?.takeIf { it > 0f } ?: r.unrecognizedInkRatio
+            if (inkRatio > 0f) {
+                append(String.format(Locale.US, "\n未识墨迹占比：%.1f%%", inkRatio * 100f))
+            }
+            d?.tracePipelineSummary?.takeIf { it.isNotBlank() }?.let {
+                append("\n链路追踪：$it")
+            }
         }
     }
 
@@ -1227,7 +1248,10 @@ class TranslationOverlayView(
         engineLabel: String,
         fallbackReason: String? = null,
         diagnosticsDetail: String? = null,
-        columns: List<String> = emptyList()
+        columns: List<String> = emptyList(),
+        sentToTranslatorText: String = "",
+        rawTranslatedText: String = "",
+        fromCache: Boolean? = null
     ): LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(12), dp(10), dp(12), dp(12))
@@ -1252,22 +1276,23 @@ class TranslationOverlayView(
             addSectionText(this, "区域诊断详情", diagnosticsDetail, 11.5f, 0xFFBAE6FD.toInt(), 0xFF94A3B8.toInt())
         }
         if (columns.size > 1) {
-            val ordered = columns.mapIndexed { index, text -> "#${index + 1} $text" }.joinToString(" | ")
+            val ordered = columns.mapIndexed { index, text -> "#${index + 1} $text" }.joinToString("\n")
             addSectionText(this, "逐列 OCR（阅读顺序）", ordered, 13f, 0xFFCBD5E1.toInt(), 0xFF94A3B8.toInt())
         }
         addSectionText(this, "OCR 原文", rawOcrText.ifBlank { "（空）" }, 13f, 0xFFCBD5E1.toInt(), 0xFF94A3B8.toInt())
-        addSectionText(this, "合并送译输入", mergedSourceText.ifBlank { "（空）" }, 13.5f, 0xFFE2E8F0.toInt(), 0xFF94A3B8.toInt())
+        val input = sentToTranslatorText.ifBlank { mergedSourceText }
+        addSectionText(this, "实际送译输入", input.ifBlank { "（空）" }, 13.5f, 0xFFE2E8F0.toInt(), 0xFF94A3B8.toInt())
+        if (rawTranslatedText.isNotBlank()) {
+            addSectionText(this, "引擎原始输出", rawTranslatedText, 13.5f, 0xFFE2E8F0.toInt(), 0xFF94A3B8.toInt())
+        }
         addSectionText(this, "最终译文", translatedText.ifBlank { "（未返回译文）" }, 16f, Color.WHITE, 0xFF93C5FD.toInt())
 
-        addView(
-            TextView(context).apply {
-                text = "本次实际引擎：$engineLabel"
-                textSize = 11f
-                setTextColor(0xFF94A3B8.toInt())
-                setPadding(0, dp(8), 0, 0)
-            },
-            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
-        )
+        val engineInfo = when (fromCache) {
+            true -> "本次实际引擎：$engineLabel · 命中缓存"
+            false -> "本次实际引擎：$engineLabel · 实时请求"
+            null -> "本次实际引擎：$engineLabel"
+        }
+        addSectionText(this, "缓存/引擎", engineInfo, 11f, 0xFFCBD5E1.toInt(), 0xFF94A3B8.toInt())
     }
 
     private fun addSectionText(
@@ -1302,6 +1327,7 @@ class TranslationOverlayView(
         RegionStatus.TYPESET_READY -> 0xFF064E3B.toInt()
         RegionStatus.FALLBACK_TRANSLATION_FAILED -> 0xFF7F1D1D.toInt()
         RegionStatus.FALLBACK_UNRELIABLE_BUBBLE,
+        RegionStatus.FALLBACK_UNRELIABLE_TEXT,
         RegionStatus.FALLBACK_COMPLEX_BG,
         RegionStatus.FALLBACK_TEXT_OVERFLOW -> 0xFF78350F.toInt()
     }
@@ -1310,6 +1336,7 @@ class TranslationOverlayView(
         RegionStatus.TYPESET_READY -> 0xFFA7F3D0.toInt()
         RegionStatus.FALLBACK_TRANSLATION_FAILED -> 0xFFFECACA.toInt()
         RegionStatus.FALLBACK_UNRELIABLE_BUBBLE,
+        RegionStatus.FALLBACK_UNRELIABLE_TEXT,
         RegionStatus.FALLBACK_COMPLEX_BG,
         RegionStatus.FALLBACK_TEXT_OVERFLOW -> 0xFFFDE68A.toInt()
     }

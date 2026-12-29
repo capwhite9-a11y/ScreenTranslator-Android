@@ -13,6 +13,7 @@ import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import com.screentrans.app.inpaint.BubbleMaskDetector
 import com.screentrans.app.model.ArgbImage
 import com.screentrans.app.model.FrameCaptureMetadata
 import com.screentrans.app.model.OcrBlockInfo
@@ -50,6 +51,67 @@ class MlKitOcrEngine : OcrEngine {
         private const val REOCR_MAX_SIDE_PX = 1020
         private const val REOCR_MAX_SCALED_SIDE_PX = 1440
         private const val REOCR_BORDER_PAD_PX = 16
+
+        internal fun computeSafeClusterCrop(
+            region: TextRegion,
+            neighbors: List<PixelBox>,
+            frameWidth: Int,
+            frameHeight: Int,
+            bubbleBounds: PixelBox? = null
+        ): PixelBox? {
+            val b = region.sourceBoundsInFrame
+            val avgColW = region.columnBoxesInOrder.map { it.width }.average().takeIf { !it.isNaN() }
+                ?: b.width.toDouble()
+            val isVertical = region.orientation == TextOrientation.VERTICAL
+            // 竖排上下留出 1+ 字高安全边距以补全被截断的首字与尾标点，同时严格裁切避免带入相邻气泡
+            val padX = if (isVertical) {
+                (avgColW * 0.55).toInt().coerceIn(18, 48)
+            } else {
+                (avgColW * 0.35).toInt().coerceIn(14, 40)
+            }
+            val padY = if (isVertical) {
+                (avgColW * 1.15).toInt().coerceIn(28, 64)
+            } else {
+                (avgColW * 0.45).toInt().coerceIn(14, 36)
+            }
+            var left = (b.left - padX).coerceAtLeast(0)
+            var top = (b.top - padY).coerceAtLeast(0)
+            var right = (b.right + padX).coerceAtMost(frameWidth)
+            var bottom = (b.bottom + padY).coerceAtMost(frameHeight)
+
+            if (bubbleBounds != null && !bubbleBounds.isEmpty) {
+                left = minOf(left, bubbleBounds.left - 4).coerceAtLeast(0)
+                top = minOf(top, bubbleBounds.top - 4).coerceAtLeast(0)
+                right = maxOf(right, bubbleBounds.right + 4).coerceAtMost(frameWidth)
+                bottom = maxOf(bottom, bubbleBounds.bottom + 4).coerceAtMost(frameHeight)
+            }
+
+            // 防止扩框带入相邻气泡文字
+            for (nb in neighbors) {
+                if (nb.isEmpty) continue
+                // No rectangular crop can retain the source and exclude an overlapping neighbor.
+                if (nb.left < b.right && nb.right > b.left && nb.top < b.bottom && nb.bottom > b.top) return null
+                val vOverlap = minOf(bottom, nb.bottom) - maxOf(top, nb.top)
+                if (vOverlap > 0) {
+                    if (nb.right <= b.left && nb.right > left) {
+                        left = maxOf(left, (nb.right + 2).coerceAtMost(b.left))
+                    }
+                    if (nb.left >= b.right && nb.left < right) {
+                        right = minOf(right, (nb.left - 2).coerceAtLeast(b.right))
+                    }
+                }
+                val hOverlap = minOf(right, nb.right) - maxOf(left, nb.left)
+                if (hOverlap > 0) {
+                    if (nb.bottom <= b.top && nb.bottom > top) {
+                        top = maxOf(top, (nb.bottom + 2).coerceAtMost(b.top))
+                    }
+                    if (nb.top >= b.bottom && nb.top < bottom) {
+                        bottom = minOf(bottom, (nb.top - 2).coerceAtLeast(b.bottom))
+                    }
+                }
+            }
+            return if (right - left >= 8 && bottom - top >= 8) PixelBox(left, top, right, bottom) else null
+        }
     }
 
     private val recognizers = EnumMap<OcrScript, TextRecognizer>(OcrScript::class.java)
@@ -120,7 +182,7 @@ class MlKitOcrEngine : OcrEngine {
                 image = argbImage
             )
             val remainingBudget = (MAX_REOCR_REGIONS - lineReOcrCount).coerceAtLeast(0)
-            val grouped = if (remainingBudget > 0 && initialGrouped.isNotEmpty()) {
+            val grouped = if (initialGrouped.isNotEmpty()) {
                 refineSuspectClusters(
                     image = image,
                     argbImage = argbImage,
@@ -325,21 +387,43 @@ class MlKitOcrEngine : OcrEngine {
         script: OcrScript,
         budget: Int
     ): List<TextRegion> {
-        val suspectIndices = regions.indices.filter { idx ->
-            isSuspectCluster(regions[idx])
+        val candidates = regions.indices.filter { idx ->
+            withinClusterLimits(regions[idx].sourceBoundsInFrame)
         }.sortedWith(
-            compareBy<Int> { regions[it].confidence ?: 0.85f }
+            compareByDescending<Int> { isSuspectCluster(regions[it]) }
+                .thenBy { regions[it].confidence ?: 0.85f }
                 .thenBy { regions[it].mergedSourceText.count { ch -> !ch.isWhitespace() } }
-        ).take(budget)
-        if (suspectIndices.isEmpty()) return regions
+        ).take(MAX_REOCR_REGIONS)
 
         val mutable = regions.toMutableList()
-        for (idx in suspectIndices) {
+        var remaining = budget
+        for (idx in candidates) {
             currentCoroutineContext().ensureActive()
-            val region = mutable[idx]
+            val original = mutable[idx]
+            val box = original.sourceBoundsInFrame
             val neighbors = mutable.filterIndexed { i, _ -> i != idx }.map { it.sourceBoundsInFrame }
-            val cropBox = computeSafeClusterCrop(region, neighbors, image.width, image.height) ?: continue
-            val (bgColor, _) = BackgroundColorSampler.sampleColors(image, region.sourceBoundsInFrame.toAndroidRect())
+            val (bgColor, _) = BackgroundColorSampler.sampleColors(image, box.toAndroidRect())
+            val bubble = BubbleMaskDetector.detect(argbImage, original, null, neighbors)
+                .takeIf { it.kind.name in setOf("SOLID_BUBBLE", "LIGHT_GRADIENT") }
+            val bounds = bubble?.bubbleBounds
+            val mask = bubble?.erodedMask
+            val dark = 299 * ((bgColor shr 16) and 255) + 587 * ((bgColor shr 8) and 255) +
+                114 * (bgColor and 255) < 128000
+            fun inkRatio(lines: List<PixelBox>): Float {
+                if (mask == null || bounds == null) return original.unrecognizedInkRatio
+                return BubbleMaskDetector.computeUnrecognizedInkRatio(argbImage, mask, lines, bgColor, dark)
+            }
+            val region = original.copy(unrecognizedInkRatio = inkRatio(original.sourceLineBoxesInFrame))
+            mutable[idx] = region
+            val extendsBeyondText = bounds != null && maxOf(
+                box.left - bounds.left, box.top - bounds.top,
+                bounds.right - box.right, bounds.bottom - box.bottom
+            ) >= 8
+            val missingInk = extendsBeyondText && mask != null && region.unrecognizedInkRatio >= 0.01f
+            if (remaining <= 0 || (!missingInk && !isSuspectCluster(region))) continue
+            val cropBox = computeSafeClusterCrop(region, neighbors, image.width, image.height, bounds) ?: continue
+            currentCoroutineContext().ensureActive()
+            remaining--
 
             var cropped: Bitmap? = null
             var scaled: Bitmap? = null
@@ -396,6 +480,7 @@ class MlKitOcrEngine : OcrEngine {
                         sourceLineBoxesInFrame = best.sourceLineBoxesInFrame,
                         columnBoxesInOrder = best.columnBoxesInOrder,
                         columnTextsInOrder = best.columnTextsInOrder,
+                        unrecognizedInkRatio = inkRatio(best.sourceLineBoxesInFrame),
                         reOcrAttempted = true,
                         reOcrImproved = true
                     )
@@ -409,18 +494,21 @@ class MlKitOcrEngine : OcrEngine {
             } finally {
                 if (padded != null && !padded.isRecycled) padded.recycle()
                 if (scaled != null && scaled !== cropped && !scaled.isRecycled) scaled.recycle()
-                if (cropped != null && !cropped.isRecycled) cropped.recycle()
+                if (cropped != null && cropped !== image && !cropped.isRecycled) cropped.recycle()
             }
         }
         return mutable
     }
 
-    private fun isSuspectCluster(region: TextRegion): Boolean {
-        val box = region.sourceBoundsInFrame
+    private fun withinClusterLimits(box: PixelBox): Boolean {
         if (box.isEmpty) return false
         val area = box.width.toLong() * box.height.toLong()
         if (area !in REOCR_MIN_AREA_PX..REOCR_MAX_AREA_PX) return false
-        if (maxOf(box.width, box.height) > REOCR_MAX_SIDE_PX) return false
+        return maxOf(box.width, box.height) <= REOCR_MAX_SIDE_PX
+    }
+
+    private fun isSuspectCluster(region: TextRegion): Boolean {
+        val box = region.sourceBoundsInFrame
         if (region.confidence != null && region.confidence < REOCR_LOW_CONFIDENCE) return true
         val minColDim = region.columnBoxesInOrder.minOfOrNull { minOf(it.width, it.height) }
             ?: minOf(box.width, box.height)
@@ -447,56 +535,6 @@ class MlKitOcrEngine : OcrEngine {
         return (tail.last() in '0'..'9') ||
             (tail.last() == '.' && tail.first() in '0'..'9') ||
             (tail.last() == '!' || tail.last() == '?' || tail.last() == '9')
-    }
-
-    private fun computeSafeClusterCrop(
-        region: TextRegion,
-        neighbors: List<PixelBox>,
-        frameWidth: Int,
-        frameHeight: Int
-    ): PixelBox? {
-        val b = region.sourceBoundsInFrame
-        val avgColW = region.columnBoxesInOrder.map { it.width }.average().takeIf { !it.isNaN() }
-            ?: b.width.toDouble()
-        val isVertical = region.orientation == TextOrientation.VERTICAL
-        // 竖排上下留出 1+ 字高安全边距以补全被截断的首字与尾标点，同时严格裁切避免带入相邻气泡
-        val padX = if (isVertical) {
-            (avgColW * 0.55).toInt().coerceIn(18, 48)
-        } else {
-            (avgColW * 0.35).toInt().coerceIn(14, 40)
-        }
-        val padY = if (isVertical) {
-            (avgColW * 1.15).toInt().coerceIn(28, 64)
-        } else {
-            (avgColW * 0.45).toInt().coerceIn(14, 36)
-        }
-        var left = (b.left - padX).coerceAtLeast(0)
-        var top = (b.top - padY).coerceAtLeast(0)
-        var right = (b.right + padX).coerceAtMost(frameWidth)
-        var bottom = (b.bottom + padY).coerceAtMost(frameHeight)
-
-        // 防止扩框带入相邻气泡文字
-        for (nb in neighbors) {
-            val vOverlap = minOf(bottom, nb.bottom) - maxOf(top, nb.top)
-            if (vOverlap > 0) {
-                if (nb.right <= b.left && nb.right > left) {
-                    left = maxOf(left, (nb.right + 2).coerceAtMost(b.left))
-                }
-                if (nb.left >= b.right && nb.left < right) {
-                    right = minOf(right, (nb.left - 2).coerceAtLeast(b.right))
-                }
-            }
-            val hOverlap = minOf(right, nb.right) - maxOf(left, nb.left)
-            if (hOverlap > 0) {
-                if (nb.bottom <= b.top && nb.bottom > top) {
-                    top = maxOf(top, (nb.bottom + 2).coerceAtMost(b.top))
-                }
-                if (nb.top >= b.bottom && nb.top < bottom) {
-                    bottom = minOf(bottom, (nb.top - 2).coerceAtLeast(b.bottom))
-                }
-            }
-        }
-        return if (right - left >= 8 && bottom - top >= 8) PixelBox(left, top, right, bottom) else null
     }
 
     private fun mapCropBlocksToFrame(

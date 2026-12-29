@@ -510,6 +510,62 @@ class P1VerticalBubblePipelineTest {
         assertEquals(listOf(horizLine1, horizLine2), horizontal.columnBoxesInOrder)
     }
 
+    private val dialogueBoxes = listOf(
+        PixelBox(620, 120, 650, 290),
+        PixelBox(580, 118, 610, 305),
+        PixelBox(540, 124, 570, 285)
+    )
+
+    private fun dialogueRegion(texts: List<String>, order: List<Int>) =
+        TextBlockMerger.groupStructuredBlocks(
+            blocks = order.mapIndexed { index, column ->
+                val box = dialogueBoxes[column]
+                val text = texts[column]
+                OcrBlockInfo(index + 1, text, box,
+                    lines = listOf(OcrLineInfo(text, box, confidence = 0.92f)), confidence = 0.92f)
+            },
+            frameId = 100L,
+            screenWidth = 1080,
+            screenHeight = 1920,
+            script = OcrScript.JAPANESE
+        ).single()
+
+    @Test
+    fun structured_threeColumnVerticalBubble_sixPermutationsForDialogueWithPunctuation() {
+        val texts = listOf("なんでもない！", "急に虫が飛んできて", "びっくりしただけだから！")
+        for (first in texts.indices) {
+            val rest = texts.indices.filter { it != first }
+            for (order in listOf(listOf(first) + rest, listOf(first) + rest.reversed())) {
+                val region = dialogueRegion(texts, order)
+                assertEquals("order=$order", texts.joinToString(""), region.mergedSourceText)
+                assertEquals("order=$order", dialogueBoxes, region.columnBoxesInOrder)
+                assertEquals("order=$order", texts, region.columnTextsInOrder)
+            }
+        }
+    }
+
+    @Test
+    fun structured_threeColumnBenchDialogue_preservesExactColumnOrderAndBoxes() {
+        val texts = listOf("ちょうどいい", "あっちのベンチで", "ひと休みしよう")
+        val region = dialogueRegion(texts, listOf(2, 0, 1))
+        assertEquals(texts, region.columnTextsInOrder)
+        assertEquals(dialogueBoxes, region.columnBoxesInOrder)
+        assertEquals("ちょうどいいあっちのベンチでひと休みしよう", region.mergedSourceText)
+    }
+
+    @Test
+    fun bubbleCropExpansionIncludesDroppedRightColumnAndClipsNeighborBubble() {
+        val region = dialogueRegion(listOf("ちょうどいい", "あっちのベンチで", "ひと休みしよう"), listOf(1, 2))
+        val bubble = PixelBox(510, 65, 670, 360)
+        val neighbor = PixelBox(672, 90, 720, 320)
+        val neighbors = listOf(neighbor)
+        val standard = requireNotNull(MlKitOcrEngine.computeSafeClusterCrop(region, neighbors, 1080, 1920))
+        val crop = requireNotNull(MlKitOcrEngine.computeSafeClusterCrop(region, neighbors, 1080, 1920, bubble))
+        assertTrue(standard.right < dialogueBoxes.first().right)
+        assertEquals(PixelBox(506, 61, 670, 364), crop)
+        assertTrue(crop.right >= dialogueBoxes.first().right && crop.right < neighbor.left)
+    }
+
     private fun solidImage(width: Int, height: Int, argb: Int): ArgbImage =
         ArgbImage(width, height, IntArray(width * height) { argb })
 

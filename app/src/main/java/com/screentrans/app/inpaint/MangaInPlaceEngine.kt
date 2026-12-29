@@ -16,6 +16,7 @@ import com.screentrans.app.model.TextRegion
 import com.screentrans.app.model.TranslatedOverlayBlock
 import com.screentrans.app.model.TypesetLine
 import com.screentrans.app.model.boxToPolygon
+import java.lang.Character.UnicodeScript
 
 /**
  * 漫画原位嵌字核心引擎：
@@ -262,7 +263,9 @@ object MangaInPlaceEngine {
                         "跳过：气泡边界不可靠（$readableDetail）"
                     } else {
                         "跳过：复杂背景/线稿保护（$readableDetail）"
-                    }
+                    },
+                    unrecognizedInkRatio = region.unrecognizedInkRatio,
+                    tracePipelineSummary = "候选[${region.sourceBoundsInFrame.width}x${region.sourceBoundsInFrame.height}]→安全区无→背景采样${bubble.validBgSampleCount}px→拦截:${bubble.reason}"
                 )
             )
             return fallbackItem(
@@ -275,6 +278,51 @@ object MangaInPlaceEngine {
         }
 
         val screenBubbleBounds = bubble.bubbleBounds?.let(mapper::rawFrameBoxToScreen)
+        val measuredUnrecognizedInk = BubbleMaskDetector.computeUnrecognizedInkRatio(
+            image = image,
+            erodedMask = bubble.erodedMask,
+            recognizedBoxes = region.sourceLineBoxesInFrame.ifEmpty { listOf(region.sourceBoundsInFrame) },
+            bgColor = bubble.bgColor,
+            isDarkBackground = bubble.isDarkBackground
+        )
+        val effectiveUnrecognizedInk = maxOf(region.unrecognizedInkRatio, measuredUnrecognizedInk)
+
+        // 1.5 文本与译文质量保护：仅拦截明确的低可信残缺、整列漏识或未译假名直出，绝不误伤正常短句/人名/罗马字
+        val textQualityIssue = evaluateTextQualityGuard(region, bubble.kind, effectiveUnrecognizedInk)
+        if (textQualityIssue != null) {
+            val updated = region.copy(
+                bubbleBoundsInFrame = bubble.bubbleBounds,
+                bubbleMask = bubble.erodedMask,
+                glyphMask = null,
+                typesetBoundsInFrame = null,
+                backgroundKind = bubble.kind,
+                estimatedBgColor = bubble.bgColor,
+                estimatedTextColor = initialTextColor,
+                status = RegionStatus.FALLBACK_UNRELIABLE_TEXT,
+                fallbackReason = "文本/译文质量不可靠（$textQualityIssue）",
+                unrecognizedInkRatio = effectiveUnrecognizedInk,
+                diagnostics = RegionDiagnostics(
+                    validBgSampleCount = bubble.validBgSampleCount,
+                    dominantColorRatio = bubble.dominantColorRatio,
+                    bgLuminance = bubble.bgLuminance,
+                    bgVariance = bubble.bgVariance,
+                    protectionReason = "text_quality_guard:$textQualityIssue",
+                    typesetAreaBounds = bubble.erodedMask.bounds,
+                    minFontSizePx = minFontPx,
+                    finalFontSizePx = 0f,
+                    outcomeDetail = "保留原文：$textQualityIssue（全文仍可查看候选译文）",
+                    unrecognizedInkRatio = effectiveUnrecognizedInk,
+                    tracePipelineSummary = "候选[${region.sourceBoundsInFrame.width}x${region.sourceBoundsInFrame.height}]→安全区[${bubble.erodedMask.width}x${bubble.erodedMask.height}]→质量拦截:$textQualityIssue"
+                )
+            )
+            return fallbackItem(
+                region = updated,
+                screenSourceBox = screenSourceBox,
+                screenSourcePolygon = screenSourcePolygon,
+                screenBubbleBounds = screenBubbleBounds,
+                debugGlyphMaskBoundsInScreen = null
+            )
+        }
 
         // 2. 精细字形遮罩提取（严格与 erodedMask 求交）
         val glyphMask = GlyphMaskExtractor.extract(image, region, bubble, density)
@@ -431,7 +479,9 @@ object MangaInPlaceEngine {
                     "已提交原位嵌字（纯色快速不透明擦除，共 ${screenLines.size} 行）"
                 } else {
                     "已提交原位嵌字（轻渐变四向背景恢复，共 ${screenLines.size} 行）"
-                }
+                },
+                unrecognizedInkRatio = effectiveUnrecognizedInk,
+                tracePipelineSummary = "候选[${region.sourceBoundsInFrame.width}x${region.sourceBoundsInFrame.height}]→安全区[${bubble.erodedMask.width}x${bubble.erodedMask.height}]→字形${glyphPixelCount}px→背景${bubble.validBgSampleCount}px(${(bubble.dominantColorRatio * 100f).toInt()}%)→通过:${bubble.reason}→排版${screenLines.size}行"
             )
         )
 
@@ -448,6 +498,61 @@ object MangaInPlaceEngine {
             lines = screenLines,
             debugGlyphMaskBoundsInScreen = debugGlyphScreenBox
         )
+    }
+
+    private fun evaluateTextQualityGuard(
+        region: TextRegion,
+        backgroundKind: BackgroundKind,
+        unrecognizedInkRatio: Float
+    ): String? {
+        val source = region.mergedSourceText.ifBlank { region.rawOcrText }.trim()
+        val translated = region.translatedText.trim()
+        if (source.isEmpty() || translated.isEmpty()) return null
+
+        // 1. 极低 OCR 置信度且极短残碎文本
+        if (region.confidence != null && region.confidence < 0.42f && source.count { !it.isWhitespace() } <= 3) {
+            return "低置信残缺 OCR（conf=${"%.2f".format(region.confidence)}）"
+        }
+
+        // 2. 纯色气泡内仍有大面积未识别墨迹（典型为整列漏检），避免用半句译文盖掉完整气泡
+        if (backgroundKind == BackgroundKind.SOLID_BUBBLE &&
+            unrecognizedInkRatio >= 0.42f &&
+            !region.reOcrImproved
+        ) {
+            return "气泡内存在显著未识别墨迹（${(unrecognizedInkRatio * 100f).toInt()}%，疑似漏列）"
+        }
+
+        // 3. 长句日文假名直出未翻译（目标中文却保留大量平/片假名）
+        val sourceNonWs = source.filterNot(Char::isWhitespace)
+        val translatedNonWs = translated.filterNot(Char::isWhitespace)
+        if (sourceNonWs.length >= 6 && translatedNonWs.length >= 6) {
+            val srcKanaRatio = kanaRatio(sourceNonWs)
+            val dstKanaRatio = kanaRatio(translatedNonWs)
+            if (srcKanaRatio >= 0.50f && dstKanaRatio >= 0.55f) {
+                return "引擎疑似未完成翻译（译文仍含大量日文假名）"
+            }
+        }
+
+        // 4. 异常失控重复幻觉（极长暴涨）
+        if (sourceNonWs.length >= 5 && translatedNonWs.length >= 28 && translatedNonWs.length > sourceNonWs.length * 5) {
+            return "译文长度异常膨胀（疑似错译/重复输出）"
+        }
+        return null
+    }
+
+    private fun kanaRatio(text: String): Float {
+        if (text.isEmpty()) return 0f
+        var kana = 0
+        var total = 0
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            val script = UnicodeScript.of(cp)
+            if (script == UnicodeScript.HIRAGANA || script == UnicodeScript.KATAKANA) kana++
+            total++
+            i += Character.charCount(cp)
+        }
+        return if (total == 0) 0f else kana.toFloat() / total.toFloat()
     }
 
     private fun describeBubbleReason(code: String): String = when (code) {

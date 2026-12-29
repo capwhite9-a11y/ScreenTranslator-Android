@@ -434,7 +434,11 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         ).intersect(frameBounds)
         val contentBounds = map(geometry.safeScreenBounds) ?: frameBounds
         val excluded = geometry.excludedOverlayBoxes.mapNotNull(::map)
-        if (coordinator.onFastProbeSample(fast.sample, contentBounds, excluded, fast.frameId, fast.capturedNanos)) {
+        val changed = coordinator.onFastProbeSample(
+            fast.sample, contentBounds, excluded, fast.frameId, fast.capturedNanos,
+            scheduleFollowUp = !manualClearOnly
+        )
+        if (changed) {
             slowSettleJob?.cancel()
             frameJob?.cancel()
             if (manualClearOnly) {
@@ -481,7 +485,13 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         } else {
             "请求→清除 暂无有效样本"
         }
-        return "P0-A 清层统计（中位/最大）：$detectPart · $renderPart"
+        val total = diagnostics.computeStageLatencyMs(
+            AutoTranslateCoordinator.EVT_FAST_CHANGE_DETECTED, AutoTranslateCoordinator.EVT_CLEAR_RENDERED
+        )
+        val totalPart = if (total.sampleCount > 0) {
+            String.format(Locale.US, " · 检测→渲染提交 %.1f/%.1f ms (n=%d)", total.medianMs, total.maxMs, total.sampleCount)
+        } else ""
+        return "P0-A 清层统计（中位/最大，内部计时，未经外部逐帧验证）：$detectPart · $renderPart$totalPart"
     }
 
     private fun scheduleAuto() {
@@ -744,17 +754,17 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         currentCoroutineContext().ensureActive()
         _lastActiveEngineLabel.value = outcome.engineLabel
 
+        val sentById = translationItems.associate { it.regionId to it.text }
         val translatedRegions = recognizedRegions.map { region ->
             val translated = outcome.translationsById[region.regionId]?.trim().orEmpty()
-            if (translated.isEmpty()) {
-                region.copy(
-                    translatedText = "",
-                    status = RegionStatus.FALLBACK_TRANSLATION_FAILED,
-                    fallbackReason = "未返回译文"
-                )
-            } else {
-                region.copy(translatedText = translated)
-            }
+            region.copy(
+                sentToTranslatorText = sentById[region.regionId].orEmpty(),
+                rawTranslatedText = outcome.rawTranslationsById[region.regionId].orEmpty(),
+                translationFromCache = region.regionId in outcome.cachedRegionIds,
+                translatedText = translated,
+                status = if (translated.isEmpty()) RegionStatus.FALLBACK_TRANSLATION_FAILED else region.status,
+                fallbackReason = if (translated.isEmpty()) "未返回译文" else region.fallbackReason
+            )
         }
 
         val density = (if (::displayContext.isInitialized) displayContext else this)

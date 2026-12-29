@@ -70,6 +70,8 @@ object GlyphMaskExtractor {
         val localBgPerPixel = if (gradient) {
             buildGradientLocalBackground(image, erodedMask, roi, zones, roi, cleanBgColor)
         } else null
+        val solid = bubble.kind == BackgroundKind.SOLID_BUBBLE
+        val starts = if (solid) insideEroded else seedMask
         val inkContrastHist = IntArray(256)
         var inkCandidateCount = 0
         val pixelContrast = IntArray(roiSize)
@@ -96,7 +98,7 @@ object GlyphMaskExtractor {
                 pixelContrast[idx] = score
                 pixelColorDiff[idx] = colorDiff
 
-                if (seedMask[idx] && (score >= 12 || colorDiff >= 14)) {
+                if (starts[idx] && (score >= 12 || colorDiff >= 14)) {
                     inkContrastHist[score]++
                     inkCandidateCount++
                 }
@@ -104,7 +106,6 @@ object GlyphMaskExtractor {
         }
 
         if (inkCandidateCount == 0) return null
-        val solid = bubble.kind == BackgroundKind.SOLID_BUBBLE
         val inkPeak = histogramPercentile(inkContrastHist, inkCandidateCount, 0.85)
         val coreThreshold = if (solid) {
             (inkPeak * 0.10f).coerceIn(10f, 24f).roundToInt()
@@ -122,8 +123,8 @@ object GlyphMaskExtractor {
         val visited = BooleanArray(roiSize)
         val keptGlyph = BooleanArray(roiSize)
         val queue = IntArray(roiSize)
-        for (start in seedMask.indices) {
-            if (!seedMask[start] || !weak[start] || visited[start]) continue
+        for (start in starts.indices) {
+            if (!starts[start] || !weak[start] || visited[start]) continue
             var head = 0
             var tail = 0
             var borderContactCount = 0
@@ -156,21 +157,12 @@ object GlyphMaskExtractor {
             // 仅排除真正属于外部气泡边框/长线稿的连通域（大量像素位于 seedMask 外且紧贴边界）；
             // 绝不因为字形边缘的抗锯齿灰边擦到 erodedMask 内沿就把整个日文字丢弃导致残影！
             val isExternalBorderLine = borderContactCount > 0 &&
-                outsideSeedCount * 100 >= tail * 45 &&
-                borderContactCount * 100 >= tail * 35
-            if (!isExternalBorderLine && (hasCore || tail > 1)) {
+                outsideSeedCount * 100 >= tail * 50 &&
+                borderContactCount * 100 >= tail * 30
+            if (!isExternalBorderLine && (solid || hasCore || tail > 1)) {
                 for (j in 0 until tail) {
                     val px = queue[j]
                     if (insideEroded[px]) keptGlyph[px] = true
-                }
-            }
-        }
-
-        // 纯色气泡内：seedMask 安全内区残留的任意淡灰抗锯齿/JPEG 压缩晕边像素一并收进字形核心
-        if (solid) {
-            for (idx in seedMask.indices) {
-                if (seedMask[idx] && insideEroded[idx] && weak[idx] && !keptGlyph[idx]) {
-                    keptGlyph[idx] = true
                 }
             }
         }

@@ -24,7 +24,9 @@ data class RegionTranslationOutcome(
     val translationsById: Map<String, String>,
     val engineId: String,
     val engineLabel: String,
-    val usedOfflineFallback: Boolean
+    val usedOfflineFallback: Boolean,
+    val cachedRegionIds: Set<String> = emptySet(),
+    val rawTranslationsById: Map<String, String> = translationsById
 )
 
 /**
@@ -348,14 +350,16 @@ object TranslatorRegistry {
         val normalizedKeys = items.map { TranslationMemoryCache.normalize(it.text) }
         val translationsByNorm = mutableMapOf<String, String>()
         val missingByNorm = linkedMapOf<String, TranslationItem>()
+        val hitRegionIds = LinkedHashSet<String>()
 
         items.forEachIndexed { index, item ->
             val key = normalizedKeys[index]
-            if (key in translationsByNorm || key in missingByNorm) return@forEachIndexed
-            val hit = cache.get(cacheScope, source, target, key)
+            if (key in missingByNorm) return@forEachIndexed
+            val hit = translationsByNorm[key] ?: cache.get(cacheScope, source, target, key)
             if (hit == null) {
                 missingByNorm[key] = item
             } else {
+                hitRegionIds.add(item.regionId)
                 translationsByNorm[key] = hit
             }
         }
@@ -412,7 +416,9 @@ object TranslatorRegistry {
                 translationsById = translationsById,
                 engineId = engine.id,
                 engineLabel = engineLabel,
-                usedOfflineFallback = usedOfflineFallback
+                usedOfflineFallback = usedOfflineFallback,
+                cachedRegionIds = hitRegionIds,
+                rawTranslationsById = translationsById
             )
         )
     }

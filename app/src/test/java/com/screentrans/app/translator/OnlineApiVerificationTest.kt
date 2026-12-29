@@ -806,6 +806,80 @@ class OnlineApiVerificationTest {
         assertEquals("offline[ja->zh-CN]:おはよう。", outcome.translationsById["f30_r0"])
     }
 
+    @Test
+    fun testRegionTranslationCache_reportsAccurateCachedRegionIdsAndRawOutputs() = runBlocking {
+        val cache = TranslationMemoryCache()
+        val cfg = config()
+        val offline = DynamicOfflineDouble()
+        suspend fun translate(items: List<TranslationItem>) =
+            TranslatorRegistry.translateRegionsWithCache(
+                items, LangCode.JA, LangCode.ZH_CN, cfg, offline, online, cache = cache
+            ).getOrThrow()
+
+        reply = Reply(200, openAiReply(listOf("早上好。")))
+        val first = translate(listOf(TranslationItem("initial", "おはよう。")))
+        assertTrue(first.cachedRegionIds.isEmpty())
+        assertEquals(mapOf("initial" to "早上好。"), first.rawTranslationsById)
+        assertEquals(first.translationsById, first.rawTranslationsById)
+
+        val fresh = TranslationItem("new", "またね。")
+        reply = Reply(200, openAiReply(listOf("再见。")))
+        val second = translate(listOf(
+            TranslationItem("cached", "おはよう。"),
+            fresh,
+            TranslationItem("repeat", "おはよう。  "),
+            TranslationItem("duplicate", fresh.text)
+        ))
+        assertEquals(2, requests.size)
+        assertEquals(listOf(fresh), openAiInputItems(requests.last().body))
+        assertEquals(setOf("cached", "repeat"), second.cachedRegionIds)
+        val expected = mapOf(
+            "cached" to "早上好。", "repeat" to "早上好。",
+            "new" to "再见。", "duplicate" to "再见。"
+        )
+        assertEquals(expected, second.rawTranslationsById)
+        assertEquals(expected, second.translationsById)
+        assertTrue(offline.received.isEmpty())
+    }
+
+    @Test
+    fun testCorrectedJapaneseAbComparison_mapsIdenticalInputOneToOneAcrossOfflineAndOnlineMock() = runBlocking {
+        val items = listOf(
+            TranslationItem("surprise", "なんでもない！急に虫が飛んできてびっくりしただけだから！"),
+            TranslationItem("rest", "ちょうどいい、あっちのベンチでひと休みしよう")
+        )
+        val cfg = config()
+        val offline = OfflineDouble(listOf("没事！突然飞来一只虫子，吓了我一跳！", "正好，去那边的长椅休息一下吧。"))
+        suspend fun translate(provider: String) =
+            TranslatorRegistry.translateRegionsWithCache(
+                items, LangCode.JA, LangCode.ZH_CN, cfg, offline, online, providerId = provider
+            ).getOrThrow()
+
+        val local = translate(TranslatorRegistry.PROVIDER_OFFLINE)
+        assertTrue(requests.isEmpty())
+        val shuffled = JSONArray()
+            .put(JSONObject().put("id", "rest").put("translation", "正好，我们去那边的长椅上歇会儿吧。"))
+            .put(JSONObject().put("id", "surprise").put("translation", "没什么！只是突然飞来一只虫子，把我吓了一跳！"))
+        reply = Reply(200, openAiContentReply(shuffled.toString()))
+        val remote = translate(TranslatorRegistry.PROVIDER_ONLINE)
+
+        val received = offline.received.single()
+        assertEquals(items.map { it.text }, received.texts)
+        assertEquals(items, received.items)
+        assertEquals(received.items, openAiInputItems(requests.single().body))
+        assertEquals("离线机翻 · Google ML Kit", local.engineLabel)
+        assertEquals("在线 API · ${cfg.protocol.displayName.substringBefore('（')}", remote.engineLabel)
+        assertFalse(remote.usedOfflineFallback)
+        assertEquals(mapOf(
+            "surprise" to "没事！突然飞来一只虫子，吓了我一跳！",
+            "rest" to "正好，去那边的长椅休息一下吧。"
+        ), local.translationsById)
+        assertEquals(mapOf(
+            "surprise" to "没什么！只是突然飞来一只虫子，把我吓了一跳！",
+            "rest" to "正好，我们去那边的长椅上歇会儿吧。"
+        ), remote.translationsById)
+    }
+
     private fun config(protocol: ApiProtocol = ApiProtocol.OPENAI_COMPAT, path: String = "/translate") =
         TranslatorConfig(
             enabled = true,

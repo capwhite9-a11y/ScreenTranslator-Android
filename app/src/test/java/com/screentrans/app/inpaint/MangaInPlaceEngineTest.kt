@@ -807,6 +807,101 @@ class MangaInPlaceEngineTest {
         }
     }
 
+    @Test
+    fun framelessLightGrayNarrationWithoutBlackOutlinePassesSolidFastPath() {
+        // 模拟 f626_r4：右下浅灰底无独立边框旁白，左侧为暗色漫画画面
+        val w = 380
+        val h = 280
+        val image = blankImage(w, h, packArgb(255, 236, 236, 238))
+        for (y in 0 until h) for (x in 0 until 135) {
+            image.setPixel(x, y, if ((x + y) % 4 == 0) packArgb(255, 24, 24, 28) else packArgb(255, 86, 88, 92))
+        }
+        val textBox = PixelBox(185, 110, 325, 195)
+        drawSyntheticHorizontalGlyphs(image, textBox, packArgb(255, 22, 22, 26))
+
+        val region = makeRegion("f626_r4_like", textBox, listOf(textBox), TextOrientation.VERTICAL, "要是这样下去…")
+        val item = renderSynthetic(image, region, true)
+        assertEquals(BackgroundKind.SOLID_BUBBLE, item.region.backgroundKind)
+        assertEquals(RegionStatus.TYPESET_READY, item.region.status)
+        val patchBox = requireNotNull(item.patchScreenBox)
+        assertTrue("无边框旁白擦除补丁不得侵入左侧漫画画作 x<136", patchBox.left >= 136)
+        assertTrue(requireNotNull(item.region.diagnostics).tracePipelineSummary.contains("候选"))
+    }
+
+    @Test
+    fun denseBoldKanjiWhiteBubblePassesWithoutCoverageRejection() {
+        val w = 260
+        val h = 260
+        val image = blankImage(w, h, packArgb(255, 50, 50, 54))
+        drawOval(image, 130, 130, 92, 92, packArgb(255, 0, 0, 0))
+        drawOval(image, 130, 130, 88, 88, packArgb(255, 255, 255, 255))
+        // 高密粗黑汉字笔画（文本框内大部分为黑墨）
+        val box = PixelBox(96, 86, 164, 174)
+        for (y in box.top + 3 until box.bottom - 3 step 5) {
+            fillRect(image, box.left + 3, y, box.right - 3, (y + 3).coerceAtMost(box.bottom - 2), packArgb(255, 12, 12, 12))
+        }
+        val region = makeRegion("dense_kanji", box, listOf(box), TextOrientation.VERTICAL, "太密了")
+        val item = renderSynthetic(image, region, false)
+        assertEquals(BackgroundKind.SOLID_BUBBLE, item.region.backgroundKind)
+        assertEquals(RegionStatus.TYPESET_READY, item.region.status)
+    }
+
+    @Test
+    fun solidBubbleSweepsClippedEdgeCharacterInsideSafeInteriorWithoutDamagingBorder() {
+        val w = 280
+        val h = 260
+        val image = blankImage(w, h, packArgb(255, 65, 65, 70))
+        drawOval(image, 140, 130, 94, 82, packArgb(255, 0, 0, 0))
+        drawOval(image, 140, 130, 90, 78, packArgb(255, 255, 255, 255))
+        val ocrBox = PixelBox(108, 108, 176, 152)
+        drawSyntheticHorizontalGlyphs(image, ocrBox, packArgb(255, 16, 16, 16))
+        // 模拟 ML Kit 漏切了气泡内上方首字（位于 ocrBox 上方 26px，但在安全白底气泡内）
+        fillRect(image, 128, 76, 146, 88, packArgb(255, 30, 30, 30))
+
+        val region = makeRegion("clipped_char", ocrBox, listOf(ocrBox), TextOrientation.HORIZONTAL, "已擦净")
+        val item = renderSynthetic(image, region, false)
+        assertEquals(RegionStatus.TYPESET_READY, item.region.status)
+        val patch = requireNotNull(item.patchArgb)
+        val pb = requireNotNull(item.patchScreenBox)
+        assertTrue("漏切字符 (136, 82) 应被纯色气泡全内区清扫覆盖", 136 in pb.left until pb.right && 82 in pb.top until pb.bottom)
+        assertEquals(packArgb(255, 255, 255, 255), patch.getPixel(136 - pb.left, 82 - pb.top))
+    }
+
+    @Test
+    fun unreliableTextQualityGuardBlocksUntranslatedKanaAndAllowsShortDialogueAndRomaji() {
+        val w = 280
+        val h = 240
+        val image = blankImage(w, h, packArgb(255, 60, 60, 64))
+        drawOval(image, 140, 120, 96, 76, packArgb(255, 0, 0, 0))
+        drawOval(image, 140, 120, 92, 72, packArgb(255, 255, 255, 255))
+        val box = PixelBox(98, 96, 182, 144)
+        drawSyntheticHorizontalGlyphs(image, box, packArgb(255, 16, 16, 16))
+
+        // 1. 引擎直接吐回未翻译的日文假名长句 -> 质量保护保留原文，不擦除
+        val untranslated = makeRegion(
+            id = "untranslated_kana",
+            sourceBox = box,
+            lineBoxes = listOf(box),
+            orientation = TextOrientation.HORIZONTAL,
+            translatedText = "あっちのベンチでひと休みしよう"
+        ).copy(mergedSourceText = "あっちのベンチでひと休みしよう")
+        val blocked = renderSynthetic(image, untranslated, false)
+        assertEquals(RegionStatus.FALLBACK_UNRELIABLE_TEXT, blocked.region.status)
+        assertNull("质量不可靠时绝不可擦除原文", blocked.patchArgb)
+
+        // 2. 正常短句、人名与罗马字 -> 正常通过嵌字，不误拦
+        val shortName = makeRegion(
+            id = "normal_short",
+            sourceBox = box,
+            lineBoxes = listOf(box),
+            orientation = TextOrientation.HORIZONTAL,
+            translatedText = "Sakura OK"
+        ).copy(mergedSourceText = "では")
+        val passed = renderSynthetic(image, shortName, false)
+        assertEquals(RegionStatus.TYPESET_READY, passed.region.status)
+        assertNotNull(passed.patchArgb)
+    }
+
     private fun renderSynthetic(image: ArgbImage, region: TextRegion, debug: Boolean) =
         MangaInPlaceEngine.buildRenderFrameFromArgb(
             image = image,

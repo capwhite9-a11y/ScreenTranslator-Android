@@ -49,6 +49,28 @@ object BubbleMaskDetector {
 
     private const val DARK_BG_LUMINANCE_THRESHOLD = 0.20
 
+    fun computeUnrecognizedInkRatio(
+        image: ArgbImage,
+        erodedMask: Mask2D,
+        recognizedBoxes: List<PixelBox>,
+        bgColor: Int,
+        isDarkBackground: Boolean
+    ): Float {
+        val bounds = erodedMask.bounds.intersect(PixelBox(0, 0, image.width, image.height)) ?: return 0f
+        val boxes = recognizedBoxes.map { it.expand(6, 6) }
+        val bg = fastLuma(bgColor)
+        var total = 0
+        var outside = 0
+        for (y in bounds.top until bounds.bottom) for (x in bounds.left until bounds.right) {
+            if (!erodedMask.isInside(x, y)) continue
+            val delta = fastLuma(image.getPixel(x, y)) - bg
+            if ((if (isDarkBackground) delta else -delta) < 36) continue
+            total++
+            if (boxes.none { x in it.left until it.right && y in it.top until it.bottom }) outside++
+        }
+        return if (total < 24) 0f else outside.toFloat() / total
+    }
+
     fun detect(
         image: ArgbImage,
         region: TextRegion,
@@ -312,7 +334,8 @@ object BubbleMaskDetector {
         }
         val sourceCoverage = filledInSource.toDouble() / sourceArea.coerceAtLeast(1)
         val bgInSourceRatio = chosen.inSourceCount.toDouble() / sourceArea.coerceAtLeast(1)
-        if (filledTotal < 64 || sourceCoverage < 0.55 || bgInSourceRatio < 0.22) {
+        val minBackground = if (sourceCoverage >= 0.60) 0.12 else 0.22
+        if (filledTotal < 64 || sourceCoverage < 0.55 || bgInSourceRatio < minBackground) {
             return unsafe(
                 bgColor = seedColor,
                 isDark = isDarkBg,
@@ -622,13 +645,9 @@ object BubbleMaskDetector {
 
         // 开口/相连/无边框纯色背景快速校验：仅要求局部有效内部背景本身高度均匀干净，不再要求整个 ROI 矩形无画作！
         if (isOpenOrLeaked) {
-            val localSolidSafe = dominantColorRatio >= 0.88f &&
-                maxChannelSpan <= 20 &&
-                lumaSpan <= 18 &&
-                lumaStdDev <= 7.5 &&
-                outerHoleRatio <= 0.06 &&
-                outerEdgeDensity <= 0.05 &&
-                outerJumpRate <= 0.045
+            val localSolidSafe = dominantColorRatio >= 0.80f &&
+                maxChannelSpan <= 30 && lumaSpan <= 26 && lumaStdDev <= 10.5 &&
+                outerHoleRatio <= 0.07 && outerEdgeDensity <= 0.055 && outerJumpRate <= 0.055
             if (!localSolidSafe) {
                 return reject("complex_bg:unframed_boundary_leak")
             }
@@ -642,8 +661,8 @@ object BubbleMaskDetector {
         }
 
         // 纯色背景快速路径（纯白、浅灰、深色底与其他均匀纯色背景）vs 轻渐变背景
-        val isSolid = (maxChannelSpan <= 18 && lumaSpan <= 16 && lumaStdDev <= 6.5 && dominantColorRatio >= 0.88f) ||
-            (isOpenOrLeaked && dominantColorRatio >= 0.88f && lumaStdDev <= 7.5 && outerHoleRatio <= 0.06)
+        val isSolid = isOpenOrLeaked ||
+            (maxChannelSpan <= 18 && lumaSpan <= 16 && lumaStdDev <= 6.5 && dominantColorRatio >= 0.88f)
         val isLightGradient = !isSolid &&
             !isOpenOrLeaked &&
             maxChannelSpan <= 95 &&
@@ -671,6 +690,30 @@ object BubbleMaskDetector {
             else -> return reject("complex_bg:non_uniform_background")
         }
 
+        if (isOpenOrLeaked) {
+            // An open field has no outline separating enclosed artwork from glyphs.
+            // Remove entire non-background components extending beyond our text zone.
+            var head = 0
+            var tail = 0
+            fun exclude(i: Int) {
+                if (effectiveInterior[i] && !bgVisited[i]) {
+                    effectiveInterior[i] = false
+                    queue[tail++] = i
+                }
+            }
+            for (i in effectiveInterior.indices) {
+                if (!ownTextZone[i]) exclude(i)
+            }
+            while (head < tail) {
+                val i = queue[head++]
+                val x = i % roiW
+                val y = i / roiW
+                for (ny in maxOf(0, y - 1)..minOf(roiH - 1, y + 1)) {
+                    for (nx in maxOf(0, x - 1)..minOf(roiW - 1, x + 1)) exclude(ny * roiW + nx)
+                }
+            }
+            effectiveInterior = keepComponentsOverlapping(effectiveInterior, roiW, roiH, srcLeft, srcTop, srcRight, srcBottom)
+        }
         val interiorMask = toTightMask(effectiveInterior, roiW, roiH, roi.left, roi.top)
             ?: return reject("unreliable_bubble:empty_interior_mask")
 
@@ -762,9 +805,14 @@ object BubbleMaskDetector {
         roiW: Int,
         roiH: Int,
         roi: PixelBox,
-        sourceBox: PixelBox
+        sourceBox: PixelBox,
+        excludeInner: PixelBox? = null
     ): SeedEstimate? {
-        val sampleBox = sourceBox.expand(2, 2).intersect(roi) ?: sourceBox
+        val pad = if (excludeInner == null) 2 else 10
+        val sampleBox = sourceBox.expand(pad, pad).intersect(roi) ?: sourceBox
+        fun inRing(x: Int, y: Int) = excludeInner == null ||
+            roi.left + x !in excludeInner.left until excludeInner.right ||
+            roi.top + y !in excludeInner.top until excludeInner.bottom
         val sx0 = sampleBox.left - roi.left
         val sy0 = sampleBox.top - roi.top
         val sx1 = sampleBox.right - roi.left
@@ -787,6 +835,10 @@ object BubbleMaskDetector {
             val row = ly * roiW
             var lx = sx0
             while (lx < sx1) {
+                if (!inRing(lx, ly)) {
+                    lx += step
+                    continue
+                }
                 val idx = row + lx
                 val c = roiPixels[idx]
                 val bin = colorBin16(c)
@@ -802,6 +854,10 @@ object BubbleMaskDetector {
         }
 
         if (sampledCount == 0) return null
+        if (excludeInner == null && lowGradCount.toDouble() / sampledCount < 0.12) {
+            val ring = estimateSeedBackground(roiPixels, roiW, roiH, roi, sourceBox, sampleBox)
+            if (ring != null && ring.lowGradRatio >= 0.12) return ring
+        }
         val useLowGrad = lowGradCount >= maxOf(8, sampledCount / 15)
         val hist = if (useLowGrad) lowGradHist else allHist
 
@@ -854,7 +910,7 @@ object BubbleMaskDetector {
             while (lx < sx1) {
                 val c = roiPixels[row + lx]
                 val okGrad = !useLowGrad || maxNeighborDiff4(roiPixels, roiW, roiH, lx, ly) <= 18
-                if (okGrad && maxChannelDiff(c, modeColor) <= 26) {
+                if (okGrad && inRing(lx, ly) && maxChannelDiff(c, modeColor) <= 26) {
                     rHist[argbRed(c)]++
                     gHist[argbGreen(c)]++
                     bHist[argbBlue(c)]++

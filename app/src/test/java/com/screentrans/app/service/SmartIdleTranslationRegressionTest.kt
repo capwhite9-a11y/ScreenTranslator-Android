@@ -208,6 +208,45 @@ class SmartIdleTranslationRegressionTest {
         assertNull(h.visible)
     }
 
+    @Test
+    fun manualModeAppSwitchAndPageTurn_clearsCleanlyWithoutPendingCountdownOrStaleState() = runTest {
+        val h = Harness(this)
+        val initial = h.contentVersion
+        assertTrue(h.probe(2, scheduleFollowUp = false))
+        assertEquals(0L, testScheduler.currentTime)
+        assertNull(h.visible)
+        assertEquals(initial + 1, h.contentVersion)
+        assertFalse(h.coordinator.isIdleCountdownPending())
+        h.event(AutoTranslateCoordinator.EVT_FAST_CHANGE_DETECTED)
+        h.event(AutoTranslateCoordinator.EVT_VERSION_INVALIDATED)
+        h.event(AutoTranslateCoordinator.EVT_CLEAR_REQUESTED)
+        h.event(AutoTranslateCoordinator.EVT_OVERLAY_HIDE)
+        repeat(50) {
+            assertFalse(h.probe(2, noisy = it % 2 == 0, scheduleFollowUp = false))
+            tick(200)
+        }
+        assertNull(h.visible)
+        assertEquals(1, h.hides)
+        assertEquals(initial + 1, h.contentVersion)
+        assertFalse(h.coordinator.isIdleCountdownPending())
+        h.counts(0)
+    }
+
+    @Test
+    fun manualModeStaticFramesWithVisibleOverlay_neverFalseClearsOrInvalidatesVersion() = runTest {
+        val h = Harness(this)
+        val initial = h.contentVersion
+        repeat(50) {
+            assertFalse(h.probe(1, noisy = it % 2 == 0, scheduleFollowUp = false))
+            tick(200)
+            assertEquals(1, h.visible)
+            assertEquals(initial, h.contentVersion)
+            assertFalse(h.coordinator.isIdleCountdownPending())
+        }
+        assertEquals(0, h.hides)
+        h.counts(0)
+    }
+
     private data class SimFrame(val page: Int, val sample: GrayscaleSample)
 
     private fun createDriver(scope: TestScope): Driver {
@@ -311,7 +350,8 @@ class SmartIdleTranslationRegressionTest {
                 width: Int,
                 height: Int,
                 content: PixelBox,
-                excluded: List<PixelBox>
+                excluded: List<PixelBox>,
+                scheduleFollowUp: Boolean
             ): Boolean {
                 currentPage = page
                 val fid = ++frameSeq
@@ -321,7 +361,8 @@ class SmartIdleTranslationRegressionTest {
                     contentBounds = content,
                     excludedBoxes = excluded,
                     frameId = fid,
-                    capturedNanos = scope.testScheduler.currentTime * 1_000_000L
+                    capturedNanos = scope.testScheduler.currentTime * 1_000_000L,
+                    scheduleFollowUp = scheduleFollowUp
                 )
             }
         }
@@ -339,7 +380,7 @@ class SmartIdleTranslationRegressionTest {
         var blockPageTwo: Boolean
         val lateResult: CompletableDeferred<Unit>
         fun sample(page: Int, gray: IntArray, width: Int, height: Int,
-                   content: PixelBox, excluded: List<PixelBox>): Boolean
+                   content: PixelBox, excluded: List<PixelBox>, scheduleFollowUp: Boolean = true): Boolean
     }
 
     private inner class Harness(
@@ -354,7 +395,7 @@ class SmartIdleTranslationRegressionTest {
             assertEquals(1_500L, coordinator.currentSmartIdleDelayMs())
         }
 
-        fun probe(page: Int, noisy: Boolean = false): Boolean {
+        fun probe(page: Int, noisy: Boolean = false, scheduleFollowUp: Boolean = true): Boolean {
             val gray = IntArray(64 * 64) { index ->
                 val x = index % 64
                 val y = index / 64
@@ -366,8 +407,8 @@ class SmartIdleTranslationRegressionTest {
                 }
             }
             val changed = sample(page, gray, 64, 64, PixelBox(0, 5, 64, 64),
-                listOf(PixelBox(54, 26, 64, 36), PixelBox(0, 56, 64, 64)))
-            if (changed) {
+                listOf(PixelBox(54, 26, 64, 36), PixelBox(0, 56, 64, 64)), scheduleFollowUp)
+            if (changed && scheduleFollowUp) {
                 val ver = contentVersion
                 idleJob?.cancel()
                 idleJob = scope.launch { coordinator.onFastChangeSettleAndTranslate(ver) }

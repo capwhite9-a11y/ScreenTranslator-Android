@@ -190,7 +190,8 @@ class AutoTranslateCoordinator<Frame, Item>(
         contentBounds: PixelBox,
         excludedBoxes: List<PixelBox>,
         frameId: Long = 0L,
-        capturedNanos: Long = System.nanoTime()
+        capturedNanos: Long = System.nanoTime(),
+        scheduleFollowUp: Boolean = true
     ): Boolean = synchronized(stateLock) {
         if (host.isUserInteractingWithBall() || manualCaptureVersion == currentContentVersion()) return false
         if (frameId > 0 && frameId <= currentFrameId()) return false
@@ -198,10 +199,12 @@ class AutoTranslateCoordinator<Frame, Item>(
         // During settling the clean baseline is still the previous page. Repeated samples of
         // the candidate must not restart the delay. A return to the clean baseline still changes it.
         val previous = pendingChange?.probe
+        // A manual clear removes the baseline. Ignore queued frames until the next capture.
+        if (!scheduleFollowUp && previous == null && dismissedProbe == null && !diffEngine.hasBaseline()) return false
         val result = if (previous != null) compare(previous, probe) else probeForChange(probe)
         if (!result.changed) return false
         latestFrameId.set(frameId)
-        beginChange(probe, result, capturedNanos)
+        beginChange(probe, result, capturedNanos, scheduleFollowUp)
         true
     }
 
@@ -222,14 +225,23 @@ class AutoTranslateCoordinator<Frame, Item>(
         return FrameProbeResult(true, 1.0, 1.0, "initial_idle_candidate")
     }
 
-    private fun beginChange(probe: Probe, result: FrameProbeResult, capturedNanos: Long?): PageChange {
+    private fun beginChange(
+        probe: Probe,
+        result: FrameProbeResult,
+        capturedNanos: Long?,
+        scheduleFollowUp: Boolean = true
+    ): PageChange {
         val fast = capturedNanos != null
         contentVersion.incrementAndGet()
         val current = version()
         val wasDismissed = pendingChange?.previousDismissed ?: dismissedCurrentPage
         val change = PageChange(current, probe, fast, wasDismissed)
         pendingChange?.let { record(EVT_IDLE_COUNTDOWN_RESET, it.version, "page_changed") }
-        pendingChange = change
+        pendingChange = change.takeIf { scheduleFollowUp }
+        if (!scheduleFollowUp) {
+            dismissedProbe = null
+            diffEngine.reset()
+        }
         dismissedCurrentPage = false
         lastCommittedSignature = null
         val visible = host.isOverlayShowing()
@@ -247,8 +259,9 @@ class AutoTranslateCoordinator<Frame, Item>(
             host.hideOverlay()
             val reason = if (fast) "fast_invalidation" else "scroll_or_page_change"
             record(EVT_CLEAR_REQUESTED, current, reason, overlayVisible = false)
-            if (visible) record(EVT_OVERLAY_HIDE, current, reason, overlayVisible = false)
+            if (visible || !scheduleFollowUp) record(EVT_OVERLAY_HIDE, current, reason, overlayVisible = false)
         }
+        if (!scheduleFollowUp) return change
         diffEngine.clearPendingProbe()
         diffEngine.evaluateStability(probe.sample, probe.bounds, probe.excluded, stabilityThreshold)
         return change

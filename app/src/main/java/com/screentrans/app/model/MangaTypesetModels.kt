@@ -51,6 +51,7 @@ enum class RegionStatus(val label: String) {
     FALLBACK_UNRELIABLE_BUBBLE("保留原文（气泡边界不可靠）"),
     FALLBACK_COMPLEX_BG("保留原文（复杂背景/线稿保护）"),
     FALLBACK_TEXT_OVERFLOW("保留原文（气泡空间不足，见全文）"),
+    FALLBACK_UNRELIABLE_TEXT("保留原文（文本/译文质量不可靠）"),
     FALLBACK_TRANSLATION_FAILED("保留原文（翻译失败）")
 }
 
@@ -267,7 +268,9 @@ data class RegionDiagnostics(
     val typesetAreaBounds: PixelBox? = null,
     val minFontSizePx: Float = 0f,
     val finalFontSizePx: Float = 0f,
-    val outcomeDetail: String = ""
+    val outcomeDetail: String = "",
+    val unrecognizedInkRatio: Float = 0f,
+    val tracePipelineSummary: String = ""
 )
 
 /**
@@ -279,6 +282,11 @@ data class TextRegion(
     val rawOcrText: String,
     val mergedSourceText: String,
     val translatedText: String = "",
+    /** 端到端对照链：实际送译输入、引擎原始返回与缓存命中（仅本地调试/全文视图可见，严禁写入普通日志） */
+    val sentToTranslatorText: String = "",
+    val rawTranslatedText: String = "",
+    val translationFromCache: Boolean = false,
+    val unrecognizedInkRatio: Float = 0f,
     val sourceBoundsInFrame: PixelBox,
     val sourcePolygonInFrame: List<Point2i> = boxToPolygon(sourceBoundsInFrame),
     val orientation: TextOrientation = TextOrientation.HORIZONTAL,
