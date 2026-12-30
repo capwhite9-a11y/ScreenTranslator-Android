@@ -25,7 +25,10 @@ data class BubbleAnalysis(
     val validBgSampleCount: Int = 0,
     val dominantColorRatio: Float = 0f,
     val bgLuminance: Float = 0f,
-    val bgVariance: Float = 0f
+    val bgVariance: Float = 0f,
+    val boundaryEvidence: String = "",
+    val cropReason: String = "",
+    val crossPanelGrouped: Boolean = false
 )
 
 /**
@@ -46,6 +49,13 @@ object BubbleMaskDetector {
     private const val STEP_RGB_L1_TOL = 46
     private const val GLOBAL_MAX_CHANNEL_TOL = 56
     private const val GLOBAL_RGB_L1_TOL = 130
+    private const val SMOOTH_STEP_MAX_CHANNEL_TOL = 12
+    private const val SMOOTH_STEP_RGB_DIST_SQ = 324 // 18^2
+    private const val GLOBAL_SMOOTH_MAX_CHANNEL_TOL = 82
+    private const val GLOBAL_SMOOTH_RGB_L1_TOL = 205
+    private const val CONTOUR_CHROMA_JUMP = 20
+    private const val CONTOUR_SEED_CHROMA_DELTA = 22
+    private const val CONTOUR_EDGE_RGB_DIST_SQ = 625 // 25^2
 
     private const val DARK_BG_LUMINANCE_THRESHOLD = 0.20
 
@@ -131,6 +141,7 @@ object BubbleMaskDetector {
             )
 
         val seedColor = seedInfo.bgColor
+        val seedChroma = rgbChroma(seedColor)
         val isDarkBg = relativeLuminance(argbRed(seedColor), argbGreen(seedColor), argbBlue(seedColor)) <
             DARK_BG_LUMINANCE_THRESHOLD
 
@@ -139,9 +150,15 @@ object BubbleMaskDetector {
             return unsafe(
                 bgColor = seedColor,
                 isDark = isDarkBg,
-                reason = "complex_bg:high_frequency_text_region"
+                reason = "complex_bg:high_frequency_text_region",
+                boundaryEvidence = "seed_low_grad=${"%.2f".format(seedInfo.lowGradRatio)},samples=${seedInfo.totalSampleCount}"
             )
         }
+
+        // 识别非黑/彩色轮廓边界候选统计（区分黑框、彩色描边轮廓与开口区域）
+        var coloredContourHits = 0
+        var darkContourHits = 0
+        val roiChroma = IntArray(roiSize) { rgbChroma(roiPixels[it]) }
 
         // 2. 从文本框内核心区域多点启动 4 连通 BFS，避免四角溢出误吞外部留白
         val compId = IntArray(roiSize)
@@ -151,7 +168,8 @@ object BubbleMaskDetector {
             return unsafe(
                 bgColor = seedColor,
                 isDark = isDarkBg,
-                reason = "unreliable_bubble:no_bfs_seed"
+                reason = "unreliable_bubble:no_bfs_seed",
+                boundaryEvidence = "seed_bg=#${Integer.toHexString(seedColor and 0xFFFFFF)},bfs_seeds=0"
             )
         }
 
@@ -180,6 +198,7 @@ object BubbleMaskDetector {
                 val lx = idx % roiW
                 val ly = idx / roiW
                 val currColor = roiPixels[idx]
+                val currChroma = roiChroma[idx]
                 area++
 
                 if (lx in srcLeft until srcRight && ly in srcTop until srcBottom) {
@@ -204,34 +223,23 @@ object BubbleMaskDetector {
                 }
                 if (onBorder) borderPixels++
 
-                if (lx > 0) {
-                    val nIdx = idx - 1
-                    if (compId[nIdx] == 0 && canStep(currColor, roiPixels[nIdx], seedColor)) {
+                fun tryStep(nIdx: Int) {
+                    if (compId[nIdx] != 0) return
+                    val nextColor = roiPixels[nIdx]
+                    val nextChroma = roiChroma[nIdx]
+                    if (canStepContourAware(currColor, nextColor, seedColor, currChroma, nextChroma, seedChroma)) {
                         compId[nIdx] = cid
                         queue[tail++] = nIdx
+                    } else if (isColoredContourBarrier(currColor, nextColor, currChroma, nextChroma, seedChroma)) {
+                        coloredContourHits++
+                    } else if (abs(roiLuma[idx] - roiLuma[nIdx]) >= 45) {
+                        darkContourHits++
                     }
                 }
-                if (lx + 1 < roiW) {
-                    val nIdx = idx + 1
-                    if (compId[nIdx] == 0 && canStep(currColor, roiPixels[nIdx], seedColor)) {
-                        compId[nIdx] = cid
-                        queue[tail++] = nIdx
-                    }
-                }
-                if (ly > 0) {
-                    val nIdx = idx - roiW
-                    if (compId[nIdx] == 0 && canStep(currColor, roiPixels[nIdx], seedColor)) {
-                        compId[nIdx] = cid
-                        queue[tail++] = nIdx
-                    }
-                }
-                if (ly + 1 < roiH) {
-                    val nIdx = idx + roiW
-                    if (compId[nIdx] == 0 && canStep(currColor, roiPixels[nIdx], seedColor)) {
-                        compId[nIdx] = cid
-                        queue[tail++] = nIdx
-                    }
-                }
+                if (lx > 0) tryStep(idx - 1)
+                if (lx + 1 < roiW) tryStep(idx + 1)
+                if (ly > 0) tryStep(idx - roiW)
+                if (ly + 1 < roiH) tryStep(idx + roiW)
             }
             components.add(ComponentStats(cid, area, inSourceCount, borderPixels, sidesMask))
         }
@@ -336,10 +344,14 @@ object BubbleMaskDetector {
         val bgInSourceRatio = chosen.inSourceCount.toDouble() / sourceArea.coerceAtLeast(1)
         val minBackground = if (sourceCoverage >= 0.60) 0.12 else 0.22
         if (filledTotal < 64 || sourceCoverage < 0.55 || bgInSourceRatio < minBackground) {
+            if (lineBoxes.size >= 2 && region.role != RegionRole.SFX_OR_DISPLAY) {
+                tryDetectCrossPanelSafeRegion(image, region, lineBoxes, effectiveBounds, otherRegionBoxes)?.let { return it }
+            }
             return unsafe(
                 bgColor = seedColor,
                 isDark = isDarkBg,
-                reason = "unreliable_bubble:coverage_too_low"
+                reason = "unreliable_bubble:coverage_too_low",
+                boundaryEvidence = "coverage=${"%.2f".format(sourceCoverage)},bgInSrc=${"%.2f".format(bgInSourceRatio)},coloredHits=$coloredContourHits,darkHits=$darkContourHits"
             )
         }
 
@@ -424,17 +436,27 @@ object BubbleMaskDetector {
             }
         }
 
-        // 边界泄漏 / 开口气泡 / 无边框纯色背景处理：
+        // 边界泄漏 / 开口气泡 / 无边框纯色或平滑渐变背景处理：
         // 区分“气泡外形复杂/未闭合”与“气泡内部背景复杂”：
-        // 若连通域触及 ROI 边界（如相连气泡、大图气泡或开口白底），先把评估与擦除区域收敛到当前文字簇的安全局部邻域，
-        // 仅在该局部内部安全区（排除文字遮罩与外部线稿）统计有效背景复杂度，绝不拿整张 ROI 矩形里的外部人物线稿误判！
+        // 若连通域触及 ROI 边界（如相连浅蓝框 f502_r1、彩色轮廓 f1103_r2、跨分镜对白 f88_r2 或开口白底），
+        // 先把评估与擦除区域收敛到当前文字簇的安全局部邻域，
+        // 仅在该局部内部安全区（排除文字遮罩、轮廓线、阴影与外部线稿）统计有效背景复杂度。
         val leakedSides = chosen.touchedSidesMask.countOneBits()
         val leakRatio = chosen.borderPixels.toDouble() / roiPerimeter
         var effectiveInterior = ownedInterior
         val isOpenOrLeaked = leakedSides >= 3 || leakRatio > 0.22
+        val cropNotes = ArrayList<String>(4)
+        if (activeOtherBoxes.isNotEmpty() && ownedInterior !== filledInterior) {
+            cropNotes.add("voronoi_partition")
+        }
         if (isOpenOrLeaked) {
             if (region.role == RegionRole.SFX_OR_DISPLAY) {
-                return unsafe(finalBgColor = seedColor, isDark = isDarkBg, reason = "complex_bg:sfx_boundary_leak")
+                return unsafe(
+                    finalBgColor = seedColor,
+                    isDark = isDarkBg,
+                    reason = "complex_bg:sfx_boundary_leak",
+                    boundaryEvidence = "contour=open_leaked,sides=$leakedSides,leak=${"%.2f".format(leakRatio)},coloredHits=$coloredContourHits"
+                )
             }
             val clampPadX = minOf(68, maxOf(22, (sourceBox.width * 0.60).roundToInt()))
             val clampPadY = minOf(56, maxOf(18, (sourceBox.height * 0.45).roundToInt()))
@@ -446,7 +468,16 @@ object BubbleMaskDetector {
                 gx in clampBox.left until clampBox.right && gy in clampBox.top until clampBox.bottom
             }
             effectiveInterior = keepComponentsOverlapping(clamped, roiW, roiH, srcLeft, srcTop, srcRight, srcBottom)
+            cropNotes.add("open_clamp[pad=${clampPadX}x${clampPadY}]")
         }
+
+        val contourType = when {
+            isOpenOrLeaked -> "open_or_connected"
+            coloredContourHits >= maxOf(20, darkContourHits / 2) -> "colored_contour"
+            darkContourHits >= 12 -> "dark_outline"
+            else -> "soft_boundary"
+        }
+        val baseBoundaryEvidence = "type=$contourType,sides=$leakedSides,leak=${"%.2f".format(leakRatio)},coloredHits=$coloredContourHits,darkHits=$darkContourHits"
 
         // 在统计有效背景前，先排除距离非内部边界 <= 2px 的边缘环，防止黑框抗锯齿边线与外部线稿混入背景统计
         val interiorSafeForStats = erodeDisk(effectiveInterior, roiW, roiH, 2)
@@ -621,34 +652,59 @@ object BubbleMaskDetector {
             validBgSampleCount = bgCount,
             dominantColorRatio = dominantColorRatio,
             bgLuminance = lumaMean.toFloat(),
-            bgVariance = lumaVariance.toFloat()
+            bgVariance = lumaVariance.toFloat(),
+            boundaryEvidence = "$baseBoundaryEvidence,samples=$bgCount,span=$maxChannelSpan,edge=${"%.3f".format(outerEdgeDensity)},hole=${"%.3f".format(outerHoleRatio)},var=${"%.1f".format(outerMeanLocalVar)}",
+            cropReason = cropNotes.joinToString(";")
         )
+
+        // 若多行对白整体因跨分镜黑线/边界复杂被拦，优先尝试逐行局部安全内区评估（保留分镜边线，不整块盖掉）
+        fun tryCrossPanelFallback(): BubbleAnalysis? {
+            if (lineBoxes.size < 2 || region.role == RegionRole.SFX_OR_DISPLAY) return null
+            return tryDetectCrossPanelSafeRegion(image, region, lineBoxes, effectiveBounds, otherRegionBoxes)
+        }
 
         // 高频纹理 / 网点 / 杂线检测（仅基于已剔除文字与气泡边框的有效内部背景！）
         if (bgJumpRate > 0.065) {
+            tryCrossPanelFallback()?.let { return it }
             return reject("complex_bg:high_bg_jump_rate")
         }
         if (outerCount >= 40) {
             if (outerHoleRatio > 0.12) {
+                tryCrossPanelFallback()?.let { return it }
                 return reject("complex_bg:screentone_or_artwork_holes")
             }
             if (outerJumpRate > 0.065) {
+                tryCrossPanelFallback()?.let { return it }
                 return reject("complex_bg:high_outer_jump_rate")
             }
             if (outerEdgeDensity > 0.085) {
+                tryCrossPanelFallback()?.let { return it }
                 return reject("complex_bg:high_edge_density")
             }
             if (outerMeanLaplacian > 7.5 || outerMeanLocalVar > 150.0) {
+                tryCrossPanelFallback()?.let { return it }
                 return reject("complex_bg:high_local_variance")
             }
         }
 
-        // 开口/相连/无边框纯色背景快速校验：仅要求局部有效内部背景本身高度均匀干净，不再要求整个 ROI 矩形无画作！
+        // 开口/相连/非黑轮廓背景评估：
+        // 允许局部均匀纯色（SOLID_BUBBLE）以及局部平滑可恢复渐变（LIGHT_GRADIENT，如相连浅蓝渐变框），
+        // 绝不再因为“未找到闭合黑框”直接判复杂背景；同时严格保留纹理/线稿/高频方差拦截阈值。
+        val localSolidSafe = dominantColorRatio >= 0.80f &&
+            maxChannelSpan <= 30 && lumaSpan <= 26 && lumaStdDev <= 10.5 &&
+            outerHoleRatio <= 0.07 && outerEdgeDensity <= 0.055 && outerJumpRate <= 0.055
+        val localGradientSafe = maxChannelSpan <= 95 &&
+            lumaSpan <= 85 &&
+            outerMeanLaplacian <= 6.5 &&
+            outerMeanLocalVar <= 110.0 &&
+            outerJumpRate <= 0.055 &&
+            bgJumpRate <= 0.055 &&
+            outerEdgeDensity <= 0.075 &&
+            outerHoleRatio <= 0.08
+
         if (isOpenOrLeaked) {
-            val localSolidSafe = dominantColorRatio >= 0.80f &&
-                maxChannelSpan <= 30 && lumaSpan <= 26 && lumaStdDev <= 10.5 &&
-                outerHoleRatio <= 0.07 && outerEdgeDensity <= 0.055 && outerJumpRate <= 0.055
-            if (!localSolidSafe) {
+            if (!localSolidSafe && !localGradientSafe) {
+                tryCrossPanelFallback()?.let { return it }
                 return reject("complex_bg:unframed_boundary_leak")
             }
         } else if (leakedSides == 2 && leakRatio > 0.12) {
@@ -656,22 +712,23 @@ object BubbleMaskDetector {
                 return reject("complex_bg:sfx_partial_leak")
             }
             if (outerHoleRatio > 0.08 || outerJumpRate > 0.05 || outerEdgeDensity > 0.06) {
+                tryCrossPanelFallback()?.let { return it }
                 return reject("complex_bg:partial_leak_textured")
             }
         }
 
-        // 纯色背景快速路径（纯白、浅灰、深色底与其他均匀纯色背景）vs 轻渐变背景
-        val isSolid = isOpenOrLeaked ||
-            (maxChannelSpan <= 18 && lumaSpan <= 16 && lumaStdDev <= 6.5 && dominantColorRatio >= 0.88f)
-        val isLightGradient = !isSolid &&
-            !isOpenOrLeaked &&
-            maxChannelSpan <= 95 &&
-            lumaSpan <= 85 &&
-            outerMeanLaplacian <= 6.5 &&
-            outerMeanLocalVar <= 110.0 &&
-            outerJumpRate <= 0.055 &&
-            bgJumpRate <= 0.055 &&
-            outerEdgeDensity <= 0.075
+        // 纯色背景快速路径 vs 轻/彩色渐变路径（含开口/相连平滑渐变区域！）
+        // 开口/相连区域若局部色差 > 18，同样走 LIGHT_GRADIENT 四向边界平滑插值，避免单色块阶跃。
+        val strictUniformSolid = maxChannelSpan <= 18 &&
+            lumaSpan <= 16 &&
+            lumaStdDev <= 6.5 &&
+            dominantColorRatio >= 0.88f
+        val isSolid = if (isOpenOrLeaked) {
+            localSolidSafe && strictUniformSolid
+        } else {
+            strictUniformSolid
+        }
+        val isLightGradient = !isSolid && (localGradientSafe || (isOpenOrLeaked && localSolidSafe))
 
         if (region.role == RegionRole.SFX_OR_DISPLAY) {
             val closedSolid = isSolid &&
@@ -726,6 +783,29 @@ object BubbleMaskDetector {
         if (erodedMask == null || erodedMask.width < 12 || erodedMask.height < 12 || erodedMask.activePixelCount() < 64) {
             return reject("unreliable_bubble:eroded_mask_too_small")
         }
+        cropNotes.add("erode=${erodeRadius}px")
+        if (erodedMask.bounds.bottom < sourceBox.bottom) {
+            cropNotes.add("mask_bottom_clamped(${erodedMask.bounds.bottom}<${sourceBox.bottom},diff=${sourceBox.bottom - erodedMask.bounds.bottom})")
+        }
+        if (erodedMask.bounds.top > sourceBox.top) {
+            cropNotes.add("mask_top_clamped(${erodedMask.bounds.top}>${sourceBox.top},diff=${erodedMask.bounds.top - sourceBox.top})")
+        }
+
+        // 若多行对白中存在未覆盖的行（例如跨分镜黑线将气泡切开），补充逐行局部安全检测以保护分镜线
+        if (lineBoxes.size >= 2 && region.role != RegionRole.SFX_OR_DISPLAY) {
+            val hasUncoveredLine = lineBoxes.any { lb ->
+                lineMaskOverlapRatio(erodedMask, lb) < 0.35
+            }
+            if (hasUncoveredLine) {
+                tryDetectCrossPanelSafeRegion(image, region, lineBoxes, effectiveBounds, otherRegionBoxes)?.let { return it }
+            }
+        }
+
+        val okReason = when {
+            isOpenOrLeaked && isSolid -> "ok:solid_open_or_connected"
+            isOpenOrLeaked && isLightGradient -> "ok:light_gradient_open_or_connected"
+            else -> "ok:${backgroundKind.name.lowercase()}"
+        }
 
         return BubbleAnalysis(
             kind = backgroundKind,
@@ -741,12 +821,123 @@ object BubbleMaskDetector {
                 )
             } else finalBgColor,
             isDarkBackground = finalIsDark,
-            reason = if (isOpenOrLeaked) "ok:solid_open_or_connected" else "ok:${backgroundKind.name.lowercase()}",
+            reason = okReason,
             validBgSampleCount = bgCount,
             dominantColorRatio = dominantColorRatio,
             bgLuminance = lumaMean.toFloat(),
-            bgVariance = lumaVariance.toFloat()
+            bgVariance = lumaVariance.toFloat(),
+            boundaryEvidence = "$baseBoundaryEvidence,samples=$bgCount,span=$maxChannelSpan,box=[${erodedMask.bounds.left},${erodedMask.bounds.top}-${erodedMask.bounds.right},${erodedMask.bounds.bottom}]",
+            cropReason = cropNotes.joinToString(";")
         )
+    }
+
+    /**
+     * 跨分镜对白逐行安全检测（f88_r2 等跨分镜边线场景）：
+     * 对每行独立在紧致局部 ROI 内做背景安全性与轮廓边界检测，
+     * 严格排除分镜边线像素（留出 >= 2px 腐蚀安全间距），绝不擦除分镜线或将整块外接矩形盖白。
+     * 若任意关键行本身背景复杂/不可靠，则返回 null，交由调用方保留原文。
+     */
+    private fun tryDetectCrossPanelSafeRegion(
+        image: ArgbImage,
+        region: TextRegion,
+        lineBoxes: List<PixelBox>,
+        effectiveBounds: PixelBox,
+        otherRegionBoxes: List<PixelBox>
+    ): BubbleAnalysis? {
+        if (lineBoxes.size < 2) return null
+        val subResults = ArrayList<BubbleAnalysis>(lineBoxes.size)
+        for ((idx, lb) in lineBoxes.withIndex()) {
+            val otherLines = lineBoxes.filterIndexed { i, _ -> i != idx }
+            val subRegion = region.copy(
+                sourceBoundsInFrame = lb,
+                sourceLineBoxesInFrame = listOf(lb)
+            )
+            // 使用更紧致的局部 ROI，避免跨过分镜线吞入相邻分镜的背景纹理
+            val sub = detectSingleLineLocal(image, subRegion, effectiveBounds, otherRegionBoxes + otherLines)
+            if (sub == null || sub.kind == BackgroundKind.COMPLEX_OR_UNSAFE || sub.erodedMask == null || sub.interiorMask == null) {
+                return null
+            }
+            subResults.add(sub)
+        }
+        val unionBounds = subResults.mapNotNull { it.interiorMask?.bounds }.reduceOrNull(PixelBox::union) ?: return null
+        val erodedUnionBounds = subResults.mapNotNull { it.erodedMask?.bounds }.reduceOrNull(PixelBox::union) ?: return null
+        val mergedInterior = mergeMasksUnion(subResults.mapNotNull { it.interiorMask }, unionBounds) ?: return null
+        val mergedEroded = mergeMasksUnion(subResults.mapNotNull { it.erodedMask }, erodedUnionBounds) ?: return null
+        if (mergedEroded.activePixelCount() < 64) return null
+
+        val allSolid = subResults.all { it.kind == BackgroundKind.SOLID_BUBBLE }
+        val kind = if (allSolid) BackgroundKind.SOLID_BUBBLE else BackgroundKind.LIGHT_GRADIENT
+        val totalSamples = subResults.sumOf { it.validBgSampleCount }
+        val minDominant = subResults.minOf { it.dominantColorRatio }
+        val avgLum = subResults.map { it.bgLuminance }.average().toFloat()
+        val maxVar = subResults.maxOf { it.bgVariance }
+        val primaryBg = subResults.first().bgColor
+        return BubbleAnalysis(
+            kind = kind,
+            bubbleBounds = mergedInterior.bounds,
+            interiorMask = mergedInterior,
+            erodedMask = mergedEroded,
+            bgColor = primaryBg,
+            isDarkBackground = subResults.first().isDarkBackground,
+            reason = if (allSolid) "ok:cross_panel_solid_safe" else "ok:cross_panel_gradient_safe",
+            validBgSampleCount = totalSamples,
+            dominantColorRatio = minDominant,
+            bgLuminance = avgLum,
+            bgVariance = maxVar,
+            boundaryEvidence = "type=cross_panel_safe,lines=${subResults.size},panel_divider_preserved=true,samples=$totalSamples",
+            cropReason = "cross_panel_per_line_erode",
+            crossPanelGrouped = true
+        )
+    }
+
+    private fun detectSingleLineLocal(
+        image: ArgbImage,
+        singleLineRegion: TextRegion,
+        effectiveBounds: PixelBox,
+        otherBoxes: List<PixelBox>
+    ): BubbleAnalysis? {
+        val lb = singleLineRegion.sourceBoundsInFrame.intersect(effectiveBounds) ?: return null
+        if (lb.width < 4 || lb.height < 4) return null
+        val padX = maxOf(14, (lb.width * 0.25f).roundToInt()).coerceAtMost(40)
+        val padY = maxOf(10, (lb.height * 0.35f).roundToInt()).coerceAtMost(24)
+        val tightBounds = lb.expand(padX, padY).intersect(effectiveBounds) ?: return null
+        return detect(image, singleLineRegion, tightBounds, otherBoxes)
+    }
+
+    private fun lineMaskOverlapRatio(mask: Mask2D, lineBox: PixelBox): Double {
+        val clipped = lineBox.intersect(mask.bounds) ?: return 0.0
+        var inside = 0
+        val total = (lineBox.width * lineBox.height).coerceAtLeast(1)
+        for (y in clipped.top until clipped.bottom) {
+            for (x in clipped.left until clipped.right) {
+                if (mask.isInside(x, y)) inside++
+            }
+        }
+        return inside.toDouble() / total
+    }
+
+    private fun mergeMasksUnion(masks: List<Mask2D>, bounds: PixelBox): Mask2D? {
+        if (masks.isEmpty() || bounds.width <= 0 || bounds.height <= 0) return null
+        val alpha = ByteArray(bounds.width * bounds.height)
+        for (m in masks) {
+            for (ly in 0 until m.height) {
+                val gy = m.originY + ly
+                if (gy !in bounds.top until bounds.bottom) continue
+                val dstRow = (gy - bounds.top) * bounds.width
+                val srcRow = ly * m.width
+                for (lx in 0 until m.width) {
+                    val gx = m.originX + lx
+                    if (gx !in bounds.left until bounds.right) continue
+                    val a = m.alpha[srcRow + lx].toInt() and 0xFF
+                    if (a > 0) {
+                        val dstIdx = dstRow + (gx - bounds.left)
+                        val prev = alpha[dstIdx].toInt() and 0xFF
+                        if (a > prev) alpha[dstIdx] = a.toByte()
+                    }
+                }
+            }
+        }
+        return Mask2D(bounds.left, bounds.top, bounds.width, bounds.height, alpha)
     }
 
     private fun squaredDistanceToBox(x: Int, y: Int, box: PixelBox): Int {
@@ -771,7 +962,9 @@ object BubbleMaskDetector {
         validBgSampleCount: Int = 0,
         dominantColorRatio: Float = 0f,
         bgLuminance: Float = 0f,
-        bgVariance: Float = 0f
+        bgVariance: Float = 0f,
+        boundaryEvidence: String = "",
+        cropReason: String = ""
     ): BubbleAnalysis = BubbleAnalysis(
         kind = BackgroundKind.COMPLEX_OR_UNSAFE,
         bubbleBounds = null,
@@ -783,7 +976,9 @@ object BubbleMaskDetector {
         validBgSampleCount = validBgSampleCount,
         dominantColorRatio = dominantColorRatio,
         bgLuminance = bgLuminance,
-        bgVariance = bgVariance
+        bgVariance = bgVariance,
+        boundaryEvidence = boundaryEvidence,
+        cropReason = cropReason
     )
 
     private data class ComponentStats(
@@ -1017,11 +1212,45 @@ object BubbleMaskDetector {
         return result.toIntArray()
     }
 
-    private fun canStep(currColor: Int, nextColor: Int, seedColor: Int): Boolean =
-        maxChannelDiff(currColor, nextColor) <= STEP_MAX_CHANNEL_TOL &&
+    private fun canStepContourAware(
+        currColor: Int,
+        nextColor: Int,
+        seedColor: Int,
+        currChroma: Int,
+        nextChroma: Int,
+        seedChroma: Int
+    ): Boolean {
+        if (isColoredContourBarrier(currColor, nextColor, currChroma, nextChroma, seedChroma)) {
+            return false
+        }
+        val stepMax = maxChannelDiff(currColor, nextColor)
+        val stepDistSq = rgbDistSq(currColor, nextColor)
+        // 平滑渐变通道：单步变化很小时允许在较宽全局色域内连续漫水，停在彩色或深色轮廓线处
+        if (stepMax <= SMOOTH_STEP_MAX_CHANNEL_TOL && stepDistSq <= SMOOTH_STEP_RGB_DIST_SQ) {
+            return maxChannelDiff(seedColor, nextColor) <= GLOBAL_SMOOTH_MAX_CHANNEL_TOL &&
+                rgbL1(seedColor, nextColor) <= GLOBAL_SMOOTH_RGB_L1_TOL
+        }
+        return stepMax <= STEP_MAX_CHANNEL_TOL &&
             rgbL1(currColor, nextColor) <= STEP_RGB_L1_TOL &&
             maxChannelDiff(seedColor, nextColor) <= GLOBAL_MAX_CHANNEL_TOL &&
             rgbL1(seedColor, nextColor) <= GLOBAL_RGB_L1_TOL
+    }
+
+    private fun isColoredContourBarrier(
+        currColor: Int,
+        nextColor: Int,
+        currChroma: Int,
+        nextChroma: Int,
+        seedChroma: Int
+    ): Boolean {
+        val stepMax = maxChannelDiff(currColor, nextColor)
+        if (stepMax < 10) return false
+        val stepDistSq = rgbDistSq(currColor, nextColor)
+        if (stepMax >= 18 && stepDistSq >= CONTOUR_EDGE_RGB_DIST_SQ) return true
+        if (abs(nextChroma - currChroma) >= CONTOUR_CHROMA_JUMP && stepMax >= 10) return true
+        if (nextChroma - seedChroma >= CONTOUR_SEED_CHROMA_DELTA && stepMax >= 12) return true
+        return false
+    }
 
     private data class RoiCleanStats(val cleanRatio: Double, val edgeDensity: Double)
 
@@ -1232,6 +1461,20 @@ internal fun rgbL1(c1: Int, c2: Int): Int =
     abs(argbRed(c1) - argbRed(c2)) +
         abs(argbGreen(c1) - argbGreen(c2)) +
         abs(argbBlue(c1) - argbBlue(c2))
+
+internal fun rgbDistSq(c1: Int, c2: Int): Int {
+    val dr = argbRed(c1) - argbRed(c2)
+    val dg = argbGreen(c1) - argbGreen(c2)
+    val db = argbBlue(c1) - argbBlue(c2)
+    return dr * dr + dg * dg + db * db
+}
+
+internal fun rgbChroma(argb: Int): Int {
+    val r = argbRed(argb)
+    val g = argbGreen(argb)
+    val b = argbBlue(argb)
+    return maxOf(r, g, b) - minOf(r, g, b)
+}
 
 internal fun relativeLuminance(r: Int, g: Int, b: Int): Double {
     fun linear(channel: Int): Double {

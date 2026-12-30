@@ -32,6 +32,7 @@ import com.screentrans.app.model.PixelBox
 import com.screentrans.app.model.Point2i
 import com.screentrans.app.model.RegionStatus
 import com.screentrans.app.model.TranslatedOverlayBlock
+import com.screentrans.app.translator.TranslationContentFilter
 import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.hypot
@@ -49,7 +50,10 @@ class TranslationOverlayView(
     private val onToggleDisplayMode: ((DisplayMode) -> Unit)? = null,
     private val onToggleDebug: ((Boolean) -> Unit)? = null,
     private val onCycleDebugStage: (() -> Unit)? = null,
-    private val diagnosticsSummaryProvider: (() -> String)? = null
+    private val diagnosticsSummaryProvider: (() -> String)? = null,
+    private val onOpenFullTextReader: ((FullTextReaderSnapshot) -> Unit)? = null,
+    private val rawOcrSummaryProvider: (() -> String)? = null,
+    private val versionProvider: (() -> Pair<Long, Long>)? = null
 ) : FrameLayout(context) {
 
     private data class LegacyContent(
@@ -84,6 +88,7 @@ class TranslationOverlayView(
 
     private var debugControlPinned = false
     private var debugPinnedFrameId = -1L
+    private var debugOpaqueControlBitmap: Bitmap? = null
 
     private val patchPaint = Paint().apply {
         alpha = 255
@@ -666,15 +671,19 @@ class TranslationOverlayView(
             DebugPreviewStage.ERASE_ONLY, DebugPreviewStage.FINAL_TYPESET -> activePatches
         }
         drawBitmapLayer(canvas, layer)
+        if (stage == DebugPreviewStage.ERASE_ONLY) {
+            drawDebugOpaqueControlPatch(canvas)
+        }
         if (stage != DebugPreviewStage.FINAL_TYPESET) return
 
-        // 上层：气泡内直接排版中文（零卡片框、零阴影）
+        // 上层：气泡内直接排版中文（零卡片框、零阴影；高方差底色自动启用轻量反色描边）
         inPlaceTextPaint.clearShadowLayer()
         inPlaceTextPaint.textAlign = Paint.Align.LEFT
         for (item in frame.items) {
             if (item.region.status != RegionStatus.TYPESET_READY || item.lines.isEmpty()) continue
             inPlaceTextPaint.textSize = item.fontSizePx
-            inPlaceTextPaint.color = item.textColor
+            val strokeColor = item.textStrokeColor
+            val strokeWidth = item.textStrokeWidthPx
             val clipBox = item.screenBubbleBounds?.takeUnless { it.isEmpty }
             if (clipBox != null) {
                 canvas.save()
@@ -686,12 +695,38 @@ class TranslationOverlayView(
                 )
             }
             for (line in item.lines) {
+                if (strokeColor != null && strokeWidth > 0f) {
+                    inPlaceTextPaint.style = Paint.Style.STROKE
+                    inPlaceTextPaint.strokeWidth = strokeWidth
+                    inPlaceTextPaint.strokeJoin = Paint.Join.ROUND
+                    inPlaceTextPaint.color = strokeColor
+                    canvas.drawText(line.text, line.xInScreen, line.baselineYInScreen, inPlaceTextPaint)
+                }
+                inPlaceTextPaint.style = Paint.Style.FILL
+                inPlaceTextPaint.color = item.textColor
                 canvas.drawText(line.text, line.xInScreen, line.baselineYInScreen, inPlaceTextPaint)
             }
             if (clipBox != null) {
                 canvas.restore()
             }
         }
+    }
+
+    /**
+     * 调试「仅擦字」对照用：通过与补丁完全相同的 drawBitmap(..., patchPaint) 渲染管线在左上安全角绘制一小块
+     * 100% 不透明对照块（0xFFFF00FF），用于真机独立核验窗口/View/合成器本身是否存在全局 Alpha 透底。
+     */
+    private fun drawDebugOpaqueControlPatch(canvas: Canvas) {
+        val control = debugOpaqueControlBitmap?.takeUnless { it.isRecycled } ?: run {
+            Bitmap.createBitmap(intArrayOf(0xFFFF00FF.toInt(), 0xFFFF00FF.toInt(), 0xFFFF00FF.toInt(), 0xFFFF00FF.toInt()), 2, 2, Bitmap.Config.ARGB_8888)
+                .also { debugOpaqueControlBitmap = it }
+        }
+        val safe = safeScreenBounds(fullScreenBounds())
+        val size = dp(14)
+        val left = safe.left + dp(8)
+        val top = safe.top + dp(8)
+        patchDstRect.set(left, top, left + size, top + size)
+        canvas.drawBitmap(control, null, patchDstRect, patchPaint)
     }
 
     private fun drawCompatCards(canvas: Canvas) {
@@ -939,6 +974,7 @@ class TranslationOverlayView(
         RegionStatus.FALLBACK_COMPLEX_BG -> "BG"
         RegionStatus.FALLBACK_TEXT_OVERFLOW -> "OVF"
         RegionStatus.FALLBACK_TRANSLATION_FAILED -> "ERR"
+        RegionStatus.FILTERED_NON_BODY -> "FLT"
     }
 
     private fun needsCompatLayout(): Boolean {
@@ -1068,8 +1104,18 @@ class TranslationOverlayView(
     }
 
     private fun openReader() {
+        if (!hasRenderableContent()) return
+        val externalOpener = onOpenFullTextReader
+        if (externalOpener != null) {
+            val snapshot = buildFullTextReaderSnapshot() ?: return
+            visibility = GONE
+            toolbarWindow.visibility = GONE
+            onOccupiedScreenBoxesChanged?.invoke()
+            externalOpener(snapshot)
+            return
+        }
         val wm = windowManager ?: return
-        if (!hasRenderableContent() || readerAttached) return
+        if (readerAttached) return
         populateReaderCards()
         applyReaderSafePadding()
         val readerParams = WindowManager.LayoutParams(
@@ -1092,6 +1138,104 @@ class TranslationOverlayView(
         toolbarWindow.visibility = GONE
         readerScroll.scrollTo(0, 0)
         onOccupiedScreenBoxesChanged?.invoke()
+    }
+
+    fun buildFullTextReaderSnapshot(): FullTextReaderSnapshot? {
+        val (contentVersion, geometryVersion) = versionProvider?.invoke() ?: (0L to 0L)
+        val timing = diagnosticsSummaryProvider?.invoke().orEmpty()
+        val frame = currentFrame
+        if (frame != null) {
+            val engineName = frame.engineLabel.ifBlank { "屏幕译文" }
+            val pageStats = buildPageStatsHeader(frame, engineName)
+            val cards = frame.items.map { item ->
+                val region = item.region
+                FullTextReaderCard(
+                    badgeText = buildString {
+                        append("${region.regionId} · ${region.status.label}")
+                        if (region.status != RegionStatus.FILTERED_NON_BODY) {
+                            if (region.translationFromCache) {
+                                append(" · 命中缓存")
+                            } else if (region.translatedText.isNotBlank()) {
+                                append(" · 实时翻译")
+                            }
+                        }
+                        if (region.reOcrAttempted) {
+                            append(if (region.reOcrImproved) " · 二次 OCR 已改善" else " · 二次 OCR 未改善")
+                        }
+                    },
+                    badgeBgColor = statusBadgeBgColor(region.status),
+                    badgeTextColor = statusBadgeTextColor(region.status),
+                    rawOcrText = region.rawOcrText,
+                    mergedSourceText = region.mergedSourceText,
+                    translatedText = if (region.status == RegionStatus.FILTERED_NON_BODY) {
+                        "（已过滤非正文，未发送翻译）"
+                    } else {
+                        region.translatedText
+                    },
+                    engineLabel = engineName,
+                    fallbackReason = region.fallbackReason,
+                    diagnosticsDetail = formatRegionDiagnostics(item),
+                    columns = region.columnTextsInOrder,
+                    sentToTranslatorText = region.sentToTranslatorText,
+                    rawTranslatedText = region.rawTranslatedText,
+                    fromCache = if (region.status == RegionStatus.FILTERED_NON_BODY) null else region.translationFromCache
+                )
+            }
+            return FullTextReaderSnapshot(
+                contentVersion = contentVersion,
+                geometryVersion = geometryVersion,
+                frameId = frame.frameId,
+                engineLabel = engineName,
+                pageStatsHeader = pageStats,
+                timingSummary = timing,
+                cards = cards
+            )
+        }
+        val legacy = legacyContent ?: return null
+        val engineName = legacy.engineLabel.ifBlank { "屏幕译文" }
+        val cards = legacy.blocks.mapIndexed { index, block ->
+            FullTextReaderCard(
+                badgeText = "#${index + 1} · 兼容悬浮卡片",
+                badgeBgColor = 0xFF1E3A5F.toInt(),
+                badgeTextColor = 0xFFBFDBFE.toInt(),
+                rawOcrText = block.originalText,
+                mergedSourceText = block.originalText,
+                translatedText = block.translatedText,
+                engineLabel = engineName
+            )
+        }
+        return FullTextReaderSnapshot(
+            contentVersion = contentVersion,
+            geometryVersion = geometryVersion,
+            frameId = 0L,
+            engineLabel = engineName,
+            pageStatsHeader = "本次实际引擎：$engineName · 共 ${legacy.blocks.size} 处区域",
+            timingSummary = timing,
+            cards = cards
+        )
+    }
+
+    private fun buildPageStatsHeader(frame: InPlaceRenderFrame, engineName: String): String {
+        val totalCandidates = frame.items.size
+        val recognizedCount = frame.items.count { it.region.mergedSourceText.isNotBlank() || it.region.rawOcrText.isNotBlank() }
+        val filteredCount = frame.items.count { it.region.status == RegionStatus.FILTERED_NON_BODY }
+        val translatedCount = TranslationContentFilter.countTranslatedSuccess(frame.items.map { it.region })
+        val typesetCount = frame.items.count { it.region.status == RegionStatus.TYPESET_READY }
+        val keptOriginalCount = (totalCandidates - filteredCount - typesetCount).coerceAtLeast(0)
+        val bgProtectedCount = frame.items.count { it.region.status == RegionStatus.FALLBACK_COMPLEX_BG }
+        val unreliableCount = frame.items.count { it.region.status == RegionStatus.FALLBACK_UNRELIABLE_BUBBLE }
+        val unreliableTextCount = frame.items.count { it.region.status == RegionStatus.FALLBACK_UNRELIABLE_TEXT }
+        val overflowCount = frame.items.count { it.region.status == RegionStatus.FALLBACK_TEXT_OVERFLOW }
+        val failedCount = frame.items.count { it.region.status == RegionStatus.FALLBACK_TRANSLATION_FAILED }
+        val rawSummary = rawOcrSummaryProvider?.invoke()?.takeIf { it.isNotBlank() }
+        return buildString {
+            append("本次实际引擎：$engineName\n")
+            append("全页统计：检测候选 $totalCandidates · OCR 有结果 $recognizedCount · 过滤未送译 $filteredCount · 已翻译 $translatedCount · 已提交嵌字 $typesetCount · 保留原文 $keptOriginalCount\n")
+            append("保留细分：背景保护 $bgProtectedCount · 边界不可靠 $unreliableCount · 文本质量 $unreliableTextCount · 空间不足 $overflowCount · 翻译失败 $failedCount")
+            if (rawSummary != null) {
+                append("\n$rawSummary")
+            }
+        }
     }
 
     private fun closeReader() {
@@ -1125,20 +1269,7 @@ class TranslationOverlayView(
         val frame = currentFrame
         if (frame != null) {
             val engineName = frame.engineLabel.ifBlank { "屏幕译文" }
-            val totalRegions = frame.items.size
-            val recognizedCount = frame.items.count { it.region.mergedSourceText.isNotBlank() || it.region.rawOcrText.isNotBlank() }
-            val translatedCount = frame.items.count { it.region.translatedText.isNotBlank() }
-            val typesetCount = frame.items.count { it.region.status == RegionStatus.TYPESET_READY }
-            val fallbackTotal = totalRegions - typesetCount
-            val bgProtectedCount = frame.items.count { it.region.status == RegionStatus.FALLBACK_COMPLEX_BG }
-            val unreliableCount = frame.items.count { it.region.status == RegionStatus.FALLBACK_UNRELIABLE_BUBBLE }
-            val unreliableTextCount = frame.items.count { it.region.status == RegionStatus.FALLBACK_UNRELIABLE_TEXT }
-            val overflowCount = frame.items.count { it.region.status == RegionStatus.FALLBACK_TEXT_OVERFLOW }
-            val failedCount = frame.items.count { it.region.status == RegionStatus.FALLBACK_TRANSLATION_FAILED }
-
-            val pageStats = "本次实际引擎：$engineName\n" +
-                "全页统计：检测 $totalRegions · 识别 $recognizedCount · 翻译 $translatedCount · 已提交嵌字 $typesetCount · 保留原文 $fallbackTotal\n" +
-                "保留细分：背景保护 $bgProtectedCount · 边界不可靠 $unreliableCount · 文本质量 $unreliableTextCount · 空间不足 $overflowCount · 翻译失败 $failedCount"
+            val pageStats = buildPageStatsHeader(frame, engineName)
             readerMetaHeader.text = readerHeader(pageStats)
             frame.items.forEach { item ->
                 val region = item.region
@@ -1228,6 +1359,24 @@ class TranslationOverlayView(
             append("字形遮罩：$glyphText · 可排版区：$typesetArea\n")
             append("字号：$fontText\n")
             append("结果说明：${d?.outcomeDetail?.ifBlank { r.status.label } ?: r.status.label}")
+            d?.filterCategory?.takeIf { it.isNotBlank() }?.let {
+                append("\n过滤分类：$it")
+            }
+            d?.boundaryEvidence?.takeIf { it.isNotBlank() }?.let {
+                append("\n边界证据：$it")
+            }
+            d?.cropReason?.takeIf { it.isNotBlank() }?.let {
+                append("\n裁剪原因：$it")
+            }
+            if (d != null && d.perLineAvailableWidthsPx.isNotEmpty()) {
+                append("\n逐行可用宽(px)：${d.perLineAvailableWidthsPx.joinToString(",")}")
+            }
+            if (d != null && d.rawRecognizerLineCount > 0) {
+                append("\n原始识别行数：${d.rawRecognizerLineCount}")
+            }
+            d?.mergeDecisionNote?.takeIf { it.isNotBlank() }?.let {
+                append("\n分组判定：$it")
+            }
             val inkRatio = d?.unrecognizedInkRatio?.takeIf { it > 0f } ?: r.unrecognizedInkRatio
             if (inkRatio > 0f) {
                 append(String.format(Locale.US, "\n未识墨迹占比：%.1f%%", inkRatio * 100f))
@@ -1326,6 +1475,7 @@ class TranslationOverlayView(
     private fun statusBadgeBgColor(status: RegionStatus): Int = when (status) {
         RegionStatus.TYPESET_READY -> 0xFF064E3B.toInt()
         RegionStatus.FALLBACK_TRANSLATION_FAILED -> 0xFF7F1D1D.toInt()
+        RegionStatus.FILTERED_NON_BODY -> 0xFF334155.toInt()
         RegionStatus.FALLBACK_UNRELIABLE_BUBBLE,
         RegionStatus.FALLBACK_UNRELIABLE_TEXT,
         RegionStatus.FALLBACK_COMPLEX_BG,
@@ -1335,6 +1485,7 @@ class TranslationOverlayView(
     private fun statusBadgeTextColor(status: RegionStatus): Int = when (status) {
         RegionStatus.TYPESET_READY -> 0xFFA7F3D0.toInt()
         RegionStatus.FALLBACK_TRANSLATION_FAILED -> 0xFFFECACA.toInt()
+        RegionStatus.FILTERED_NON_BODY -> 0xFFCBD5E1.toInt()
         RegionStatus.FALLBACK_UNRELIABLE_BUBBLE,
         RegionStatus.FALLBACK_UNRELIABLE_TEXT,
         RegionStatus.FALLBACK_COMPLEX_BG,

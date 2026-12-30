@@ -23,6 +23,8 @@ import com.screentrans.app.model.OcrScript
 import com.screentrans.app.model.OcrTextBlock
 import com.screentrans.app.model.PixelBox
 import com.screentrans.app.model.Point2i
+import com.screentrans.app.model.RegionDiagnostics
+import com.screentrans.app.model.RegionRole
 import com.screentrans.app.model.TextRegion
 import com.screentrans.app.model.boxToPolygon
 import java.lang.Character.UnicodeScript
@@ -39,6 +41,25 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 
 class MlKitOcrEngine : OcrEngine {
+    /**
+     * 最近一帧的原始识别器统计快照（在任何过滤、去重、分组之前采集），
+     * 便于区分「识别器本身未输出」与「下游过滤/去重丢弃」。
+     */
+    data class LastOcrFrameStats(
+        val frameId: Long,
+        val script: OcrScript,
+        val rawBlockCount: Int,
+        val rawLineCount: Int,
+        val rawPreview: String,
+        val koreanSfxCandidates: Int = 0,
+        val koreanSfxRecovered: Int = 0,
+        val note: String = ""
+    )
+
+    @Volatile
+    var lastFrameStats: LastOcrFrameStats? = null
+        private set
+
     companion object {
         private const val MAX_REOCR_REGIONS = 5
         private const val REOCR_PADDING_PX = 10
@@ -51,6 +72,36 @@ class MlKitOcrEngine : OcrEngine {
         private const val REOCR_MAX_SIDE_PX = 1020
         private const val REOCR_MAX_SCALED_SIDE_PX = 1440
         private const val REOCR_BORDER_PAD_PX = 16
+
+        /**
+         * 判断英语/日文结尾是否存在疑似装饰符号（如 ♡）被误识为孤立 9/6 的信号，
+         * 供有界局部复识优先选中；不会匹配 "Room 9"、"at 9"、"3.9"、"02" 等正常数字。
+         */
+        internal fun hasTrailingAsciiPunctConfusion(text: String): Boolean {
+            if (text.length < 2) return false
+            val hasJapaneseKana = text.codePoints().anyMatch {
+                val s = UnicodeScript.of(it)
+                s == UnicodeScript.HIRAGANA || s == UnicodeScript.KATAKANA
+            }
+            if (hasJapaneseKana) {
+                val tail = text.takeLast(2)
+                return (tail.last() in '0'..'9') ||
+                    (tail.last() == '.' && tail.first() in '0'..'9') ||
+                    (tail.last() == '!' || tail.last() == '?' || tail.last() == '9')
+            }
+            val last = text.last()
+            if (last == '9' || last == '6') {
+                val before = text.dropLast(1)
+                val followsEllipsis = before.endsWith("…") || before.endsWith("..")
+                if (followsEllipsis) {
+                    val prefix = before.trimEnd('.', '…')
+                    if (prefix.isNotEmpty() && !prefix.last().isDigit() && !prefix.last().isWhitespace()) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
 
         internal fun computeSafeClusterCrop(
             region: TextRegion,
@@ -166,44 +217,97 @@ class MlKitOcrEngine : OcrEngine {
             val visionText = process(image, script).awaitText()
             ensureActive()
 
-            val extractedBlocks = extractStructuredBlocks(visionText, script).toMutableList()
-            if (extractedBlocks.isEmpty()) return@withReadablePixels emptyList()
-
-            val lineReOcrCount = refineSmallOrLowConfidenceLines(image, extractedBlocks, script)
-            ensureActive()
+            // 在任何过滤、去重、分组之前采集原始识别器输出统计
+            val rawBlockCount = visionText.textBlocks.size
+            val rawLineCount = visionText.textBlocks.sumOf { it.lines.size.coerceAtLeast(1) }
+            val rawPreview = visionText.textBlocks.take(6).joinToString(" | ") {
+                it.text.replace('\n', ' ').trim().take(40)
+            }
 
             val argbImage = ArgbImage.fromAndroidBitmap(image)
-            val initialGrouped = TextBlockMerger.groupStructuredBlocks(
-                blocks = extractedBlocks,
-                frameId = meta.frameId,
-                screenWidth = image.width,
-                screenHeight = image.height,
-                script = script,
-                image = argbImage
-            )
+            val extractedBlocks = extractStructuredBlocks(visionText, script).toMutableList()
+            val lineReOcrCount = if (extractedBlocks.isNotEmpty()) {
+                refineSmallOrLowConfidenceLines(image, extractedBlocks, script)
+            } else {
+                0
+            }
+            ensureActive()
+
+            val initialGrouped = if (extractedBlocks.isNotEmpty()) {
+                TextBlockMerger.groupStructuredBlocks(
+                    blocks = extractedBlocks,
+                    frameId = meta.frameId,
+                    screenWidth = image.width,
+                    screenHeight = image.height,
+                    script = script,
+                    image = argbImage,
+                    rawRecognizerLineCount = rawLineCount
+                )
+            } else {
+                emptyList()
+            }
+
             val remainingBudget = (MAX_REOCR_REGIONS - lineReOcrCount).coerceAtLeast(0)
-            val grouped = if (initialGrouped.isNotEmpty()) {
+            val refinedGrouped = if (initialGrouped.isNotEmpty()) {
                 refineSuspectClusters(
                     image = image,
                     argbImage = argbImage,
                     regions = initialGrouped,
                     meta = meta,
                     script = script,
-                    budget = remainingBudget
+                    budget = remainingBudget,
+                    rawLineCount = rawLineCount
                 )
             } else {
                 initialGrouped
             }
 
-            grouped.map { region ->
+            // 韩语（含英文）模式下，仅对少量未被覆盖的「高饱和彩色前景 + 白描边」疑似效果字候选做局部色度分离与倾斜校正复识
+            var koreanSfxCandidates = 0
+            var koreanSfxRecovered = 0
+            val combined = if (script == OcrScript.KOREAN) {
+                val (sfxRegions, candCount) = recoverKoreanSfxRegions(
+                    argbImage = argbImage,
+                    existingRegions = refinedGrouped,
+                    meta = meta,
+                    rawLineCount = rawLineCount
+                )
+                koreanSfxCandidates = candCount
+                koreanSfxRecovered = sfxRegions.size
+                if (sfxRegions.isEmpty()) refinedGrouped else refinedGrouped + sfxRegions
+            } else {
+                refinedGrouped
+            }
+
+            lastFrameStats = LastOcrFrameStats(
+                frameId = meta.frameId,
+                script = script,
+                rawBlockCount = rawBlockCount,
+                rawLineCount = rawLineCount,
+                rawPreview = rawPreview,
+                koreanSfxCandidates = koreanSfxCandidates,
+                koreanSfxRecovered = koreanSfxRecovered,
+                note = "blocks=$rawBlockCount,lines=$rawLineCount,grouped=${refinedGrouped.size},koSfxCand=$koreanSfxCandidates,koSfxRec=$koreanSfxRecovered"
+            )
+
+            if (combined.isEmpty()) return@withReadablePixels emptyList()
+
+            combined.map { region ->
                 ensureActive()
                 val (background, foreground) = BackgroundColorSampler.sampleColors(
                     image,
                     region.sourceBoundsInFrame.toAndroidRect()
                 )
+                val existingDiag = region.diagnostics ?: RegionDiagnostics(rawRecognizerLineCount = rawLineCount)
+                val updatedDiag = if (existingDiag.rawRecognizerLineCount == 0 && rawLineCount > 0) {
+                    existingDiag.copy(rawRecognizerLineCount = rawLineCount)
+                } else {
+                    existingDiag
+                }
                 region.copy(
                     estimatedBgColor = background,
-                    estimatedTextColor = foreground
+                    estimatedTextColor = foreground,
+                    diagnostics = updatedDiag
                 )
             }
         }
@@ -239,11 +343,21 @@ class MlKitOcrEngine : OcrEngine {
                 )
             }
 
-            // 日语竖排多列 TextBlock 保持按 Line 粒度提取，保留各列独立几何与顺序供分组器处理。
-            val splitVertical = script == OcrScript.JAPANESE && mlLines.size > 1 && mlLines.count { line ->
+            // 日语竖排多列 TextBlock 保持按 Line 粒度提取，保留各列独立几何与顺序供分组器处理；
+            // 若仅两列且其中一列较短导致高宽比不足 1.35，只要左右不重叠同样按列拆分。
+            val vertLineCount = mlLines.count { line ->
                 val box = line.boundingBox ?: return@count false
                 TextBlockMerger.hasVerticalAspect(box.width(), box.height())
-            } > mlLines.size / 2
+            }
+            val sideBySideVertical = script == OcrScript.JAPANESE && mlLines.size >= 2 && vertLineCount >= 1 &&
+                mlLines.zipWithNext().all { (a, b) ->
+                    val ba = a.boundingBox ?: return@all false
+                    val bb = b.boundingBox ?: return@all false
+                    val hOverlap = minOf(ba.right, bb.right) - maxOf(ba.left, bb.left)
+                    hOverlap < 0.30 * minOf(ba.width(), bb.width())
+                }
+            val splitVertical = (script == OcrScript.JAPANESE && mlLines.size > 1 && vertLineCount > mlLines.size / 2) ||
+                sideBySideVertical
 
             if (splitVertical && mlLines.all { it.boundingBox != null || it.text.isBlank() } && lineInfos.isNotEmpty()) {
                 for (lineInfo in lineInfos) {
@@ -385,7 +499,8 @@ class MlKitOcrEngine : OcrEngine {
         regions: List<TextRegion>,
         meta: FrameCaptureMetadata,
         script: OcrScript,
-        budget: Int
+        budget: Int,
+        rawLineCount: Int
     ): List<TextRegion> {
         val candidates = regions.indices.filter { idx ->
             withinClusterLimits(regions[idx].sourceBoundsInFrame)
@@ -415,11 +530,19 @@ class MlKitOcrEngine : OcrEngine {
             }
             val region = original.copy(unrecognizedInkRatio = inkRatio(original.sourceLineBoxesInFrame))
             mutable[idx] = region
+            val avgColW = region.columnBoxesInOrder.map { it.width }.average().takeIf { !it.isNaN() }
+                ?: box.width.toDouble()
+            val edgeGapRight = if (bounds != null) bounds.right - box.right else 0
+            val edgeGapLeft = if (bounds != null) box.left - bounds.left else 0
             val extendsBeyondText = bounds != null && maxOf(
-                box.left - bounds.left, box.top - bounds.top,
-                bounds.right - box.right, bounds.bottom - box.bottom
+                edgeGapLeft, box.top - bounds.top,
+                edgeGapRight, bounds.bottom - box.bottom
             ) >= 8
-            val missingInk = extendsBeyondText && mask != null && region.unrecognizedInkRatio >= 0.01f
+            val possibleMissingEdgeColumn = region.orientation == TextOrientation.VERTICAL &&
+                bounds != null &&
+                maxOf(edgeGapRight, edgeGapLeft) >= (avgColW * 0.75).toInt().coerceAtLeast(16)
+            val missingInk = extendsBeyondText && mask != null &&
+                (region.unrecognizedInkRatio >= 0.01f || (possibleMissingEdgeColumn && region.unrecognizedInkRatio >= 0.004f))
             if (remaining <= 0 || (!missingInk && !isSuspectCluster(region))) continue
             val cropBox = computeSafeClusterCrop(region, neighbors, image.width, image.height, bounds) ?: continue
             currentCoroutineContext().ensureActive()
@@ -466,10 +589,15 @@ class MlKitOcrEngine : OcrEngine {
                     screenWidth = image.width,
                     screenHeight = image.height,
                     script = script,
-                    image = argbImage
+                    image = argbImage,
+                    rawRecognizerLineCount = rawLineCount
                 )
-                val best = reGrouped.maxByOrNull { clusterQualityScore(it) }
+                val best = selectBestReGroupedCluster(region, reGrouped, script)
+                val baseDiag = region.diagnostics ?: RegionDiagnostics(rawRecognizerLineCount = rawLineCount)
                 if (best != null && isBetterCluster(region, best)) {
+                    val noteSuffix = "reOcr=improved(cols=${best.columnBoxesInOrder.size},edgeGapR=$edgeGapRight,edgeGapL=$edgeGapLeft)"
+                    val mergedNote = listOf(baseDiag.mergeDecisionNote, noteSuffix)
+                        .filter { it.isNotBlank() }.joinToString("; ")
                     mutable[idx] = region.copy(
                         rawOcrText = best.rawOcrText,
                         mergedSourceText = best.mergedSourceText,
@@ -482,10 +610,23 @@ class MlKitOcrEngine : OcrEngine {
                         columnTextsInOrder = best.columnTextsInOrder,
                         unrecognizedInkRatio = inkRatio(best.sourceLineBoxesInFrame),
                         reOcrAttempted = true,
-                        reOcrImproved = true
+                        reOcrImproved = true,
+                        diagnostics = baseDiag.copy(
+                            rawRecognizerLineCount = rawLineCount,
+                            mergeDecisionNote = mergedNote
+                        )
                     )
                 } else {
-                    mutable[idx] = region.copy(reOcrAttempted = true, reOcrImproved = false)
+                    val mergedNote = listOf(baseDiag.mergeDecisionNote, "reOcr=kept_original")
+                        .filter { it.isNotBlank() }.joinToString("; ")
+                    mutable[idx] = region.copy(
+                        reOcrAttempted = true,
+                        reOcrImproved = false,
+                        diagnostics = baseDiag.copy(
+                            rawRecognizerLineCount = rawLineCount,
+                            mergeDecisionNote = mergedNote
+                        )
+                    )
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -498,6 +639,167 @@ class MlKitOcrEngine : OcrEngine {
             }
         }
         return mutable
+    }
+
+    /**
+     * 当气泡级安全裁图复识把同气泡中漏掉的最右/最左竖列单独识别为另一个分组时，
+     * 在保持「从右到左、列内从上到下」严格顺序的前提下合并回该气泡。
+     */
+    private fun selectBestReGroupedCluster(
+        original: TextRegion,
+        reGrouped: List<TextRegion>,
+        script: OcrScript
+    ): TextRegion? {
+        if (reGrouped.isEmpty()) return null
+        if (reGrouped.size == 1) return reGrouped.single()
+        if (original.orientation == TextOrientation.VERTICAL &&
+            (script == OcrScript.JAPANESE || script == OcrScript.CHINESE)
+        ) {
+            val vertGroups = reGrouped.filter { it.orientation == TextOrientation.VERTICAL }
+            if (vertGroups.size >= 2) {
+                val orderedCols = vertGroups.flatMap { group ->
+                    group.columnBoxesInOrder.mapIndexed { i, colBox ->
+                        colBox to (group.columnTextsInOrder.getOrNull(i) ?: "")
+                    }
+                }.sortedWith(
+                    compareByDescending<Pair<PixelBox, String>> { it.first.centerX }
+                        .thenBy { it.first.top }
+                )
+                val unionBox = orderedCols.map { it.first }.reduce { acc, b -> acc.union(b) }
+                val mergedText = orderedCols.joinToString("") { it.second }
+                val rawText = orderedCols.joinToString("\n") { it.second }
+                val avgConf = averageConfidence(vertGroups.mapNotNull { it.confidence })
+                return vertGroups.first().copy(
+                    rawOcrText = rawText,
+                    mergedSourceText = mergedText,
+                    sourceBoundsInFrame = unionBox,
+                    sourcePolygonInFrame = boxToPolygon(unionBox),
+                    orientation = TextOrientation.VERTICAL,
+                    confidence = avgConf,
+                    sourceLineBoxesInFrame = orderedCols.map { it.first },
+                    columnBoxesInOrder = orderedCols.map { it.first },
+                    columnTextsInOrder = orderedCols.map { it.second }
+                )
+            }
+        }
+        return reGrouped.maxByOrNull { clusterQualityScore(it) }
+    }
+
+    /**
+     * 针对韩语（含英文）模式下的彩色描边、倾斜韩文效果字做受控候选复识：
+     * - 最多检测 [KoreanSfxPreprocessor.MAX_CANDIDATES] 个未被现有 OCR 框覆盖的高饱和+白描边候选；
+     * - 绝不重复运行整页 OCR；
+     * - 每个候选按「2× 色度分离（黑字白底）→ 倾斜校正」顺序探测，命中韩文立即早停；
+     * - 即使无法安全擦除原画，也以 [RegionRole.SFX_OR_DISPLAY] 返回以便全文视图显示译文与保留原因。
+     */
+    private suspend fun recoverKoreanSfxRegions(
+        argbImage: ArgbImage,
+        existingRegions: List<TextRegion>,
+        meta: FrameCaptureMetadata,
+        rawLineCount: Int
+    ): Pair<List<TextRegion>, Int> {
+        val existingBoxes = existingRegions.map { it.sourceBoundsInFrame }
+        val candidates = KoreanSfxPreprocessor.detectCandidates(
+            image = argbImage,
+            existingBoxes = existingBoxes,
+            maxCandidates = KoreanSfxPreprocessor.MAX_CANDIDATES,
+            excludeUiMargins = true
+        )
+        if (candidates.isEmpty()) return emptyList<TextRegion>() to 0
+
+        val recovered = mutableListOf<TextRegion>()
+        var nextIndex = existingRegions.size
+
+        for (candidate in candidates) {
+            currentCoroutineContext().ensureActive()
+            val variants = KoreanSfxPreprocessor.buildPreprocessedVariants(
+                image = argbImage,
+                candidate = candidate,
+                includeFallbackTilts = true
+            )
+            var bestText = ""
+            var bestConf: Float? = null
+            var bestVariantLabel = ""
+            var bestAngleDeg = 0.0
+
+            for (variant in variants) {
+                currentCoroutineContext().ensureActive()
+                var variantBitmap: Bitmap? = null
+                try {
+                    variantBitmap = variant.image.toAndroidBitmap()
+                    val visionText = process(variantBitmap, OcrScript.KOREAN).awaitText()
+                    currentCoroutineContext().ensureActive()
+                    val lines = visionText.textBlocks.flatMap { it.lines }
+                    val candidateText = joinSmartText(
+                        if (lines.isNotEmpty()) lines.map { it.text } else listOf(visionText.text)
+                    ).trim()
+                    if (candidateText.isEmpty()) continue
+                    val candidateConf = averageConfidence(lines.mapNotNull { normalizeConfidence(it.confidence) })
+                    val hasHangul = KoreanSfxPreprocessor.containsHangul(candidateText)
+                    val bestHasHangul = KoreanSfxPreprocessor.containsHangul(bestText)
+                    val better = when {
+                        bestText.isEmpty() -> hasHangul || (candidateText.length >= 2 && (candidateConf ?: 0f) >= 0.55f)
+                        hasHangul && !bestHasHangul -> true
+                        hasHangul == bestHasHangul ->
+                            candidateText.count { !it.isWhitespace() } > bestText.count { !it.isWhitespace() } ||
+                                (candidateText.length == bestText.length && (candidateConf ?: 0f) > (bestConf ?: 0f) + 0.08f)
+                        else -> false
+                    }
+                    if (better) {
+                        bestText = candidateText
+                        bestConf = candidateConf
+                        bestVariantLabel = variant.label
+                        bestAngleDeg = variant.angleDeg
+                        if (hasHangul && (candidateConf ?: 0f) >= 0.72f) break
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                    // 单个候选变体失败时继续下一变体，不中断整帧识别
+                } finally {
+                    if (variantBitmap != null && !variantBitmap.isRecycled) {
+                        variantBitmap.recycle()
+                    }
+                }
+            }
+
+            if (bestText.isBlank()) continue
+            if (!KoreanSfxPreprocessor.containsHangul(bestText) && bestText.count { it.isLetter() } < 2) continue
+
+            val scriptInfo = KoreanSfxPreprocessor.classifyRegionScript(bestText)
+            val note = buildString {
+                append("korean_sfx_recovered; variant=").append(bestVariantLabel)
+                append("; angle=").append(bestAngleDeg.toInt()).append('d')
+                append("; halo=").append("%.2f".format(candidate.whiteHaloContactRatio))
+                append("; hue=").append(candidate.dominantHueDeg.toInt()).append('d')
+                append("; ").append(scriptInfo.note)
+                append("; role=SFX_OR_DISPLAY")
+            }
+
+            recovered.add(
+                TextRegion(
+                    regionId = "f${meta.frameId}_r${nextIndex++}",
+                    frameId = meta.frameId,
+                    rawOcrText = bestText,
+                    mergedSourceText = bestText,
+                    sourceBoundsInFrame = candidate.box,
+                    sourcePolygonInFrame = boxToPolygon(candidate.box),
+                    orientation = TextOrientation.HORIZONTAL,
+                    role = RegionRole.SFX_OR_DISPLAY,
+                    confidence = bestConf,
+                    sourceLineBoxesInFrame = listOf(candidate.box),
+                    columnBoxesInOrder = listOf(candidate.box),
+                    columnTextsInOrder = listOf(bestText),
+                    reOcrAttempted = true,
+                    reOcrImproved = true,
+                    diagnostics = RegionDiagnostics(
+                        rawRecognizerLineCount = rawLineCount,
+                        mergeDecisionNote = note
+                    )
+                )
+            )
+        }
+        return recovered to candidates.size
     }
 
     private fun withinClusterLimits(box: PixelBox): Boolean {
@@ -519,22 +821,9 @@ class MlKitOcrEngine : OcrEngine {
         if (region.orientation == TextOrientation.VERTICAL && (textLen <= 3 || (textLen <= 5 && box.height >= 120))) {
             return true
         }
-        // 通用文字体系异常信号：日文假名/汉字结尾紧跟孤立 ASCII 数字/句点（常见于 ？/！ 被误识为 9./1.）
+        // 通用文字体系异常信号：日文假名/英文省略号结尾紧跟孤立 ASCII 数字（常见于 ？/！/♡ 被误识为 9./1./9）
         if (hasTrailingAsciiPunctConfusion(trimmed)) return true
         return false
-    }
-
-    private fun hasTrailingAsciiPunctConfusion(text: String): Boolean {
-        if (text.length < 2) return false
-        val hasJapaneseKana = text.codePoints().anyMatch {
-            val s = UnicodeScript.of(it)
-            s == UnicodeScript.HIRAGANA || s == UnicodeScript.KATAKANA
-        }
-        if (!hasJapaneseKana) return false
-        val tail = text.takeLast(2)
-        return (tail.last() in '0'..'9') ||
-            (tail.last() == '.' && tail.first() in '0'..'9') ||
-            (tail.last() == '!' || tail.last() == '?' || tail.last() == '9')
     }
 
     private fun mapCropBlocksToFrame(

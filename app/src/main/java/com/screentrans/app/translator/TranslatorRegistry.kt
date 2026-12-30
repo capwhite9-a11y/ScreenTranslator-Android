@@ -3,6 +3,8 @@ package com.screentrans.app.translator
 import android.content.Context
 import com.screentrans.app.model.ApiProtocol
 import com.screentrans.app.model.AuthMode
+import com.screentrans.app.model.GlossaryInjectMode
+import com.screentrans.app.model.GlossaryTerm
 import com.screentrans.app.model.LangCode
 import com.screentrans.app.model.TranslationItem
 import com.screentrans.app.model.TranslationRequest
@@ -26,7 +28,10 @@ data class RegionTranslationOutcome(
     val engineLabel: String,
     val usedOfflineFallback: Boolean,
     val cachedRegionIds: Set<String> = emptySet(),
-    val rawTranslationsById: Map<String, String> = translationsById
+    val rawTranslationsById: Map<String, String> = translationsById,
+    val usedVisionContext: Boolean = false,
+    val historyPagesUsed: Int = 0,
+    val matchedGlossaryCount: Int = 0
 )
 
 /**
@@ -42,9 +47,10 @@ object TranslatorRegistry {
 
     private const val PREFS = "translator_configs"
     private val offlineEngine = MlKitOfflineTranslator()
-    private val onlineEngine = ConfigurableApiTranslator()
+    private val onlineEngine = ConfigurableApiTranslator(defaultParseRetries = 1)
     private val engines = linkedMapOf<String, TranslationEngine>()
     private var memory = TranslationMemoryCache()
+    private val slidingHistory = SlidingTranslationHistory()
     private var activeGlossary = emptyMap<String, String>()
 
     init {
@@ -129,7 +135,18 @@ object TranslatorRegistry {
                 "$providerId.responseJsonPath", defaults.responseJsonPath
             ).orEmpty(),
             timeoutMillis = prefs.getLong("$providerId.timeoutMillis", defaults.timeoutMillis),
-            extraHeaders = readHeaders(prefs.getString("$providerId.extraHeaders", null))
+            extraHeaders = readHeaders(prefs.getString("$providerId.extraHeaders", null)),
+            structuredJsonOutput = prefs.getBoolean("$providerId.structuredJsonOutput", defaults.structuredJsonOutput),
+            historyContextEnabled = prefs.getBoolean("$providerId.historyContextEnabled", defaults.historyContextEnabled),
+            historyMaxPages = prefs.getInt("$providerId.historyMaxPages", defaults.historyMaxPages)
+                .coerceIn(0, TranslatorConfig.MAX_HISTORY_PAGES),
+            historyTokenBudget = prefs.getInt("$providerId.historyTokenBudget", defaults.historyTokenBudget)
+                .coerceAtLeast(0),
+            glossaryMode = GlossaryInjectMode.fromId(
+                prefs.getString("$providerId.glossaryMode", defaults.glossaryMode.id)
+            ),
+            glossaryRawText = prefs.getString("$providerId.glossaryRawText", defaults.glossaryRawText).orEmpty(),
+            visionContextEnabled = prefs.getBoolean("$providerId.visionContextEnabled", defaults.visionContextEnabled)
         )
     }
 
@@ -160,8 +177,16 @@ object TranslatorRegistry {
             .putString("$id.responseJsonPath", config.responseJsonPath)
             .putLong("$id.timeoutMillis", config.timeoutMillis)
             .putString("$id.extraHeaders", JSONObject(config.extraHeaders).toString())
+            .putBoolean("$id.structuredJsonOutput", config.structuredJsonOutput)
+            .putBoolean("$id.historyContextEnabled", config.historyContextEnabled)
+            .putInt("$id.historyMaxPages", config.historyMaxPages.coerceIn(0, TranslatorConfig.MAX_HISTORY_PAGES))
+            .putInt("$id.historyTokenBudget", config.historyTokenBudget.coerceAtLeast(0))
+            .putString("$id.glossaryMode", config.glossaryMode.id)
+            .putString("$id.glossaryRawText", config.glossaryRawText)
+            .putBoolean("$id.visionContextEnabled", config.visionContextEnabled)
             .apply()
         clearCache()
+        clearTranslationHistory()
     }
 
     /**
@@ -177,6 +202,14 @@ object TranslatorRegistry {
         memory = TranslationMemoryCache()
         activeGlossary = emptyMap()
     }
+
+    @Synchronized
+    fun clearTranslationHistory() {
+        slidingHistory.clear()
+    }
+
+    @Synchronized
+    fun translationHistorySize(): Int = slidingHistory.size()
 
     fun closeOfflineTranslators() {
         offlineEngine.close()
@@ -228,7 +261,10 @@ object TranslatorRegistry {
         targetLang: LangCode,
         providerId: String = PROVIDER_AUTO,
         glossary: Map<String, String> = emptyMap(),
-        isStillValid: () -> Boolean = { true }
+        isStillValid: () -> Boolean = { true },
+        pageSignature: String? = null,
+        visionImageDataUrl: String? = null,
+        history: SlidingTranslationHistory = slidingHistory
     ): Result<RegionTranslationOutcome> {
         val (engine, config) = withContext(Dispatchers.IO) {
             resolveActiveEngine(context, providerId)
@@ -250,7 +286,10 @@ object TranslatorRegistry {
             config = config,
             cache = cache,
             offline = offlineEngine,
-            isStillValid = isStillValid
+            isStillValid = isStillValid,
+            pageSignature = pageSignature,
+            visionImageDataUrl = visionImageDataUrl,
+            history = history
         )
     }
 
@@ -265,7 +304,10 @@ object TranslatorRegistry {
         providerId: String = PROVIDER_AUTO,
         glossary: Map<String, String> = emptyMap(),
         cache: TranslationMemoryCache = TranslationMemoryCache(),
-        isStillValid: () -> Boolean = { true }
+        isStillValid: () -> Boolean = { true },
+        pageSignature: String? = null,
+        visionImageDataUrl: String? = null,
+        history: SlidingTranslationHistory = slidingHistory
     ): Result<RegionTranslationOutcome> {
         val (engine, config) = resolveBuiltInEngine(providerId, onlineConfig, offline, online)
         return translateRegionsResolved(
@@ -278,7 +320,10 @@ object TranslatorRegistry {
             config = config,
             cache = cache,
             offline = offline,
-            isStillValid = isStillValid
+            isStillValid = isStillValid,
+            pageSignature = pageSignature,
+            visionImageDataUrl = visionImageDataUrl,
+            history = history
         )
     }
 
@@ -293,7 +338,9 @@ object TranslatorRegistry {
         providerId: String,
         engine: TranslationEngine,
         config: TranslatorConfig,
-        glossary: Map<String, String>
+        glossary: Map<String, String>,
+        glossaryMode: GlossaryInjectMode = config.glossaryMode,
+        glossaryFingerprint: String = ""
     ): String {
         // 语言对由 cache.get/put 单独传入。长度前缀避免术语或 URL 中的分隔符产生歧义。
         return buildString {
@@ -307,12 +354,48 @@ object TranslatorRegistry {
             field(config.modelOrAppId)
             field(config.systemPrompt.hashCode().toString())
             field(config.systemPrompt)
+            field(config.structuredJsonOutput.toString())
+            field(glossaryMode.id)
+            field(glossaryFingerprint)
             glossary.toSortedMap().forEach { (key, value) ->
                 field(key)
                 field(value)
             }
         }
     }
+
+    private fun mergeGlossaryTerms(
+        parsedTerms: List<GlossaryTerm>,
+        legacyGlossary: Map<String, String>
+    ): List<GlossaryTerm> {
+        if (parsedTerms.isEmpty() && legacyGlossary.isEmpty()) return emptyList()
+        val merged = LinkedHashMap<String, GlossaryTerm>(parsedTerms.size + legacyGlossary.size)
+        for (term in parsedTerms) {
+            val src = term.source.trim()
+            val dst = term.target.trim()
+            if (src.isNotEmpty() && dst.isNotEmpty()) {
+                merged[src] = term.copy(source = src, target = dst)
+            }
+        }
+        for ((rawSrc, rawDst) in legacyGlossary) {
+            val src = rawSrc.trim()
+            val dst = rawDst.trim()
+            if (src.isNotEmpty() && dst.isNotEmpty()) {
+                merged[src] = GlossaryTerm(source = src, target = dst)
+            }
+        }
+        return merged.values.toList()
+    }
+
+    private fun computeDefaultPageSignature(items: List<TranslationItem>): String = buildString {
+        for (item in items) {
+            val norm = TranslationMemoryCache.normalize(item.text)
+            append(item.regionId.length).append(':').append(item.regionId)
+            append('|')
+            append(norm.length).append(':').append(norm)
+            append(';')
+        }
+    }.hashCode().toUInt().toString(16)
 
     private suspend fun translateRegionsResolved(
         items: List<TranslationItem>,
@@ -324,7 +407,10 @@ object TranslatorRegistry {
         config: TranslatorConfig,
         cache: TranslationMemoryCache,
         offline: TranslationEngine,
-        isStillValid: () -> Boolean
+        isStillValid: () -> Boolean,
+        pageSignature: String? = null,
+        visionImageDataUrl: String? = null,
+        history: SlidingTranslationHistory = slidingHistory
     ): Result<RegionTranslationOutcome> {
         fun checkVersion() {
             if (!isStillValid()) throw CancellationException("stale_translation_version")
@@ -343,19 +429,86 @@ object TranslatorRegistry {
             )
         }
 
-        val cacheScope = buildCacheScope(providerId, engine, config, glossary)
+        val isOnlineOpenAi = engine.id == PROVIDER_ONLINE && config.protocol == ApiProtocol.OPENAI_COMPAT
+        val parsedGlossary = if (config.glossaryRawText.isNotBlank()) {
+            TranslationGlossary.parse(config.glossaryRawText).terms
+        } else {
+            emptyList()
+        }
+        val mergedGlossaryTerms = mergeGlossaryTerms(parsedGlossary, glossary)
+        val effectiveGlossaryMode = when {
+            mergedGlossaryTerms.isEmpty() -> GlossaryInjectMode.OFF
+            config.glossaryMode == GlossaryInjectMode.OFF && glossary.isNotEmpty() -> GlossaryInjectMode.MATCHING_ONLY
+            else -> config.glossaryMode
+        }
+        val selectedGlossaryTerms = if (effectiveGlossaryMode == GlossaryInjectMode.OFF) {
+            emptyList()
+        } else {
+            TranslationGlossary.selectForPage(
+                terms = mergedGlossaryTerms,
+                mode = effectiveGlossaryMode,
+                sourceTexts = items.map { it.text }
+            )
+        }
+        val glossaryFingerprint = TranslationGlossary.fingerprint(selectedGlossaryTerms)
+        val effectiveGlossaryMap = LinkedHashMap<String, String>(selectedGlossaryTerms.size).apply {
+            for (term in selectedGlossaryTerms) {
+                put(term.source, term.target)
+            }
+        }
+
+        val cacheScope = buildCacheScope(
+            providerId = providerId,
+            engine = engine,
+            config = config,
+            glossary = glossary,
+            glossaryMode = effectiveGlossaryMode,
+            glossaryFingerprint = glossaryFingerprint
+        )
         val source = sourceLang.code
         val target = targetLang.code
+        val langPairKey = "$source->$target"
+        val effectivePageSignature = pageSignature?.trim()?.takeIf { it.isNotEmpty() }
+            ?: computeDefaultPageSignature(items)
+        // 纵深防御：仅在在线 OpenAI 兼容协议且用户显式开启视觉开关时才允许传递图像 Data URL。
+        val allowedVisionDataUrl = if (
+            isOnlineOpenAi &&
+            config.visionContextEnabled &&
+            !visionImageDataUrl.isNullOrBlank()
+        ) {
+            visionImageDataUrl
+        } else {
+            null
+        }
+        val historyTurns = if (
+            isOnlineOpenAi &&
+            config.historyContextEnabled &&
+            config.historyMaxPages > 0
+        ) {
+            history.snapshotForRequest(
+                langPairKey = langPairKey,
+                currentPageSignature = effectivePageSignature,
+                maxPages = config.historyMaxPages,
+                tokenBudget = config.historyTokenBudget
+            )
+        } else {
+            emptyList()
+        }
 
         val normalizedKeys = items.map { TranslationMemoryCache.normalize(it.text) }
         val translationsByNorm = mutableMapOf<String, String>()
         val missingByNorm = linkedMapOf<String, TranslationItem>()
         val hitRegionIds = LinkedHashSet<String>()
+        val bypassTextCache = allowedVisionDataUrl != null
 
         items.forEachIndexed { index, item ->
             val key = normalizedKeys[index]
             if (key in missingByNorm) return@forEachIndexed
-            val hit = translationsByNorm[key] ?: cache.get(cacheScope, source, target, key)
+            val hit = if (bypassTextCache) {
+                translationsByNorm[key]
+            } else {
+                translationsByNorm[key] ?: cache.get(cacheScope, source, target, key)
+            }
             if (hit == null) {
                 missingByNorm[key] = item
             } else {
@@ -370,8 +523,12 @@ object TranslatorRegistry {
                 texts = pendingItems.map { it.text },
                 sourceLang = sourceLang,
                 targetLang = targetLang,
-                glossary = glossary,
-                items = pendingItems
+                glossary = effectiveGlossaryMap,
+                items = pendingItems,
+                historyTurns = historyTurns,
+                glossaryTerms = selectedGlossaryTerms,
+                glossaryMode = effectiveGlossaryMode,
+                visionImageDataUrl = allowedVisionDataUrl
             )
             val result = engine.translateBatch(pendingRequest, config)
             checkVersion()
@@ -380,8 +537,19 @@ object TranslatorRegistry {
             if (engine.id == PROVIDER_ONLINE && result.getOrNull()?.size != pendingItems.size) {
                 // 整页重译，避免混用在线缓存与离线结果。
                 val fallback = translateRegionsResolved(
-                    items, sourceLang, targetLang, glossary, providerId, offline,
-                    TranslatorConfig(providerId = PROVIDER_OFFLINE), cache, offline, isStillValid
+                    items = items,
+                    sourceLang = sourceLang,
+                    targetLang = targetLang,
+                    glossary = glossary,
+                    providerId = providerId,
+                    engine = offline,
+                    config = TranslatorConfig(providerId = PROVIDER_OFFLINE),
+                    cache = cache,
+                    offline = offline,
+                    isStillValid = isStillValid,
+                    pageSignature = effectivePageSignature,
+                    visionImageDataUrl = null,
+                    history = history
                 )
                 checkVersion()
                 return fallback.map {
@@ -407,8 +575,26 @@ object TranslatorRegistry {
             translationsById[item.regionId] = translationsByNorm.getValue(normalizedKeys[index])
         }
         checkVersion()
-        missingByNorm.keys.forEach { key ->
-            cache.put(cacheScope, source, target, key, translationsByNorm.getValue(key))
+        if (!bypassTextCache) {
+            missingByNorm.keys.forEach { key ->
+                cache.put(cacheScope, source, target, key, translationsByNorm.getValue(key))
+            }
+        }
+        if (isOnlineOpenAi &&
+            config.historyContextEnabled &&
+            config.historyMaxPages > 0 &&
+            missingByNorm.isNotEmpty() &&
+            translationsById.isNotEmpty() &&
+            translationsById.values.all { it.isNotBlank() }
+        ) {
+            history.recordPage(
+                langPairKey = langPairKey,
+                pageSignature = effectivePageSignature,
+                items = items,
+                translationsById = translationsById,
+                maxPages = config.historyMaxPages,
+                tokenBudget = config.historyTokenBudget
+            )
         }
         checkVersion()
         return Result.success(
@@ -418,7 +604,10 @@ object TranslatorRegistry {
                 engineLabel = engineLabel,
                 usedOfflineFallback = usedOfflineFallback,
                 cachedRegionIds = hitRegionIds,
-                rawTranslationsById = translationsById
+                rawTranslationsById = translationsById,
+                usedVisionContext = missingByNorm.isNotEmpty() && allowedVisionDataUrl != null,
+                historyPagesUsed = if (missingByNorm.isNotEmpty()) historyTurns.size else 0,
+                matchedGlossaryCount = selectedGlossaryTerms.size
             )
         )
     }

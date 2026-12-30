@@ -247,6 +247,69 @@ class SmartIdleTranslationRegressionTest {
         h.counts(0)
     }
 
+    @Test
+    fun leftTargetAppDuringIdleCountdown_cancelsCountdownClearsOverlayAndBlocksAutoTranslate() = runTest {
+        val h = Harness(this)
+        h.turn(2)
+        tick(900)
+        h.counts(0)
+        assertTrue(h.coordinator.isIdleCountdownPending())
+
+        h.coordinator.onLeftTargetApp("home_or_recents")
+        assertTrue(h.coordinator.isLeftTargetAppSuppressed())
+        assertFalse(h.coordinator.isIdleCountdownPending())
+        assertNull(h.visible)
+        h.event(AutoTranslateCoordinator.EVT_LEFT_TARGET_APP)
+        h.event(AutoTranslateCoordinator.EVT_IDLE_COUNTDOWN_CANCELLED)
+
+        // 模拟停留在桌面 10 秒并不断产生画面采样：绝不把桌面当新页启动翻译
+        repeat(20) {
+            assertFalse(h.probe(3, noisy = it % 2 == 0))
+            tick(500)
+            assertNull(h.visible)
+        }
+        h.counts(0)
+
+        // 主动点悬浮球后解除抑制并立即翻译当前页
+        h.tap()
+        tick(120)
+        assertFalse(h.coordinator.isLeftTargetAppSuppressed())
+        assertEquals(3, h.visible)
+        h.counts(1)
+    }
+
+    @Test
+    fun manualModeOrdinaryTapLikeChange_doesNotClearOverlayOrTriggerTranslation() = runTest {
+        val h = Harness(this)
+        val initial = h.contentVersion
+        val baselineLike = IntArray(64 * 64) { index ->
+            val x = index % 64
+            val y = index / 64
+            if (y < 5) 0 else (1 * 97 + x * 7 + y * 13) and 255
+        }
+        // 在正文区模拟小范围点按涟漪（5x5），不应误清旧译文
+        for (y in 20..24) {
+            for (x in 20..24) {
+                baselineLike[y * 64 + x] = (baselineLike[y * 64 + x] + 220) and 255
+            }
+        }
+        assertFalse(
+            h.sample(
+                page = 1,
+                gray = baselineLike,
+                width = 64,
+                height = 64,
+                content = PixelBox(0, 5, 64, 64),
+                excluded = listOf(PixelBox(54, 26, 64, 36), PixelBox(0, 56, 64, 64)),
+                scheduleFollowUp = false
+            )
+        )
+        assertEquals(1, h.visible)
+        assertEquals(initial, h.contentVersion)
+        assertEquals(0, h.hides)
+        h.counts(0)
+    }
+
     private data class SimFrame(val page: Int, val sample: GrayscaleSample)
 
     private fun createDriver(scope: TestScope): Driver {

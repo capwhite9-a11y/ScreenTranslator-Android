@@ -52,7 +52,8 @@ enum class RegionStatus(val label: String) {
     FALLBACK_COMPLEX_BG("保留原文（复杂背景/线稿保护）"),
     FALLBACK_TEXT_OVERFLOW("保留原文（气泡空间不足，见全文）"),
     FALLBACK_UNRELIABLE_TEXT("保留原文（文本/译文质量不可靠）"),
-    FALLBACK_TRANSLATION_FAILED("保留原文（翻译失败）")
+    FALLBACK_TRANSLATION_FAILED("保留原文（翻译失败）"),
+    FILTERED_NON_BODY("已过滤非正文（未送译）")
 }
 
 /**
@@ -270,7 +271,13 @@ data class RegionDiagnostics(
     val finalFontSizePx: Float = 0f,
     val outcomeDetail: String = "",
     val unrecognizedInkRatio: Float = 0f,
-    val tracePipelineSummary: String = ""
+    val tracePipelineSummary: String = "",
+    val filterCategory: String = "",
+    val boundaryEvidence: String = "",
+    val cropReason: String = "",
+    val perLineAvailableWidthsPx: List<Int> = emptyList(),
+    val rawRecognizerLineCount: Int = 0,
+    val mergeDecisionNote: String = ""
 )
 
 /**
@@ -344,7 +351,10 @@ data class InPlaceRenderItem(
     val debugOriginalRoiScreenBox: PixelBox? = null,
     val debugOriginalRoiArgb: ArgbImage? = null,
     /** 调试模式同帧分层预览：字形遮罩可视像素图（与 patchScreenBox 或 debugGlyphMaskBoundsInScreen 对齐，仅 debugEnabled=true 时填充） */
-    val debugGlyphMaskArgb: ArgbImage? = null
+    val debugGlyphMaskArgb: ArgbImage? = null,
+    /** 高方差/过渡底色时的反色描边兜底（借鉴 DeepTranslate 轻量渲染策略），null 表示不描边 */
+    val textStrokeColor: Int? = null,
+    val textStrokeWidthPx: Float = 0f
 )
 
 /**

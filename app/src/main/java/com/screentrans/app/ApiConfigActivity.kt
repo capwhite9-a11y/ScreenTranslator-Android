@@ -2,21 +2,41 @@ package com.screentrans.app
 
 import android.content.res.Configuration
 import android.os.Bundle
+import android.text.Editable
+import android.text.TextWatcher
+import android.view.ViewGroup
+import android.widget.ArrayAdapter
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ListView
+import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.isVisible
 import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.lifecycleScope
+import com.google.android.material.color.MaterialColors
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.textfield.MaterialAutoCompleteTextView
 import com.screentrans.app.databinding.ActivityApiConfigBinding
 import com.screentrans.app.model.ApiProtocol
 import com.screentrans.app.model.AuthMode
+import com.screentrans.app.model.GlossaryInjectMode
 import com.screentrans.app.model.LangCode
 import com.screentrans.app.model.TranslatorConfig
+import com.screentrans.app.translator.ApiModelsResult
+import com.screentrans.app.translator.ApiTestClient
+import com.screentrans.app.translator.ApiTestErrorCategory
+import com.screentrans.app.translator.ApiTestResult
+import com.screentrans.app.translator.TranslationGlossary
 import com.screentrans.app.translator.TranslatorRegistry
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
@@ -31,6 +51,12 @@ class ApiConfigActivity : AppCompatActivity() {
     private lateinit var binding: ActivityApiConfigBinding
     private var selectedProtocol = ApiProtocol.OPENAI_COMPAT
     private var selectedAuthMode = AuthMode.BEARER
+    private var selectedHistoryMaxPages = TranslatorConfig.DEFAULT_HISTORY_MAX_PAGES
+    private var loadedHistoryTokenBudget = TranslatorConfig.DEFAULT_HISTORY_TOKEN_BUDGET
+    private var selectedGlossaryMode = GlossaryInjectMode.MATCHING_ONLY
+    private var activeTestJob: Job? = null
+    private var activeModelsJob: Job? = null
+    private var modelPickerDialog: AlertDialog? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -40,10 +66,24 @@ class ApiConfigActivity : AppCompatActivity() {
         applySystemInsets()
 
         binding.toolbar.setNavigationOnClickListener { finish() }
+        binding.testSampleInput.setText(ApiTestClient.DEFAULT_TEST_SAMPLE_TEXT)
         bindMenus()
         bindPresets()
         bindListeners()
         loadSavedConfig()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        updateHistoryStatus()
+    }
+
+    override fun onDestroy() {
+        modelPickerDialog?.dismiss()
+        modelPickerDialog = null
+        activeTestJob?.cancel()
+        activeModelsJob?.cancel()
+        super.onDestroy()
     }
 
     private fun applySystemInsets() {
@@ -77,6 +117,21 @@ class ApiConfigActivity : AppCompatActivity() {
         }
         authModeMenu.bindDropdown(AuthMode.entries, selectedAuthMode, { it.displayName }) { auth ->
             selectedAuthMode = auth
+            updateFieldVisibility()
+        }
+        historyMaxPagesMenu.bindDropdown(
+            options = HISTORY_PAGE_OPTIONS,
+            selected = historyOptionFor(selectedHistoryMaxPages),
+            label = { getString(it.labelRes) }
+        ) { option ->
+            selectedHistoryMaxPages = option.pages
+        }
+        glossaryModeMenu.bindDropdown(
+            options = GlossaryInjectMode.entries,
+            selected = selectedGlossaryMode,
+            label = { it.displayName }
+        ) { mode ->
+            selectedGlossaryMode = mode
             updateFieldVisibility()
         }
     }
@@ -152,8 +207,21 @@ class ApiConfigActivity : AppCompatActivity() {
         responsePathInput.doAfterTextChanged { responsePathLayout.error = null }
         extraHeadersInput.doAfterTextChanged { extraHeadersLayout.error = null }
         timeoutInput.doAfterTextChanged { timeoutLayout.error = null }
+        testSampleInput.doAfterTextChanged { testSampleLayout.error = null }
+        historyContextSwitch.setOnCheckedChangeListener { _, isChecked ->
+            historyMaxPagesLayout.isVisible = isChecked
+        }
+        clearHistoryButton.setOnClickListener {
+            TranslatorRegistry.clearTranslationHistory()
+            updateHistoryStatus()
+            Toast.makeText(this@ApiConfigActivity, R.string.history_cleared_toast, Toast.LENGTH_SHORT).show()
+        }
+        glossaryInput.doAfterTextChanged { text ->
+            updateGlossaryStatus(text?.toString().orEmpty())
+        }
 
-        testApiButton.setOnClickListener { runConnectionTest() }
+        fetchModelsButton.setOnClickListener { onFetchModelsClicked() }
+        testApiButton.setOnClickListener { onTestApiClicked() }
         clearApiButton.setOnClickListener { clearAndSwitchToOffline() }
         saveApiButton.setOnClickListener { saveConfig() }
     }
@@ -180,6 +248,20 @@ class ApiConfigActivity : AppCompatActivity() {
             saved.extraHeaders.entries.joinToString("\n") { "${it.key}: ${it.value}" }
         )
         timeoutInput.setText((saved.timeoutMillis / 1_000L).coerceIn(2L, 120L).toString())
+
+        structuredJsonSwitch.isChecked = saved.structuredJsonOutput
+        historyContextSwitch.isChecked = saved.historyContextEnabled
+        loadedHistoryTokenBudget = saved.historyTokenBudget.takeIf { it > 0 }
+            ?: TranslatorConfig.DEFAULT_HISTORY_TOKEN_BUDGET
+        selectedHistoryMaxPages = historyOptionFor(saved.historyMaxPages).pages
+        historyMaxPagesMenu.setText(getString(historyOptionFor(selectedHistoryMaxPages).labelRes), false)
+        selectedGlossaryMode = saved.glossaryMode
+        glossaryModeMenu.setText(saved.glossaryMode.displayName, false)
+        glossaryInput.setText(saved.glossaryRawText)
+        visionContextSwitch.isChecked = saved.visionContextEnabled
+
+        updateHistoryStatus()
+        updateGlossaryStatus(saved.glossaryRawText)
         updateFieldVisibility()
         updateHttpWarning()
     }
@@ -189,9 +271,89 @@ class ApiConfigActivity : AppCompatActivity() {
         val isCustom = selectedProtocol == ApiProtocol.CUSTOM_JSON
         authHeaderLayout.isVisible = selectedAuthMode == AuthMode.CUSTOM_HEADER
         apiKeyLayout.isVisible = selectedAuthMode != AuthMode.NONE
-        modelLayout.isVisible = isOpenAi || isCustom
+        modelRow.isVisible = isOpenAi || isCustom
+        fetchModelsButton.isVisible = isOpenAi || isCustom
+        fetchModelsButton.isEnabled = isOpenAi && activeModelsJob?.isActive != true
+        if (!isOpenAi && activeModelsJob?.isActive == true) {
+            activeModelsJob?.cancel()
+            activeModelsJob = null
+            fetchModelsButton.setText(R.string.fetch_models_button)
+        }
+        when (selectedProtocol) {
+            ApiProtocol.OPENAI_COMPAT -> {
+                modelProtocolNoteText.isVisible = false
+            }
+            ApiProtocol.DEEPL -> {
+                modelProtocolNoteText.isVisible = true
+                modelProtocolNoteText.setText(R.string.fetch_models_unsupported_deepl)
+            }
+            ApiProtocol.CUSTOM_JSON -> {
+                modelProtocolNoteText.isVisible = true
+                modelProtocolNoteText.setText(R.string.fetch_models_unsupported_custom)
+            }
+        }
         promptLayout.isVisible = isOpenAi
+        onlineEnhancementCard.isVisible = isOpenAi
+        historyMaxPagesLayout.isVisible = historyContextSwitch.isChecked
+        val glossaryEnabled = selectedGlossaryMode != GlossaryInjectMode.OFF
+        glossaryInputLayout.isVisible = glossaryEnabled
+        glossaryStatusText.isVisible = glossaryEnabled
         customJsonSection.isVisible = isCustom
+    }
+
+    private fun updateHistoryStatus() = with(binding) {
+        val count = TranslatorRegistry.translationHistorySize()
+        historyStatusText.text = getString(R.string.history_status_count, count)
+    }
+
+    private fun updateGlossaryStatus(rawText: String) = with(binding) {
+        if (rawText.isBlank()) {
+            glossaryStatusText.setTextColor(
+                MaterialColors.getColor(
+                    glossaryStatusText,
+                    com.google.android.material.R.attr.colorOnSurfaceVariant
+                )
+            )
+            glossaryStatusText.setText(R.string.glossary_status_empty)
+            return@with
+        }
+        val parsed = TranslationGlossary.parse(rawText)
+        val count = parsed.terms.size
+        val warnings = parsed.warnings
+        if (warnings.isEmpty()) {
+            glossaryStatusText.setTextColor(
+                ContextCompat.getColor(this@ApiConfigActivity, R.color.on_mode_online)
+            )
+            glossaryStatusText.text = getString(
+                R.string.glossary_status_valid,
+                count,
+                parsed.detectedFormat
+            )
+        } else {
+            glossaryStatusText.setTextColor(
+                ContextCompat.getColor(this@ApiConfigActivity, R.color.warning_text)
+            )
+            val preview = warnings.take(MAX_GLOSSARY_WARNING_PREVIEW).joinToString("\n")
+            val suffix = if (warnings.size > MAX_GLOSSARY_WARNING_PREVIEW) {
+                "\n" + getString(
+                    R.string.glossary_status_warnings_more,
+                    warnings.size - MAX_GLOSSARY_WARNING_PREVIEW
+                )
+            } else {
+                ""
+            }
+            glossaryStatusText.text = if (count == 0) {
+                getString(R.string.glossary_status_warnings_only, warnings.size, preview + suffix)
+            } else {
+                getString(
+                    R.string.glossary_status_with_warnings,
+                    count,
+                    parsed.detectedFormat,
+                    warnings.size,
+                    preview + suffix
+                )
+            }
+        }
     }
 
     private fun updateHttpWarning() = with(binding) {
@@ -208,9 +370,13 @@ class ApiConfigActivity : AppCompatActivity() {
         responsePathLayout.error = null
         extraHeadersLayout.error = null
         timeoutLayout.error = null
+        testSampleLayout.error = null
     }
 
-    private fun buildValidatedConfig(requireComplete: Boolean): TranslatorConfig? = with(binding) {
+    private fun buildValidatedConfig(
+        requireComplete: Boolean,
+        requireModelForOpenAi: Boolean = true
+    ): TranslatorConfig? = with(binding) {
         clearErrors()
         val enabled = enableApiSwitch.isChecked
         val endpoint = endpointInput.text?.toString().orEmpty().trim()
@@ -249,7 +415,7 @@ class ApiConfigActivity : AppCompatActivity() {
                 authHeaderInput.requestFocus()
                 return null
             }
-            if (selectedProtocol == ApiProtocol.OPENAI_COMPAT && model.isBlank()) {
+            if (requireModelForOpenAi && selectedProtocol == ApiProtocol.OPENAI_COMPAT && model.isBlank()) {
                 modelLayout.error = getString(R.string.missing_model)
                 modelInput.requestFocus()
                 return null
@@ -260,7 +426,10 @@ class ApiConfigActivity : AppCompatActivity() {
                 return null
             }
             if (selectedProtocol == ApiProtocol.CUSTOM_JSON) {
-                if (!template.contains("{{texts_json}}") && !template.contains("{{text}}")) {
+                if (!template.contains("{{items_json}}") &&
+                    !template.contains("{{texts_json}}") &&
+                    !template.contains("{{text}}")
+                ) {
                     bodyTemplateLayout.error = getString(R.string.invalid_template)
                     bodyTemplateInput.requestFocus()
                     return null
@@ -286,7 +455,14 @@ class ApiConfigActivity : AppCompatActivity() {
             requestBodyTemplate = template,
             responseJsonPath = responsePath,
             timeoutMillis = timeoutSec * 1_000L,
-            extraHeaders = headers
+            extraHeaders = headers,
+            structuredJsonOutput = structuredJsonSwitch.isChecked,
+            historyContextEnabled = historyContextSwitch.isChecked,
+            historyMaxPages = selectedHistoryMaxPages.coerceIn(0, TranslatorConfig.MAX_HISTORY_PAGES),
+            historyTokenBudget = loadedHistoryTokenBudget,
+            glossaryMode = selectedGlossaryMode,
+            glossaryRawText = glossaryInput.text?.toString().orEmpty(),
+            visionContextEnabled = visionContextSwitch.isChecked
         )
     }
 
@@ -305,43 +481,277 @@ class ApiConfigActivity : AppCompatActivity() {
         return result
     }
 
-    private fun runConnectionTest() {
+    private fun onFetchModelsClicked() {
+        val existing = activeModelsJob
+        if (existing != null && existing.isActive) {
+            existing.cancel()
+            activeModelsJob = null
+            binding.fetchModelsButton.setText(R.string.fetch_models_button)
+            renderModelsCancelled()
+            return
+        }
+
+        val draft = buildValidatedConfig(requireComplete = true, requireModelForOpenAi = false) ?: return
+        binding.fetchModelsButton.setText(R.string.fetching_models_cancel)
+        binding.testResultCard.isVisible = false
+
+        val job = lifecycleScope.launch {
+            try {
+                val result = ApiTestClient.fetchModels(draft)
+                if (result.success) {
+                    showSearchableModelPicker(result.models)
+                } else {
+                    renderModelsError(result)
+                }
+            } catch (_: CancellationException) {
+                // 用户取消或页面销毁
+            } finally {
+                if (activeModelsJob === coroutineContext[Job]) {
+                    activeModelsJob = null
+                    binding.fetchModelsButton.isEnabled = selectedProtocol == ApiProtocol.OPENAI_COMPAT
+                    binding.fetchModelsButton.setText(R.string.fetch_models_button)
+                }
+            }
+        }
+        activeModelsJob = job
+    }
+
+    private fun showSearchableModelPicker(models: List<String>) {
+        modelPickerDialog?.dismiss()
+        val padPx = (18 * resources.displayMetrics.density).toInt()
+        val gapPx = (8 * resources.displayMetrics.density).toInt()
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(padPx, gapPx, padPx, 0)
+        }
+        val searchInput = EditText(this).apply {
+            hint = getString(R.string.model_picker_search_hint)
+            isSingleLine = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val emptyView = TextView(this).apply {
+            text = getString(R.string.model_picker_empty)
+            setPadding(0, padPx, 0, padPx)
+            isVisible = false
+        }
+        val filtered = ArrayList<String>(models)
+        val adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, filtered)
+        val listView = ListView(this).apply {
+            this.adapter = adapter
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (280 * resources.displayMetrics.density).toInt()
+            )
+        }
+        container.addView(searchInput)
+        container.addView(emptyView)
+        container.addView(listView)
+
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle(getString(R.string.model_picker_title, models.size))
+            .setView(container)
+            .setNegativeButton(R.string.model_picker_close, null)
+            .create()
+
+        searchInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                val query = s?.toString().orEmpty().trim()
+                filtered.clear()
+                if (query.isEmpty()) {
+                    filtered.addAll(models)
+                } else {
+                    filtered.addAll(models.filter { it.contains(query, ignoreCase = true) })
+                }
+                emptyView.isVisible = filtered.isEmpty()
+                adapter.notifyDataSetChanged()
+            }
+        })
+
+        listView.setOnItemClickListener { _, _, position, _ ->
+            val picked = filtered.getOrNull(position) ?: return@setOnItemClickListener
+            binding.modelInput.setText(picked)
+            binding.modelLayout.error = null
+            dialog.dismiss()
+        }
+
+        dialog.setOnDismissListener {
+            if (modelPickerDialog === dialog) modelPickerDialog = null
+        }
+        modelPickerDialog = dialog
+        dialog.show()
+    }
+
+    private fun onTestApiClicked() {
+        val existing = activeTestJob
+        if (existing != null && existing.isActive) {
+            existing.cancel()
+            activeTestJob = null
+            binding.testApiButton.setText(R.string.test_api_button)
+            renderTestCancelled()
+            return
+        }
+
         val draft = buildValidatedConfig(requireComplete = true) ?: return
-        binding.testApiButton.isEnabled = false
-        binding.testApiButton.setText(R.string.testing_api_button)
+        val sampleText = binding.testSampleInput.text?.toString().orEmpty().trim()
+        if (sampleText.isEmpty()) {
+            binding.testSampleLayout.error = getString(R.string.missing_test_sample)
+            binding.testSampleInput.requestFocus()
+            return
+        }
+
+        binding.testApiButton.setText(R.string.cancel_test_button)
         binding.testResultCard.isVisible = false
 
         val targetLang = LangCode.fromCode(intent.getStringExtra(EXTRA_TARGET_LANG))
             .takeUnless { it == LangCode.AUTO } ?: LangCode.ZH_CN
 
-        lifecycleScope.launch {
-            val result = TranslatorRegistry.onlineTranslator().testConnection(draft, targetLang)
-            binding.testApiButton.isEnabled = true
-            binding.testApiButton.setText(R.string.test_api_button)
-            binding.testResultCard.isVisible = true
-            result.fold(
-                onSuccess = { translated ->
-                    binding.testResultText.text = getString(R.string.test_api_success, translated)
-                },
-                onFailure = { error ->
-                    binding.testResultText.text = getString(
-                        R.string.test_api_failed,
-                        error.message ?: error.javaClass.simpleName
-                    )
+        // 仅使用未保存表单草稿直连真实在线 API，绝不保存参数、绝不切换引擎、绝不回退离线 ML Kit。
+        val job = lifecycleScope.launch {
+            try {
+                val result = ApiTestClient.testTranslate(
+                    config = draft,
+                    sampleText = sampleText,
+                    sourceLang = LangCode.AUTO,
+                    targetLang = targetLang
+                )
+                renderTestResult(result)
+            } catch (_: CancellationException) {
+                // 用户取消或页面销毁
+            } finally {
+                if (activeTestJob === coroutineContext[Job]) {
+                    activeTestJob = null
+                    binding.testApiButton.isEnabled = true
+                    binding.testApiButton.setText(R.string.test_api_button)
                 }
-            )
-            binding.scrollView.post {
-                binding.scrollView.smoothScrollTo(0, binding.testResultCard.bottom)
             }
+        }
+        activeTestJob = job
+    }
+
+    private fun renderTestResult(result: ApiTestResult) = with(binding) {
+        testResultCard.isVisible = true
+        val color = when {
+            result.success -> ContextCompat.getColor(this@ApiConfigActivity, R.color.on_mode_online)
+            result.errorCategory == ApiTestErrorCategory.CANCELLED ->
+                ContextCompat.getColor(this@ApiConfigActivity, R.color.warning_text)
+            else -> MaterialColors.getColor(testResultTitle, androidx.appcompat.R.attr.colorError)
+        }
+        testResultTitle.setTextColor(color)
+        testResultTitle.text = when {
+            result.success -> getString(R.string.test_api_success_title)
+            result.errorCategory == ApiTestErrorCategory.CANCELLED -> getString(R.string.test_api_cancelled_title)
+            else -> getString(
+                R.string.test_api_failed_title,
+                result.errorCategory?.displayName ?: ApiTestErrorCategory.HTTP_ERROR.displayName
+            )
+        }
+
+        val reqModelLabel = result.requestedModel ?: getString(R.string.test_value_none)
+        testRequestedModelText.isVisible = true
+        testRequestedModelText.text = getString(R.string.test_requested_model, reqModelLabel)
+
+        testResponseModelText.isVisible = true
+        testResponseModelText.text = getString(R.string.test_response_model, result.responseModelLabel)
+
+        val mismatch = result.modelMismatchNotice
+        testModelMismatchText.isVisible = !mismatch.isNullOrBlank()
+        testModelMismatchText.text = mismatch.orEmpty()
+
+        testMetaText.isVisible = true
+        testMetaText.text = if (result.httpStatus != null) {
+            getString(R.string.test_meta_status_latency, result.httpStatus, result.latencyMs)
+        } else {
+            getString(R.string.test_meta_no_status_latency, result.latencyMs)
+        }
+
+        testResultText.text = if (result.success) {
+            getString(R.string.test_api_translated, result.translatedText.orEmpty())
+        } else {
+            getString(R.string.test_api_failed, result.errorMessage.orEmpty())
+        }
+        scrollToResult()
+    }
+
+    private fun renderTestCancelled() = with(binding) {
+        val sampleText = testSampleInput.text?.toString().orEmpty().trim()
+        val draft = TranslatorConfig(
+            protocol = selectedProtocol,
+            modelOrAppId = modelInput.text?.toString().orEmpty().trim()
+        )
+        renderTestResult(ApiTestClient.cancelledResult(sampleText, draft))
+    }
+
+    private fun renderModelsError(result: ApiModelsResult) = with(binding) {
+        testResultCard.isVisible = true
+        val errorColor = MaterialColors.getColor(testResultTitle, androidx.appcompat.R.attr.colorError)
+        testResultTitle.setTextColor(errorColor)
+        testResultTitle.text = getString(
+            R.string.fetch_models_failed_title,
+            result.errorCategory?.displayName ?: ApiTestErrorCategory.HTTP_ERROR.displayName
+        )
+        testRequestedModelText.isVisible = false
+        testResponseModelText.isVisible = false
+        testModelMismatchText.isVisible = false
+        testMetaText.isVisible = result.latencyMs > 0L || result.httpStatus != null
+        testMetaText.text = if (result.httpStatus != null) {
+            getString(R.string.test_meta_status_latency, result.httpStatus, result.latencyMs)
+        } else {
+            getString(R.string.test_meta_no_status_latency, result.latencyMs)
+        }
+        testResultText.text = getString(R.string.fetch_models_failed_detail, result.errorMessage.orEmpty())
+        scrollToResult()
+    }
+
+    private fun renderModelsCancelled() = with(binding) {
+        testResultCard.isVisible = true
+        testResultTitle.setTextColor(ContextCompat.getColor(this@ApiConfigActivity, R.color.warning_text))
+        testResultTitle.setText(R.string.fetch_models_cancelled_title)
+        testRequestedModelText.isVisible = false
+        testResponseModelText.isVisible = false
+        testModelMismatchText.isVisible = false
+        testMetaText.isVisible = false
+        testResultText.setText(R.string.fetch_models_cancelled_detail)
+        scrollToResult()
+    }
+
+    private fun scrollToResult() {
+        binding.scrollView.post {
+            binding.scrollView.smoothScrollTo(0, binding.testResultCard.bottom)
         }
     }
 
     private fun clearAndSwitchToOffline() {
+        activeTestJob?.cancel()
+        activeModelsJob?.cancel()
+        resetEnhancementFieldsToDefaults()
         TranslatorRegistry.clearOnlineConfig(this)
         Toast.makeText(this, R.string.cleared_api, Toast.LENGTH_SHORT).show()
         setResult(RESULT_OK)
         finish()
     }
+
+    private fun resetEnhancementFieldsToDefaults() = with(binding) {
+        val defaults = TranslatorConfig(providerId = TranslatorRegistry.PROVIDER_ONLINE, enabled = false)
+        selectedHistoryMaxPages = defaults.historyMaxPages
+        loadedHistoryTokenBudget = defaults.historyTokenBudget
+        selectedGlossaryMode = defaults.glossaryMode
+        structuredJsonSwitch.isChecked = defaults.structuredJsonOutput
+        historyContextSwitch.isChecked = defaults.historyContextEnabled
+        historyMaxPagesMenu.setText(getString(historyOptionFor(defaults.historyMaxPages).labelRes), false)
+        glossaryModeMenu.setText(defaults.glossaryMode.displayName, false)
+        glossaryInput.setText(defaults.glossaryRawText)
+        visionContextSwitch.isChecked = defaults.visionContextEnabled
+        updateGlossaryStatus(defaults.glossaryRawText)
+    }
+
+    private fun historyOptionFor(pages: Int): HistoryPageOption =
+        HISTORY_PAGE_OPTIONS.firstOrNull { it.pages == pages }
+            ?: HISTORY_PAGE_OPTIONS.first { it.pages == TranslatorConfig.DEFAULT_HISTORY_MAX_PAGES }
 
     private fun saveConfig() {
         val config = buildValidatedConfig(requireComplete = false) ?: return
@@ -363,7 +773,16 @@ class ApiConfigActivity : AppCompatActivity() {
         setOnItemClickListener { _, _, index, _ -> onSelected(options[index]) }
     }
 
+    private data class HistoryPageOption(val pages: Int, val labelRes: Int)
+
     companion object {
         const val EXTRA_TARGET_LANG = "extra_target_lang"
+        private const val MAX_GLOSSARY_WARNING_PREVIEW = 3
+        private val HISTORY_PAGE_OPTIONS = listOf(
+            HistoryPageOption(0, R.string.history_pages_0),
+            HistoryPageOption(2, R.string.history_pages_2),
+            HistoryPageOption(3, R.string.history_pages_3_recommended),
+            HistoryPageOption(5, R.string.history_pages_5)
+        )
     }
 }

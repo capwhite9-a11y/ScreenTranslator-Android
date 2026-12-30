@@ -6,7 +6,10 @@ import com.screentrans.app.model.Mask2D
 import com.screentrans.app.model.PixelBox
 import com.screentrans.app.model.TextRegion
 import com.screentrans.app.ocr.TextOrientation
+import kotlin.math.PI
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /** Seed inside padded OCR boxes, but check connectivity across the whole safe interior. */
 object GlyphMaskExtractor {
@@ -94,11 +97,17 @@ object GlyphMaskExtractor {
                     (bgLuma - luma).coerceAtLeast(0)
                 }
                 val colorDiff = maxChannelDiff(c, bg)
-                val score = maxOf(directionalDiff, (colorDiff * 0.85f).roundToInt()).coerceIn(0, 255)
+                val euclidDiff = sqrt(rgbDistSq(c, bg).toDouble()).roundToInt()
+                // 同时覆盖深色字芯、彩色字迹以及带白/亮色描边的高对比外沿（避免单向亮度差漏掉描边或蓝色 AA 边缘）
+                val score = maxOf(
+                    directionalDiff,
+                    (colorDiff * 0.90f).roundToInt(),
+                    (euclidDiff * 0.65f).roundToInt()
+                ).coerceIn(0, 255)
                 pixelContrast[idx] = score
                 pixelColorDiff[idx] = colorDiff
 
-                if (starts[idx] && (score >= 12 || colorDiff >= 14)) {
+                if (starts[idx] && (score >= 10 || colorDiff >= 12 || euclidDiff >= 16)) {
                     inkContrastHist[score]++
                     inkCandidateCount++
                 }
@@ -108,17 +117,17 @@ object GlyphMaskExtractor {
         if (inkCandidateCount == 0) return null
         val inkPeak = histogramPercentile(inkContrastHist, inkCandidateCount, 0.85)
         val coreThreshold = if (solid) {
-            (inkPeak * 0.10f).coerceIn(10f, 24f).roundToInt()
+            (inkPeak * 0.09f).coerceIn(9f, 22f).roundToInt()
         } else {
-            (inkPeak * 0.14f).coerceIn(14f, 30f).roundToInt()
+            (inkPeak * 0.12f).coerceIn(12f, 26f).roundToInt()
         }
         val edgeThreshold = if (solid) {
-            (inkPeak * 0.04f).coerceIn(5f, 12f).roundToInt()
+            (inkPeak * 0.03f).coerceIn(4f, 10f).roundToInt()
         } else {
-            (inkPeak * 0.06f).coerceIn(8f, 16f).roundToInt()
+            (inkPeak * 0.045f).coerceIn(5f, 12f).roundToInt()
         }
         val weak = BooleanArray(roiSize) { i ->
-            insideEroded[i] && (pixelContrast[i] >= edgeThreshold || pixelColorDiff[i] >= edgeThreshold + 2)
+            insideEroded[i] && (pixelContrast[i] >= edgeThreshold || pixelColorDiff[i] >= edgeThreshold + 1)
         }
         val visited = BooleanArray(roiSize)
         val keptGlyph = BooleanArray(roiSize)
@@ -129,6 +138,7 @@ object GlyphMaskExtractor {
             var tail = 0
             var borderContactCount = 0
             var outsideSeedCount = 0
+            var insideSeedCount = 0
             var hasCore = false
             visited[start] = true
             queue[tail++] = start
@@ -136,7 +146,7 @@ object GlyphMaskExtractor {
                 val i = queue[head++]
                 val x = i % roiW
                 val y = i / roiW
-                if (!seedMask[i]) outsideSeedCount++
+                if (!seedMask[i]) outsideSeedCount++ else insideSeedCount++
                 if (pixelContrast[i] >= coreThreshold || pixelColorDiff[i] >= coreThreshold + 2) {
                     hasCore = true
                 }
@@ -154,11 +164,12 @@ object GlyphMaskExtractor {
                 }
                 if (pixelTouchesBorder) borderContactCount++
             }
-            // 仅排除真正属于外部气泡边框/长线稿的连通域（大量像素位于 seedMask 外且紧贴边界）；
-            // 绝不因为字形边缘的抗锯齿灰边擦到 erodedMask 内沿就把整个日文字丢弃导致残影！
+            // 仅排除真正属于外部气泡边框/长线稿的连通域（绝大多数像素在 seedMask 外且紧贴边界）；
+            // 绝不因大字号汉字/感叹号或英文笔画擦到 erodedMask 内沿就把字形丢弃导致残影！
             val isExternalBorderLine = borderContactCount > 0 &&
-                outsideSeedCount * 100 >= tail * 50 &&
-                borderContactCount * 100 >= tail * 30
+                outsideSeedCount * 100 >= tail * 75 &&
+                borderContactCount * 100 >= tail * 40 &&
+                insideSeedCount < 8
             if (!isExternalBorderLine && (solid || hasCore || tail > 1)) {
                 for (j in 0 until tail) {
                     val px = queue[j]
@@ -169,10 +180,10 @@ object GlyphMaskExtractor {
 
         val baseDilate = maxOf(
             2,
-            (estimatedGlyphSize * 0.09f).roundToInt(),
-            (1.6f * density).roundToInt()
+            (estimatedGlyphSize * 0.10f).roundToInt(),
+            (1.8f * density).roundToInt()
         )
-        val dilateRadius = (if (solid) baseDilate + 1 else baseDilate).coerceIn(2, 6)
+        val dilateRadius = (if (solid) baseDilate + 1 else baseDilate).coerceIn(2, 7)
         val workW = roiW
         val workH = roiH
         val workEroded = insideEroded
@@ -218,21 +229,46 @@ object GlyphMaskExtractor {
         var maxX = -1
         var maxY = -1
 
-        for (wy in 0 until workH) {
-            val row = wy * workW
-            for (wx in 0 until workW) {
-                val idx = row + wx
-                if (!workEroded[idx]) continue
-                val a = if (dilatedCore[idx]) {
-                    255
-                } else if (gradient && pixelColorDiff[idx] <= 3) {
+        // 严格保证：字形核心与抗锯齿晕圈（dilatedCore 内）100% 不透明（alpha = 255）；
+        // 仅在 LIGHT_GRADIENT 模式下，于 dilatedCore 严格外侧的 1~2px 纯净底色环上施加平滑余弦羽化。
+        val featherRing1 = (0.5 * (1.0 + cos(PI * 1.0 / 3.0)) * 255.0).roundToInt().coerceIn(1, 254)
+        val featherRing2 = (0.5 * (1.0 + cos(PI * 2.0 / 3.0)) * 255.0).roundToInt().coerceIn(1, 254)
+        val ring1 = BooleanArray(workW * workH)
+
+        if (gradient) {
+            for (wy in 0 until workH) {
+                val row = wy * workW
+                for (wx in 0 until workW) {
+                    val idx = row + wx
+                    if (!workEroded[idx] || dilatedCore[idx] || pixelColorDiff[idx] > 4) continue
                     val hasCoreNeighbor =
                         (wx > 0 && dilatedCore[idx - 1]) ||
                             (wx + 1 < workW && dilatedCore[idx + 1]) ||
                             (wy > 0 && dilatedCore[idx - workW]) ||
                             (wy + 1 < workH && dilatedCore[idx + workW])
-                    if (hasCoreNeighbor) 96 else 0
-                } else 0
+                    if (hasCoreNeighbor) ring1[idx] = true
+                }
+            }
+        }
+
+        for (wy in 0 until workH) {
+            val row = wy * workW
+            for (wx in 0 until workW) {
+                val idx = row + wx
+                if (!workEroded[idx]) continue
+                val a = when {
+                    dilatedCore[idx] -> 255
+                    gradient && ring1[idx] -> featherRing1
+                    gradient && pixelColorDiff[idx] <= 3 -> {
+                        val hasRing1Neighbor =
+                            (wx > 0 && ring1[idx - 1]) ||
+                                (wx + 1 < workW && ring1[idx + 1]) ||
+                                (wy > 0 && ring1[idx - workW]) ||
+                                (wy + 1 < workH && ring1[idx + workW])
+                        if (hasRing1Neighbor) featherRing2 else 0
+                    }
+                    else -> 0
+                }
                 if (a > 0) {
                     workAlpha[idx] = a.toByte()
                     if (wx < minX) minX = wx
@@ -329,7 +365,7 @@ object GlyphMaskExtractor {
         val downColor = IntArray(size)
         val downDist = IntArray(size)
 
-        // 水平扫描（左右）
+        // 水平扫描（左右）：要求低局部梯度，防止 AA 灰边/描边像素污染局部背景估计
         for (ly in 0 until roiH) {
             val gy = roi.top + ly
             val row = ly * roiW
@@ -343,11 +379,12 @@ object GlyphMaskExtractor {
                     lastX = -1
                     continue
                 }
+                val sample = image.pixels[imgRow + gx]
                 val clean = !isInsideAnyBox(gx, gy, lineBoxes) &&
-                    maxChannelDiff(image.getPixel(gx, gy), fallbackBgColor) <= 48
+                    isCleanGradientSample(image, gx, gy, sample, fallbackBgColor)
                 if (clean) {
                     lastX = gx
-                    lastC = image.pixels[imgRow + gx]
+                    lastC = sample
                 }
                 val lx = gx - roi.left
                 if (lx in 0 until roiW && lastX >= 0) {
@@ -363,11 +400,12 @@ object GlyphMaskExtractor {
                     lastX = -1
                     continue
                 }
+                val sample = image.pixels[imgRow + gx]
                 val clean = !isInsideAnyBox(gx, gy, lineBoxes) &&
-                    maxChannelDiff(image.getPixel(gx, gy), fallbackBgColor) <= 48
+                    isCleanGradientSample(image, gx, gy, sample, fallbackBgColor)
                 if (clean) {
                     lastX = gx
-                    lastC = image.pixels[imgRow + gx]
+                    lastC = sample
                 }
                 val lx = gx - roi.left
                 if (lx in 0 until roiW && lastX >= 0) {
@@ -389,11 +427,12 @@ object GlyphMaskExtractor {
                     lastY = -1
                     continue
                 }
+                val sample = image.pixels[gy * image.width + gx]
                 val clean = !isInsideAnyBox(gx, gy, lineBoxes) &&
-                    maxChannelDiff(image.getPixel(gx, gy), fallbackBgColor) <= 48
+                    isCleanGradientSample(image, gx, gy, sample, fallbackBgColor)
                 if (clean) {
                     lastY = gy
-                    lastC = image.pixels[gy * image.width + gx]
+                    lastC = sample
                 }
                 val ly = gy - roi.top
                 if (ly in 0 until roiH && lastY >= 0) {
@@ -409,11 +448,12 @@ object GlyphMaskExtractor {
                     lastY = -1
                     continue
                 }
+                val sample = image.pixels[gy * image.width + gx]
                 val clean = !isInsideAnyBox(gx, gy, lineBoxes) &&
-                    maxChannelDiff(image.getPixel(gx, gy), fallbackBgColor) <= 48
+                    isCleanGradientSample(image, gx, gy, sample, fallbackBgColor)
                 if (clean) {
                     lastY = gy
-                    lastC = image.pixels[gy * image.width + gx]
+                    lastC = sample
                 }
                 val ly = gy - roi.top
                 if (ly in 0 until roiH && lastY >= 0) {
@@ -461,6 +501,23 @@ object GlyphMaskExtractor {
             }
         }
         return out
+    }
+
+    private fun isCleanGradientSample(
+        image: ArgbImage,
+        gx: Int,
+        gy: Int,
+        sample: Int,
+        fallbackBgColor: Int
+    ): Boolean {
+        val diff = maxChannelDiff(sample, fallbackBgColor)
+        if (diff > 80) return false
+        var maxGrad = 0
+        if (gx > 0) maxGrad = maxOf(maxGrad, maxChannelDiff(sample, image.getPixel(gx - 1, gy)))
+        if (gx + 1 < image.width) maxGrad = maxOf(maxGrad, maxChannelDiff(sample, image.getPixel(gx + 1, gy)))
+        if (gy > 0) maxGrad = maxOf(maxGrad, maxChannelDiff(sample, image.getPixel(gx, gy - 1)))
+        if (gy + 1 < image.height) maxGrad = maxOf(maxGrad, maxChannelDiff(sample, image.getPixel(gx, gy + 1)))
+        return if (diff <= 48) maxGrad <= 14 else maxGrad <= 10
     }
 
     private fun isInsideAnyBox(gx: Int, gy: Int, boxes: List<PixelBox>): Boolean {

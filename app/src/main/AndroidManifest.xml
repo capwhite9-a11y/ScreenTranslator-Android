@@ -32,6 +32,16 @@
             android:parentActivityName=".MainActivity"
             android:windowSoftInputMode="adjustResize" />
 
+        <activity
+            android:name=".overlay.FullTextReaderActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:finishOnTaskLaunch="true"
+            android:theme="@style/Theme.ScreenTranslator" />
+
         <service
             android:name="com.screentrans.app.service.TranslatorForegroundService"
             android:exported="false"

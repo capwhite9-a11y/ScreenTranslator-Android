@@ -1,0 +1,589 @@
+package com.screentrans.app.translator
+
+import com.screentrans.app.model.ApiProtocol
+import com.screentrans.app.model.ArgbImage
+import com.screentrans.app.model.BackgroundKind
+import com.screentrans.app.model.FrameCaptureMetadata
+import com.screentrans.app.model.LangCode
+import com.screentrans.app.model.Mask2D
+import com.screentrans.app.model.PixelBox
+import com.screentrans.app.model.RegionRole
+import com.screentrans.app.model.RegionStatus
+import com.screentrans.app.model.TextRegion
+import com.screentrans.app.model.TranslationItem
+import com.screentrans.app.model.TranslationRequest
+import com.screentrans.app.model.TranslatorConfig
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.runBlocking
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+class TranslationContentFilterTest {
+
+    private lateinit var server: MockWebServer
+    private val capturedBodies = ConcurrentLinkedQueue<String>()
+    private val online = ConfigurableApiTranslator()
+
+    @Volatile
+    private var dispatcherHandler: (RecordedRequest, String) -> MockResponse = { _, _ ->
+        MockResponse().setResponseCode(500).setBody("{}")
+    }
+
+    private val defaultMeta = FrameCaptureMetadata(
+        frameId = 9001L,
+        timestampMs = 1_700_000_000_000L,
+        captureWidth = 1080,
+        captureHeight = 2400,
+        contentBoundsInFrame = PixelBox(0, 0, 1080, 2400),
+        screenWidth = 1080,
+        screenHeight = 2400,
+        safeScreenBounds = PixelBox(0, 96, 1080, 2320)
+    )
+
+    @Before
+    fun setUp() {
+        capturedBodies.clear()
+        server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val raw = request.body.readUtf8()
+                capturedBodies.add(raw)
+                return dispatcherHandler(request, raw)
+            }
+        }
+        server.start()
+    }
+
+    @After
+    fun tearDown() {
+        if (::server.isInitialized) server.shutdown()
+    }
+
+    @Test
+    fun classifyRegion_blocksChromeUrlsSystemBarsOverlaysPageCountersAndDoorplates() {
+        val overlayBox = PixelBox(860, 1000, 1040, 1140)
+        val cases = listOf(
+            // 系统安全区外（状态栏 & 导航栏）
+            region("r_sys_clock", "10:55", PixelBox(48, 24, 160, 72)) to ContentFilterCategory.SYSTEM_BAR_OR_NAV_CONTROL,
+            region("r_sys_battery", "98%", PixelBox(930, 24, 1020, 72)) to ContentFilterCategory.SYSTEM_BAR_OR_NAV_CONTROL,
+            region("r_sys_nav", "返回", PixelBox(180, 2335, 290, 2388)) to ContentFilterCategory.SYSTEM_BAR_OR_NAV_CONTROL,
+            // 浏览器地址栏带（含带锁图标、OCR 点号空格、未知 TLD 截断）
+            region("r_addr_https", "https://reader-demo.example/chapter/42", PixelBox(140, 130, 880, 195)) to ContentFilterCategory.ADDRESS_BAR_OR_BROWSER_CHROME,
+            region("r_addr_omnibox", "🔒 m.comic-sample.net/read/889 12", PixelBox(120, 132, 920, 198)) to ContentFilterCategory.ADDRESS_BAR_OR_BROWSER_CHROME,
+            region("r_addr_ocr_space", "m . site-demo . org / view / 15", PixelBox(130, 135, 900, 198)) to ContentFilterCategory.ADDRESS_BAR_OR_BROWSER_CHROME,
+            region("r_addr_unknown_tld", "portal.internalhost", PixelBox(160, 135, 580, 192)) to ContentFilterCategory.ADDRESS_BAR_OR_BROWSER_CHROME,
+            region("r_addr_hint", "搜索或输入网址", PixelBox(180, 135, 620, 192)) to ContentFilterCategory.ADDRESS_BAR_OR_BROWSER_CHROME,
+            // 正文区内明确 URL 与保守拦截的不确定地址
+            region("r_body_url", "https://promo.example.org/app", PixelBox(180, 900, 760, 960)) to ContentFilterCategory.UI_URL_OR_DOMAIN,
+            region("r_uncertain_host", "mirror-site.internal", PixelBox(180, 980, 560, 1030)) to ContentFilterCategory.UNCERTAIN_UI_ADDRESS,
+            // 本应用自有浮层控件
+            region("r_own_overlay", "译", PixelBox(900, 1030, 990, 1110)) to ContentFilterCategory.APP_OWN_UI,
+            region("r_own_banner", "已提交原位嵌字", PixelBox(180, 500, 520, 560)) to ContentFilterCategory.APP_OWN_UI,
+            // 阅读器页码
+            region("r_page_ratio", "12/36", PixelBox(880, 2210, 1010, 2265)) to ContentFilterCategory.READER_PAGE_NUMBER,
+            region("r_page_p", "P.12", PixelBox(880, 2210, 990, 2265)) to ContentFilterCategory.READER_PAGE_NUMBER,
+            region("r_page_zh", "第12页", PixelBox(460, 2215, 620, 2265)) to ContentFilterCategory.READER_PAGE_NUMBER,
+            region("r_page_dash", "- 12 -", PixelBox(470, 2215, 610, 2265)) to ContentFilterCategory.READER_PAGE_NUMBER,
+            // 独立背景门牌号（无气泡上下文）
+            region("r_door_01", "01", PixelBox(260, 740, 320, 790)) to ContentFilterCategory.STANDALONE_DOORPLATE_OR_SIGN_NUMBER,
+            region("r_door_02", "02", PixelBox(510, 740, 570, 790)) to ContentFilterCategory.STANDALONE_DOORPLATE_OR_SIGN_NUMBER,
+            region("r_door_04", "04", PixelBox(760, 740, 820, 790)) to ContentFilterCategory.STANDALONE_DOORPLATE_OR_SIGN_NUMBER,
+            // 边缘水印
+            region("r_watermark", "© 2026 Sample Studio", PixelBox(680, 2180, 1020, 2230)) to ContentFilterCategory.WATERMARK_OR_CHROME_NOISE
+        )
+
+        for ((candidate, expectedCategory) in cases) {
+            val decision = TranslationContentFilter.classifyRegion(
+                region = candidate,
+                meta = defaultMeta,
+                excludedOverlayBoxes = listOf(overlayBox),
+                isOnlineTarget = true
+            )
+            assertEquals(
+                "区域 ${candidate.regionId}（${candidate.mergedSourceText}）分类不符：${decision.reason}",
+                expectedCategory,
+                decision.category
+            )
+        }
+    }
+
+    @Test
+    fun classifyRegion_edgeToEdgeFullscreen_stillFiltersDrawnStatusBarClockAndBattery() {
+        val fullMeta = defaultMeta.copy(safeScreenBounds = PixelBox(0, 0, 1080, 2400))
+        val clock = region("r_edge_clock", "10:55", PixelBox(48, 22, 160, 68))
+        val battery = region("r_edge_battery", "98%", PixelBox(930, 22, 1020, 68))
+        val signal = region("r_edge_signal", "5G", PixelBox(840, 22, 910, 68))
+        val composite = region("r_edge_combo", "10:55 5G 98%", PixelBox(48, 22, 420, 68))
+
+        for (item in listOf(clock, battery, signal, composite)) {
+            val decision = TranslationContentFilter.classifyRegion(item, fullMeta, isOnlineTarget = true)
+            assertEquals(ContentFilterCategory.SYSTEM_BAR_OR_NAV_CONTROL, decision.category)
+        }
+    }
+
+    @Test
+    fun classifyRegion_neverOverfiltersDialogueBodyNumbersOrShortForeignSpeech() {
+        val bubbleBox = PixelBox(260, 640, 620, 860)
+        val dummyMask = Mask2D(bubbleBox.left, bubbleBox.top, 2, 2, byteArrayOf(-1, -1, -1, -1))
+        val bodyNumberWithMask = region("r_bubble_num_mask", "42", PixelBox(400, 720, 470, 775)).copy(
+            bubbleBoundsInFrame = bubbleBox,
+            bubbleMask = dummyMask,
+            backgroundKind = BackgroundKind.SOLID_BUBBLE
+        )
+        val paddedNumberWithMask = region("r_bubble_02_mask", "02", PixelBox(400, 720, 470, 775)).copy(
+            bubbleBoundsInFrame = bubbleBox,
+            bubbleMask = dummyMask,
+            backgroundKind = BackgroundKind.SOLID_BUBBLE
+        )
+        val narrationNum = region("r_narration_num", "12", PixelBox(260, 880, 320, 930)).copy(
+            role = RegionRole.NARRATION
+        )
+
+        val keepList = listOf(
+            region("r_d1", "去 02 号房", PixelBox(220, 600, 560, 670)),
+            region("r_d2", "Room 02", PixelBox(220, 700, 460, 760)),
+            region("r_d3", "02号室へ", PixelBox(220, 780, 460, 840)),
+            region("r_d4", "3日後", PixelBox(220, 860, 420, 920)),
+            region("r_d5", "Meet at 02:30", PixelBox(220, 940, 580, 1000)),
+            region("r_d6", "No!", PixelBox(220, 1020, 330, 1080)),
+            region("r_d7", "はい", PixelBox(220, 1100, 330, 1160)),
+            region("r_d8", "坐！", PixelBox(220, 1180, 330, 1240)),
+            region("r_d9", "Wait...what?", PixelBox(220, 1260, 540, 1320)),
+            region("r_d10", "Mr. Tanaka", PixelBox(220, 1340, 500, 1400)),
+            region("r_d11", "Mr.kim", PixelBox(220, 1420, 420, 1480)),
+            region("r_d12", "Vol.2", PixelBox(220, 1500, 360, 1560)),
+            region("r_d13", "第3章", PixelBox(220, 1580, 380, 1640)),
+            region("r_d14", "5/12", PixelBox(220, 1660, 340, 1715)),
+            region("r_d15", "I think you.re right", PixelBox(220, 1740, 620, 1800)),
+            region("r_d16", "But I'm sweating...", PixelBox(220, 1820, 620, 1880)),
+            region("r_d17", "10:55", PixelBox(220, 1900, 360, 1960)),
+            bodyNumberWithMask,
+            paddedNumberWithMask,
+            narrationNum
+        )
+
+        for (candidate in keepList) {
+            val decision = TranslationContentFilter.classifyRegion(candidate, defaultMeta, isOnlineTarget = true)
+            assertEquals(
+                "正文候选 ${candidate.regionId}（${candidate.mergedSourceText}）被误过滤：${decision.category} / ${decision.reason}",
+                ContentFilterCategory.KEEP,
+                decision.category
+            )
+        }
+    }
+
+    @Test
+    fun classifyRegion_withPixels_distinguishesSpeechBubbleNumberFromDoorplateBadge() {
+        val width = 420
+        val height = 420
+        val grayBg = 0xFF707070.toInt()
+        val white = 0xFFFFFFFF.toInt()
+        val black = 0xFF181818.toInt()
+        val woodDoor = 0xFF6B4C35.toInt()
+        val badgeTan = 0xFFD9C7A3.toInt()
+        val pixels = IntArray(width * height) { grayBg }
+
+        // 1. 左侧绘制带黑边的白色对白气泡（180x140），内含数字 "42"
+        val bLeft = 20
+        val bTop = 30
+        val bRight = 200
+        val bBottom = 170
+        for (y in bTop..bBottom) {
+            for (x in bLeft..bRight) {
+                val isBorder = x <= bLeft + 3 || x >= bRight - 3 || y <= bTop + 3 || y >= bBottom - 3
+                pixels[y * width + x] = if (isBorder) black else white
+            }
+        }
+        val numInBubbleBox = PixelBox(92, 86, 128, 114)
+        for (y in numInBubbleBox.top until numInBubbleBox.bottom step 6) {
+            for (x in numInBubbleBox.left until numInBubbleBox.right step 6) {
+                pixels[y * width + x] = black
+            }
+        }
+
+        // 2. 右侧绘制木门上的小门牌底框（54x42），内含数字 "02"
+        val dLeft = 260
+        val dTop = 210
+        val dRight = 380
+        val dBottom = 380
+        for (y in dTop..dBottom) {
+            for (x in dLeft..dRight) {
+                pixels[y * width + x] = woodDoor
+            }
+        }
+        val pLeft = 294
+        val pTop = 250
+        val pRight = 346
+        val pBottom = 290
+        for (y in pTop..pBottom) {
+            for (x in pLeft..pRight) {
+                pixels[y * width + x] = badgeTan
+            }
+        }
+        val doorplateBox = PixelBox(304, 258, 336, 282)
+        for (y in doorplateBox.top until doorplateBox.bottom step 5) {
+            for (x in doorplateBox.left until doorplateBox.right step 5) {
+                pixels[y * width + x] = black
+            }
+        }
+
+        val image = ArgbImage(width, height, pixels)
+        val meta = FrameCaptureMetadata(
+            frameId = 9002L,
+            timestampMs = 1L,
+            captureWidth = width,
+            captureHeight = height,
+            contentBoundsInFrame = PixelBox(0, 0, width, height)
+        )
+
+        val bubbleNum = region("r_px_bubble", "42", numInBubbleBox)
+        val doorNum = region("r_px_door", "02", doorplateBox)
+
+        assertEquals(
+            ContentFilterCategory.KEEP,
+            TranslationContentFilter.classifyRegion(bubbleNum, meta, image = image).category
+        )
+        assertEquals(
+            ContentFilterCategory.STANDALONE_DOORPLATE_OR_SIGN_NUMBER,
+            TranslationContentFilter.classifyRegion(doorNum, meta, image = image).category
+        )
+    }
+
+    @Test
+    fun mockWebServer_batchPath_excludesAllNonBodyItemsAndKeepsBodyDialogueAndNumbers() = runBlocking {
+        val bubbleBox = PixelBox(180, 1280, 560, 1520)
+        val mask = Mask2D(bubbleBox.left, bubbleBox.top, 2, 2, byteArrayOf(-1, -1, -1, -1))
+        val regions = listOf(
+            region("r_url", "https://sample-reader.example/ch/9", PixelBox(120, 130, 880, 195)),
+            region("r_uncertain", "private-mirror.localdomain", PixelBox(140, 205, 620, 260)),
+            region("r_clock", "10:55", PixelBox(48, 24, 150, 72)),
+            region("r_battery", "98%", PixelBox(930, 24, 1020, 72)),
+            region("r_page", "12/36", PixelBox(880, 2210, 1010, 2265)),
+            region("r_door_01", "01", PixelBox(200, 620, 260, 670)),
+            region("r_door_02", "02", PixelBox(440, 620, 500, 670)),
+            region("r_door_04", "04", PixelBox(680, 620, 740, 670)),
+            region("r_body_room", "去 02 号房", PixelBox(200, 900, 560, 970)),
+            region("r_body_time", "Meet at 02:30", PixelBox(200, 1020, 580, 1090)),
+            region("r_body_num", "42", PixelBox(330, 1370, 410, 1430)).copy(
+                bubbleBoundsInFrame = bubbleBox,
+                bubbleMask = mask,
+                backgroundKind = BackgroundKind.SOLID_BUBBLE
+            ),
+            region("r_body_short", "No!", PixelBox(620, 1370, 740, 1430))
+        )
+
+        val filterResult = TranslationContentFilter.filterRegionsForTranslation(
+            regions = regions,
+            meta = defaultMeta,
+            isOnlineTarget = true
+        )
+        assertEquals(4, filterResult.translatableCount)
+        assertEquals(8, filterResult.filteredCount)
+
+        // 被过滤项标记 FILTERED_NON_BODY，禁止擦除且不计入成功数
+        for (entry in filterResult.filteredEntries) {
+            assertEquals(RegionStatus.FILTERED_NON_BODY, entry.region.status)
+            assertFalse(TranslationContentFilter.shouldEraseRegion(entry.region))
+            assertFalse(TranslationContentFilter.isCountableTranslatedSuccess(entry.region))
+            assertTrue(entry.region.sentToTranslatorText.isEmpty())
+            assertTrue(entry.region.translatedText.isEmpty())
+            assertTrue(entry.region.diagnostics?.filterCategory.orEmpty().isNotBlank())
+        }
+
+        // MockWebServer 仅返回通过过滤的 4 条译文
+        dispatcherHandler = { _, _ ->
+            val arr = JSONArray()
+                .put(JSONObject().put("id", "r_body_room").put("translation", "去 02 号房"))
+                .put(JSONObject().put("id", "r_body_time").put("translation", "02:30 见"))
+                .put(JSONObject().put("id", "r_body_num").put("translation", "42"))
+                .put(JSONObject().put("id", "r_body_short").put("translation", "不！"))
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json; charset=utf-8")
+                .setBody(openAiContentReply(arr.toString()))
+        }
+
+        val items = filterResult.translatableRegions.map {
+            TranslationItem(it.regionId, it.mergedSourceText)
+        }
+        val outcome = TranslatorRegistry.translateRegionsWithCache(
+            items = items,
+            sourceLang = LangCode.AUTO,
+            targetLang = LangCode.ZH_CN,
+            onlineConfig = apiConfig(),
+            offline = NoOpOfflineDouble(),
+            online = online,
+            providerId = TranslatorRegistry.PROVIDER_ONLINE,
+            cache = TranslationMemoryCache()
+        ).getOrThrow()
+
+        assertEquals(1, capturedBodies.size)
+        val rawRequestBody = capturedBodies.single()
+        // 非正文绝不出现在实际发出的 HTTP 请求体中
+        assertFalse(rawRequestBody.contains("sample-reader.example"))
+        assertFalse(rawRequestBody.contains("private-mirror.localdomain"))
+        assertFalse(rawRequestBody.contains("10:55"))
+        assertFalse(rawRequestBody.contains("98%"))
+        assertFalse(rawRequestBody.contains("12/36"))
+        assertFalse(rawRequestBody.contains("r_door_01"))
+        assertFalse(rawRequestBody.contains("r_door_02"))
+        assertFalse(rawRequestBody.contains("r_door_04"))
+        // 正文及正文内数字必须完整送达（OpenAI messages[1].content 为转义 JSON 字符串）
+        assertTrue(rawRequestBody.contains("去 02 号房"))
+        assertTrue(rawRequestBody.contains("Meet at 02:30"))
+        assertTrue(rawRequestBody.contains("\\\"42\\\"") || rawRequestBody.contains("\"42\""))
+        assertTrue(rawRequestBody.contains("No!"))
+
+        // 统计有效翻译成功数时仅计入正文 4 条，不包含 8 条过滤项
+        val mergedForUi = filterResult.allRegionsForDisplay.map { r ->
+            if (r.status == RegionStatus.FILTERED_NON_BODY) r
+            else r.copy(translatedText = outcome.translationsById[r.regionId].orEmpty())
+        }
+        assertEquals(4, TranslationContentFilter.countTranslatedSuccess(mergedForUi))
+    }
+
+    @Test
+    fun mockWebServer_singleItemAndRetryAndCachePaths_neverLeakFilteredEntries() = runBlocking {
+        val cache = TranslationMemoryCache()
+        val cfg = apiConfig()
+        val offline = NoOpOfflineDouble()
+
+        // 1. 单条路径：非正文单条过滤后发 0 次 HTTP 请求
+        val singleUrlRegion = listOf(
+            region("r_single_url", "https://addr-bar.example/page/1", PixelBox(120, 130, 860, 195))
+        )
+        val singleFiltered = TranslationContentFilter.filterRegionsForTranslation(singleUrlRegion, defaultMeta)
+        assertEquals(0, singleFiltered.translatableCount)
+        assertEquals(1, singleFiltered.filteredCount)
+        val singleOutcome = TranslatorRegistry.translateRegionsWithCache(
+            items = singleFiltered.translatableRegions.map { TranslationItem(it.regionId, it.mergedSourceText) },
+            sourceLang = LangCode.AUTO,
+            targetLang = LangCode.ZH_CN,
+            onlineConfig = cfg,
+            offline = offline,
+            online = online,
+            providerId = TranslatorRegistry.PROVIDER_ONLINE,
+            cache = cache
+        ).getOrThrow()
+        assertTrue(capturedBodies.isEmpty())
+        assertTrue(singleOutcome.translationsById.isEmpty())
+
+        // 2. 重试路径 + 纵深防御 sanitizeRequestForOnline：即使上游在重试前误带非正文，也绝不发出
+        val attempts = AtomicInteger(0)
+        dispatcherHandler = { _, _ ->
+            if (attempts.incrementAndGet() == 1) {
+                MockResponse().setResponseCode(500).setBody("{}")
+            } else {
+                val arr = JSONArray()
+                    .put(JSONObject().put("id", "r_retry_ok").put("translation", "去 02 号房"))
+                MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "application/json; charset=utf-8")
+                    .setBody(openAiContentReply(arr.toString()))
+            }
+        }
+        val retryRegions = mapOf(
+            "r_retry_door" to region("r_retry_door", "02", PixelBox(500, 740, 560, 790)),
+            "r_retry_ok" to region("r_retry_ok", "去 02 号房", PixelBox(220, 900, 560, 970))
+        )
+        val dirtyRetryRequest = TranslationRequest(
+            texts = listOf("https://leaked.example/read", "02", "12/36", "mirror.internalhost", "去 02 号房"),
+            sourceLang = LangCode.AUTO,
+            targetLang = LangCode.ZH_CN,
+            items = listOf(
+                TranslationItem("r_retry_url", "https://leaked.example/read"),
+                TranslationItem("r_retry_door", "02"),
+                TranslationItem("r_retry_page", "12/36"),
+                TranslationItem("r_retry_uncertain", "mirror.internalhost"),
+                TranslationItem("r_retry_ok", "去 02 号房")
+            )
+        )
+        val sanitized = TranslationContentFilter.sanitizeRequestForOnline(
+            request = dirtyRetryRequest,
+            meta = defaultMeta,
+            regionById = retryRegions
+        )
+        assertEquals(listOf(4), sanitized.keptIndices)
+        assertEquals(listOf("去 02 号房"), sanitized.request.texts)
+
+        // 模拟失败后重试一次
+        val firstAttempt = online.translateBatch(sanitized.request, cfg)
+        assertTrue(firstAttempt.isFailure)
+        val secondAttempt = online.translateBatch(sanitized.request, cfg)
+        assertEquals(listOf("去 02 号房"), secondAttempt.getOrThrow())
+        assertEquals(2, capturedBodies.size)
+        for (body in capturedBodies) {
+            assertFalse(body.contains("leaked.example"))
+            assertFalse(body.contains("r_retry_door"))
+            assertFalse(body.contains("12/36"))
+            assertFalse(body.contains("mirror.internalhost"))
+            assertTrue(body.contains("去 02 号房"))
+        }
+
+        // 3. 缓存路径：预置 URL/门牌缓存不会被返回，也不会产生 HTTP 请求或写入缓存
+        capturedBodies.clear()
+        val mixedCacheRegions = listOf(
+            region("r_cache_url", "https://cached-url.example/1", PixelBox(120, 130, 860, 195)),
+            region("r_cache_door", "04", PixelBox(500, 740, 560, 790)),
+            region("r_cache_body", "はい", PixelBox(260, 1100, 360, 1160))
+        )
+        val filteredCache = TranslationContentFilter.filterRegionsForTranslation(mixedCacheRegions, defaultMeta)
+        val outbound = TranslationContentFilter.filterOutboundItems(
+            items = filteredCache.translatableRegions.map { TranslationItem(it.regionId, it.mergedSourceText) },
+            meta = defaultMeta,
+            isOnlineTarget = true,
+            regionById = mixedCacheRegions.associateBy { it.regionId }
+        )
+        assertEquals(listOf("r_cache_body"), outbound.allowedItems.map { it.regionId })
+        assertTrue(outbound.blockedItems.isEmpty())
+
+        dispatcherHandler = { _, _ ->
+            val arr = JSONArray()
+                .put(JSONObject().put("id", "r_cache_body").put("translation", "好的"))
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json; charset=utf-8")
+                .setBody(openAiContentReply(arr.toString()))
+        }
+        val firstCacheRun = TranslatorRegistry.translateRegionsWithCache(
+            items = outbound.allowedItems,
+            sourceLang = LangCode.JA,
+            targetLang = LangCode.ZH_CN,
+            onlineConfig = cfg,
+            offline = offline,
+            online = online,
+            providerId = TranslatorRegistry.PROVIDER_ONLINE,
+            cache = cache
+        ).getOrThrow()
+        assertEquals("好的", firstCacheRun.translationsById["r_cache_body"])
+        assertFalse(firstCacheRun.translationsById.containsKey("r_cache_url"))
+        assertFalse(firstCacheRun.translationsById.containsKey("r_cache_door"))
+        assertEquals(1, cache.size())
+        assertEquals(1, capturedBodies.size)
+        assertFalse(capturedBodies.single().contains("cached-url.example"))
+        assertFalse(capturedBodies.single().contains("r_cache_door"))
+
+        // 再次翻译相同帧：正文命中缓存（0 新增 HTTP 请求），URL/门牌仍被过滤且不在结果中
+        val secondCacheRun = TranslatorRegistry.translateRegionsWithCache(
+            items = outbound.allowedItems,
+            sourceLang = LangCode.JA,
+            targetLang = LangCode.ZH_CN,
+            onlineConfig = cfg,
+            offline = offline,
+            online = online,
+            providerId = TranslatorRegistry.PROVIDER_ONLINE,
+            cache = cache
+        ).getOrThrow()
+        assertEquals(1, capturedBodies.size)
+        assertTrue("r_cache_body" in secondCacheRun.cachedRegionIds)
+        assertEquals(1, cache.size())
+    }
+
+    @Test
+    fun sanitizeRequestForOnline_textOnlyDefenseInDepth_keepsPlainDigitsAndShortText() {
+        val request = TranslationRequest(
+            texts = listOf(
+                "https://bad.example.com/read",
+                "unknown.internal",
+                "12/36",
+                "10:55 5G 98%",
+                "42",
+                "去 02 号房",
+                "No!",
+                "坐！"
+            ),
+            sourceLang = LangCode.AUTO,
+            targetLang = LangCode.ZH_CN
+        )
+        val sanitized = TranslationContentFilter.sanitizeRequestForOnline(request)
+        assertEquals(listOf("42", "去 02 号房", "No!", "坐！"), sanitized.request.texts)
+        assertEquals(listOf(4, 5, 6, 7), sanitized.keptIndices)
+        assertEquals(ContentFilterCategory.UI_URL_OR_DOMAIN, sanitized.blockedByIndex[0]?.category)
+        assertEquals(ContentFilterCategory.UNCERTAIN_UI_ADDRESS, sanitized.blockedByIndex[1]?.category)
+        assertEquals(ContentFilterCategory.READER_PAGE_NUMBER, sanitized.blockedByIndex[2]?.category)
+        assertEquals(ContentFilterCategory.SYSTEM_BAR_OR_NAV_CONTROL, sanitized.blockedByIndex[3]?.category)
+    }
+
+    @Test
+    fun mockWebServer_deepLAndCustomJson_alsoExcludeFilteredItemsFromOutboundBody() = runBlocking {
+        val rawReq = TranslationRequest(
+            texts = listOf("https://top-bar.example/page", "去 02 号房", "12/36"),
+            sourceLang = LangCode.AUTO,
+            targetLang = LangCode.ZH_CN
+        )
+        val sanitized = TranslationContentFilter.sanitizeRequestForOnline(rawReq)
+        assertEquals(listOf("去 02 号房"), sanitized.request.texts)
+
+        dispatcherHandler = { request, _ ->
+            if (request.path == "/v2/translate") {
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody("""{"translations":[{"text":"Go to room 02"}]}""")
+            } else {
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody("""{"translations":["Go to room 02"]}""")
+            }
+        }
+
+        val deepLCfg = apiConfig(ApiProtocol.DEEPL, "/v2/translate")
+        val customCfg = apiConfig(ApiProtocol.CUSTOM_JSON, "/custom").copy(
+            requestBodyTemplate = TranslatorConfig.DEFAULT_JSON_BODY_TEMPLATE,
+            responseJsonPath = "translations"
+        )
+        assertEquals(listOf("Go to room 02"), online.translateBatch(sanitized.request, deepLCfg).getOrThrow())
+        assertEquals(listOf("Go to room 02"), online.translateBatch(sanitized.request, customCfg).getOrThrow())
+        assertEquals(2, capturedBodies.size)
+        for (body in capturedBodies) {
+            assertFalse(body.contains("top-bar.example"))
+            assertFalse(body.contains("12/36"))
+            assertTrue(body.contains("去 02 号房"))
+        }
+    }
+
+    private fun region(id: String, text: String, box: PixelBox): TextRegion = TextRegion(
+        regionId = id,
+        frameId = defaultMeta.frameId,
+        rawOcrText = text,
+        mergedSourceText = text,
+        sourceBoundsInFrame = box
+    )
+
+    private fun apiConfig(
+        protocol: ApiProtocol = ApiProtocol.OPENAI_COMPAT,
+        path: String = "/v1/chat/completions"
+    ): TranslatorConfig = TranslatorConfig(
+        enabled = true,
+        protocol = protocol,
+        endpointUrl = server.url(path).toString(),
+        apiKey = "test-secret-key-do-not-leak",
+        modelOrAppId = "mock-model",
+        timeoutMillis = 5_000L
+    )
+
+    private fun openAiContentReply(content: String): String = JSONObject()
+        .put("choices", JSONArray().put(JSONObject().put("message", JSONObject().put("content", content))))
+        .toString()
+
+    private class NoOpOfflineDouble : TranslationEngine {
+        override val id = TranslatorRegistry.PROVIDER_OFFLINE
+        override val displayName = "离线替身"
+        override val description = ""
+        override fun isConfigured(config: TranslatorConfig) = true
+        override suspend fun translateBatch(
+            request: TranslationRequest,
+            config: TranslatorConfig
+        ): Result<List<String>> = Result.success(request.texts.map { "offline:$it" })
+    }
+}

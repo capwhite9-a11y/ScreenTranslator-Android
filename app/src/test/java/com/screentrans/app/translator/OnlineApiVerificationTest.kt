@@ -2,7 +2,9 @@ package com.screentrans.app.translator
 
 import com.screentrans.app.model.ApiProtocol
 import com.screentrans.app.model.AuthMode
+import com.screentrans.app.model.GlossaryInjectMode
 import com.screentrans.app.model.LangCode
+import com.screentrans.app.model.PixelBox
 import com.screentrans.app.model.TranslationItem
 import com.screentrans.app.model.TranslationRequest
 import com.screentrans.app.model.TranslatorConfig
@@ -55,6 +57,7 @@ class OnlineApiVerificationTest {
 
     @Before
     fun startServer() {
+        TranslatorRegistry.clearTranslationHistory()
         server = MockWebServer()
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
@@ -103,10 +106,10 @@ class OnlineApiVerificationTest {
         assertEquals(MODEL, sent.body.getString("model"))
         val messages = sent.body.getJSONArray("messages")
         assertEquals("system", messages.getJSONObject(0).getString("role"))
-        assertEquals(config.systemPrompt, messages.getJSONObject(0).getString("content"))
+        assertTrue(messages.getJSONObject(0).getString("content").contains(config.systemPrompt))
         assertEquals("user", messages.getJSONObject(1).getString("role"))
         assertEquals(ocr.texts, openAiInput(sent.body))
-        val input = JSONObject(messages.getJSONObject(1).getString("content"))
+        val input = lastUserPayloadJson(sent.body)
         assertEquals(ocr.sourceLang.code, input.getString("source"))
         assertEquals(ocr.targetLang.code, input.getString("target"))
     }
@@ -271,18 +274,25 @@ class OnlineApiVerificationTest {
         val sent = requests.single()
         val messages = sent.body.getJSONArray("messages")
         val systemPrompt = messages.getJSONObject(0).getString("content")
-        assertTrue(systemPrompt.contains("""[{"id":"f1_r0","translation":"..."}]"""))
-        val userInput = JSONObject(messages.getJSONObject(1).getString("content"))
+        assertTrue(systemPrompt.contains("""{"translations":[{"id":"<regionId>","translation":"<translated text>"}]}"""))
+        val userInput = lastUserPayloadJson(sent.body)
         assertEquals(ocr.sourceLang.code, userInput.getString("source"))
         assertEquals(ocr.targetLang.code, userInput.getString("target"))
         assertFalse(userInput.has("texts"))
         assertEquals(regionItems, openAiInputItems(sent.body))
 
-        // 兼容纯字符串数组响应（长度严格一致）
-        reply = Reply(200, openAiReply(translated))
+        // 兼容纯字符串数组对象响应（含 regionId 契约优先使用 OBJECT_WITH_TRANSLATIONS_ARRAY）
+        val wrapped = JSONObject().put(
+            "translations",
+            JSONArray()
+                .put(JSONObject().put("id", "f1_r0").put("translation", translated[0]))
+                .put(JSONObject().put("id", "f1_r1").put("translation", translated[1]))
+                .put(JSONObject().put("id", "f1_r2").put("translation", translated[2]))
+        )
+        reply = Reply(200, openAiContentReply(wrapped.toString()))
         assertEquals(translated, online.translateBatch(regionRequest, cfg).getOrThrow())
 
-        // 兼容单条文本兜底（expected == 1）
+        // 兼容 ID Map 对象响应（expected == 1）
         val singleItem = TranslationItem("f1_r0", ocr.texts[0])
         val singleReq = TranslationRequest(
             texts = listOf(singleItem.text),
@@ -290,7 +300,7 @@ class OnlineApiVerificationTest {
             targetLang = LangCode.ZH_CN,
             items = listOf(singleItem)
         )
-        reply = Reply(200, openAiContentReply(translated[0]))
+        reply = Reply(200, openAiContentReply(JSONObject().put("f1_r0", translated[0]).toString()))
         assertEquals(listOf(translated[0]), online.translateBatch(singleReq, cfg).getOrThrow())
     }
 
@@ -685,8 +695,8 @@ class OnlineApiVerificationTest {
             result
         )
         val systemContent = requests.single().body.getJSONArray("messages").getJSONObject(0).getString("content")
-        assertTrue(systemContent.contains("sequential manga dialogue"))
-        assertTrue(systemContent.contains("regionId"))
+        assertTrue(systemContent.contains("manga and screen dialogue"))
+        assertTrue(systemContent.contains("<regionId>"))
     }
 
     @Test
@@ -880,6 +890,881 @@ class OnlineApiVerificationTest {
         ), remote.translationsById)
     }
 
+    @Test
+    fun testFetchModels_normalizesUrlsWithoutDuplicateV1_andDeduplicatesIds() = runBlocking {
+        val modelsPayload = JSONObject().put(
+            "data",
+            JSONArray()
+                .put(JSONObject().put("id", "gpt-4o-mini"))
+                .put(JSONObject().put("id", "  "))
+                .put(JSONObject().put("id", "deepseek-chat"))
+                .put(JSONObject().put("id", "gpt-4o-mini"))
+                .put(JSONObject().put("id", " deepseek-chat "))
+                .put(JSONObject().put("id", 123))
+                .put(JSONObject())
+                .put(JSONObject().put("id", "qwen-plus"))
+        ).toString()
+        reply = Reply(200, modelsPayload)
+
+        val cases = listOf(
+            "/v1" to "/v1/models",
+            "/v1/" to "/v1/models",
+            "/v1/chat/completions" to "/v1/models",
+            "/v1/completions" to "/v1/models",
+            "/v1/responses" to "/v1/models",
+            "/v1/models" to "/v1/models",
+            "/" to "/v1/models",
+            "/chat/completions" to "/models"
+        )
+        for ((inputPath, expectedPath) in cases) {
+            requests.clear()
+            val draft = config(path = inputPath).copy(enabled = false, modelOrAppId = "")
+            val result = ApiTestClient.fetchModels(draft)
+            assertTrue("Expected success for $inputPath: ${result.errorMessage}", result.success)
+            assertEquals(200, result.httpStatus)
+            assertTrue("Latency must be > 0", result.latencyMs > 0L)
+            assertEquals(listOf("gpt-4o-mini", "deepseek-chat", "qwen-plus"), result.models)
+            val sent = requests.single()
+            assertEquals("GET", sent.method)
+            assertEquals(expectedPath, sent.path)
+            assertFalse("Must never duplicate /v1/v1/models", sent.path.contains("/v1/v1/models"))
+            assertEquals("Bearer $TEST_KEY", sent.authorization)
+        }
+
+        // 非标准网关路径：拒绝瞎猜，给出明确提示
+        requests.clear()
+        val nonStandard = config(path = "/custom-gateway/infer").copy(enabled = false, modelOrAppId = "")
+        val nonStandardResult = ApiTestClient.fetchModels(nonStandard)
+        assertFalse(nonStandardResult.success)
+        assertEquals(ApiTestErrorCategory.INVALID_CONFIG, nonStandardResult.errorCategory)
+        assertTrue(requests.isEmpty())
+
+        // 非 OpenAI 协议：不误伤 DeepL / Custom JSON 配置
+        val deepLModels = ApiTestClient.fetchModels(config(ApiProtocol.DEEPL, "/v2/translate"))
+        assertFalse(deepLModels.success)
+        assertEquals(ApiTestErrorCategory.INVALID_CONFIG, deepLModels.errorCategory)
+        val customModels = ApiTestClient.fetchModels(config(ApiProtocol.CUSTOM_JSON, "/custom"))
+        assertFalse(customModels.success)
+        assertEquals(ApiTestErrorCategory.INVALID_CONFIG, customModels.errorCategory)
+        assertTrue(requests.isEmpty())
+    }
+
+    @Test
+    fun testFetchModels404_categorizesNotFound_andManualModelTestStillSucceeds() = runBlocking {
+        // 1. /v1/models 返回 404
+        reply = Reply(404, "Not found for key $TEST_KEY $TEST_HEADER")
+        val modelsDraft = config(path = "/v1").copy(enabled = false, modelOrAppId = "")
+        val modelsResult = ApiTestClient.fetchModels(modelsDraft)
+        assertFalse(modelsResult.success)
+        assertEquals(ApiTestErrorCategory.NOT_FOUND_404, modelsResult.errorCategory)
+        assertEquals(404, modelsResult.httpStatus)
+        assertTrue(modelsResult.latencyMs > 0L)
+        assertFalse(modelsResult.errorMessage.orEmpty().contains(TEST_KEY))
+        assertFalse(modelsResult.errorMessage.orEmpty().contains(TEST_HEADER))
+        assertEquals("/v1/models", requests.single().path)
+
+        // 2. 用户仍可手填模型并通过未保存 Base URL (/v1) 真实试译成功
+        requests.clear()
+        reply = Reply(
+            200,
+            JSONObject()
+                .put("model", "manual-model-v1")
+                .put(
+                    "choices",
+                    JSONArray().put(
+                        JSONObject().put(
+                            "message",
+                            JSONObject().put("content", JSONArray(listOf("图书馆九点开门。")).toString())
+                        )
+                    )
+                )
+                .toString()
+        )
+        val manualDraft = config(path = "/v1").copy(enabled = false, modelOrAppId = "manual-model-v1")
+        val testResult = ApiTestClient.testTranslate(manualDraft)
+        assertTrue("Expected manual test success: ${testResult.errorMessage}", testResult.success)
+        assertEquals(200, testResult.httpStatus)
+        assertTrue(testResult.latencyMs > 0L)
+        assertEquals(ApiTestClient.DEFAULT_TEST_SAMPLE_TEXT, testResult.sampleText)
+        assertEquals("manual-model-v1", testResult.requestedModel)
+        assertEquals("manual-model-v1", testResult.responseModel)
+        assertEquals("manual-model-v1", testResult.responseModelLabel)
+        assertFalse(testResult.hasModelMismatch)
+        assertEquals("图书馆九点开门。", testResult.translatedText)
+        val sent = requests.single()
+        assertEquals("POST", sent.method)
+        assertEquals("/v1/chat/completions", sent.path)
+        assertEquals(listOf("The library opens at nine."), openAiInput(sent.body))
+    }
+
+    @Test
+    fun testRealTestTranslate_200WithEmptyContentOrBlankBody_failsWithoutOfflineFallback() = runBlocking {
+        val draft = config(path = "/v1/chat/completions").copy(enabled = false)
+
+        // 1. HTTP 200 但 choices[0].message.content 为空字符串，且服务端返回了 model
+        reply = Reply(
+            200,
+            JSONObject()
+                .put("model", MODEL)
+                .put(
+                    "choices",
+                    JSONArray().put(JSONObject().put("message", JSONObject().put("content", "")))
+                )
+                .toString()
+        )
+        val emptyContent = ApiTestClient.testTranslate(draft)
+        assertFalse(emptyContent.success)
+        assertEquals(ApiTestErrorCategory.PARSE_OR_EMPTY_RESPONSE, emptyContent.errorCategory)
+        assertEquals(200, emptyContent.httpStatus)
+        assertEquals(MODEL, emptyContent.responseModel)
+        assertNull(emptyContent.translatedText)
+        assertTrue(emptyContent.latencyMs > 0L)
+
+        // 2. HTTP 200 但译文数组内为空白字符串
+        reply = Reply(
+            200,
+            JSONObject()
+                .put("model", MODEL)
+                .put(
+                    "choices",
+                    JSONArray().put(
+                        JSONObject().put(
+                            "message",
+                            JSONObject().put("content", JSONArray(listOf("   ")).toString())
+                        )
+                    )
+                )
+                .toString()
+        )
+        val blankArrayItem = ApiTestClient.testTranslate(draft)
+        assertFalse(blankArrayItem.success)
+        assertEquals(ApiTestErrorCategory.PARSE_OR_EMPTY_RESPONSE, blankArrayItem.errorCategory)
+        assertEquals(200, blankArrayItem.httpStatus)
+        assertEquals(MODEL, blankArrayItem.responseModel)
+        assertNull(blankArrayItem.translatedText)
+
+        // 3. HTTP 200 但响应体完全为空
+        reply = Reply(200, "  \n ")
+        val blankBody = ApiTestClient.testTranslate(draft)
+        assertFalse(blankBody.success)
+        assertEquals(ApiTestErrorCategory.PARSE_OR_EMPTY_RESPONSE, blankBody.errorCategory)
+        assertEquals(200, blankBody.httpStatus)
+        assertNull(blankBody.responseModel)
+        assertEquals(ApiTestResult.SERVER_MODEL_NOT_RETURNED, blankBody.responseModelLabel)
+    }
+
+    @Test
+    fun testRealTestTranslate_missingResponseModel_displaysServerNotReturned() = runBlocking {
+        val draft = config(path = "/v1/chat/completions").copy(enabled = false)
+
+        val variants = listOf(
+            // 缺失 model 字段
+            JSONObject().put(
+                "choices",
+                JSONArray().put(
+                    JSONObject().put("message", JSONObject().put("content", "[\"图书馆九点开门。\"]"))
+                )
+            ),
+            // model 为 null
+            JSONObject().put("model", JSONObject.NULL).put(
+                "choices",
+                JSONArray().put(
+                    JSONObject().put("message", JSONObject().put("content", "[\"图书馆九点开门。\"]"))
+                )
+            ),
+            // model 为空白字符串
+            JSONObject().put("model", "   ").put(
+                "choices",
+                JSONArray().put(
+                    JSONObject().put("message", JSONObject().put("content", "[\"图书馆九点开门。\"]"))
+                )
+            ),
+            // model 非字符串
+            JSONObject().put("model", 42).put(
+                "choices",
+                JSONArray().put(
+                    JSONObject().put("message", JSONObject().put("content", "[\"图书馆九点开门。\"]"))
+                )
+            )
+        )
+
+        for (body in variants) {
+            reply = Reply(200, body.toString())
+            val result = ApiTestClient.testTranslate(draft)
+            assertTrue(result.success)
+            assertEquals(MODEL, result.requestedModel)
+            assertNull("缺失或非法 model 不得用请求值冒充", result.responseModel)
+            assertEquals("服务端未返回", result.responseModelLabel)
+            assertFalse(result.hasModelMismatch)
+            assertNull(result.modelMismatchNotice)
+        }
+    }
+
+    @Test
+    fun testRealTestTranslate_mismatchedResponseModel_preservesBothAndShowsAliasNotice() = runBlocking {
+        val draft = config(path = "/v1/chat/completions").copy(
+            enabled = false,
+            modelOrAppId = "gpt-4o-mini"
+        )
+        reply = Reply(
+            200,
+            JSONObject()
+                .put("model", "gpt-4o-mini-2024-07-18")
+                .put(
+                    "choices",
+                    JSONArray().put(
+                        JSONObject().put("message", JSONObject().put("content", "[\"图书馆九点开门。\"]"))
+                    )
+                )
+                .toString()
+        )
+
+        val result = ApiTestClient.testTranslate(draft)
+        assertTrue(result.success)
+        assertEquals("gpt-4o-mini", result.requestedModel)
+        assertEquals("gpt-4o-mini-2024-07-18", result.responseModel)
+        assertEquals("gpt-4o-mini-2024-07-18", result.responseModelLabel)
+        assertTrue(result.hasModelMismatch)
+        val notice = result.modelMismatchNotice.orEmpty()
+        assertTrue(notice.contains("gpt-4o-mini"))
+        assertTrue(notice.contains("gpt-4o-mini-2024-07-18"))
+        assertTrue(notice.contains("别名") || notice.contains("网关"))
+        assertTrue(notice.contains("未独立验证"))
+    }
+
+    @Test
+    fun testRealTestTranslate_errorCategoriesAndTimeout_redactApiKey() = runBlocking {
+        val statusCases = listOf(
+            401 to ApiTestErrorCategory.AUTH_401,
+            403 to ApiTestErrorCategory.PERMISSION_403,
+            404 to ApiTestErrorCategory.NOT_FOUND_404,
+            429 to ApiTestErrorCategory.RATE_LIMIT_OR_QUOTA_429
+        )
+        for ((code, expectedCategory) in statusCases) {
+            reply = Reply(code, "error Bearer $TEST_KEY custom=$TEST_HEADER sample=The library opens at nine.")
+            val draft = config(path = "/v1/chat/completions").copy(
+                enabled = false,
+                extraHeaders = mapOf("X-API-Key" to TEST_KEY, "Authorization" to TEST_HEADER)
+            )
+            val result = ApiTestClient.testTranslate(draft)
+            assertFalse(result.success)
+            assertEquals(expectedCategory, result.errorCategory)
+            assertEquals(code, result.httpStatus)
+            assertTrue(result.latencyMs > 0L)
+            assertFalse("API key leaked for HTTP $code", result.errorMessage.orEmpty().contains(TEST_KEY))
+            assertFalse("Auth header leaked for HTTP $code", result.errorMessage.orEmpty().contains(TEST_HEADER))
+        }
+
+        // 超时
+        reply = Reply(200, openAiReply(listOf("图书馆九点开门。")), delayMillis = 3_000L)
+        val timeoutDraft = config(path = "/v1/chat/completions").copy(
+            enabled = false,
+            timeoutMillis = 2_000L
+        )
+        val timeoutResult = ApiTestClient.testTranslate(timeoutDraft)
+        assertFalse(timeoutResult.success)
+        assertEquals(ApiTestErrorCategory.TIMEOUT_OR_NETWORK, timeoutResult.errorCategory)
+        assertNull(timeoutResult.httpStatus)
+        assertTrue(timeoutResult.latencyMs > 0L)
+        assertFalse(timeoutResult.errorMessage.orEmpty().contains(TEST_KEY))
+    }
+
+    @Test
+    fun testCrossOriginRedirect_doesNotForwardAuthorizationOrCustomAuthHeaders() = runBlocking {
+        val targetServer = MockWebServer()
+        targetServer.start()
+        try {
+            val targetUrl = targetServer.url("/steal").toString()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse =
+                    MockResponse()
+                        .setResponseCode(302)
+                        .setHeader("Location", targetUrl)
+                        .setBody("redirecting $TEST_KEY")
+            }
+
+            val draft = config(path = "/v1/chat/completions").copy(
+                enabled = false,
+                extraHeaders = mapOf("X-API-Key" to TEST_KEY)
+            )
+            val testResult = ApiTestClient.testTranslate(draft)
+            assertFalse(testResult.success)
+            assertEquals(302, testResult.httpStatus)
+            assertEquals(ApiTestErrorCategory.HTTP_ERROR, testResult.errorCategory)
+            assertFalse(testResult.errorMessage.orEmpty().contains(TEST_KEY))
+            assertFalse(testResult.errorMessage.orEmpty().contains(targetUrl))
+            assertEquals(0, targetServer.requestCount)
+
+            val modelsResult = ApiTestClient.fetchModels(draft)
+            assertFalse(modelsResult.success)
+            assertEquals(302, modelsResult.httpStatus)
+            assertEquals(ApiTestErrorCategory.HTTP_ERROR, modelsResult.errorCategory)
+            assertFalse(modelsResult.errorMessage.orEmpty().contains(TEST_KEY))
+            assertFalse(modelsResult.errorMessage.orEmpty().contains(targetUrl))
+            assertEquals(0, targetServer.requestCount)
+        } finally {
+            targetServer.shutdown()
+        }
+    }
+
+    @Test
+    fun testFetchModelsAndTestTranslate_doNotMutateSavedConfigOrActiveEngine() = runBlocking {
+        val savedOfflineConfig = config(path = "/v1/chat/completions").copy(enabled = false)
+        val offline = OfflineDouble(listOf("离线译文"))
+        reply = Reply(
+            200,
+            JSONObject()
+                .put("model", "draft-model")
+                .put("data", JSONArray().put(JSONObject().put("id", "draft-model")))
+                .put(
+                    "choices",
+                    JSONArray().put(
+                        JSONObject().put("message", JSONObject().put("content", "[\"在线测试译文\"]"))
+                    )
+                )
+                .toString()
+        )
+
+        val draftConfig = savedOfflineConfig.copy(
+            enabled = true,
+            modelOrAppId = "draft-model"
+        )
+        assertTrue(ApiTestClient.fetchModels(draftConfig).success)
+        assertTrue(ApiTestClient.testTranslate(draftConfig).success)
+        assertEquals(2, requests.size)
+
+        // 原始已保存配置仍保持关闭状态，正式路由依然走离线引擎，且不发新请求
+        assertFalse(savedOfflineConfig.enabled)
+        assertEquals(MODEL, savedOfflineConfig.modelOrAppId)
+        val activeOutcome = TranslatorRegistry.translateWithCacheAndMeta(
+            request = TranslationRequest(listOf("Hello"), LangCode.EN, LangCode.ZH_CN),
+            onlineConfig = savedOfflineConfig,
+            offline = offline,
+            online = online,
+            providerId = TranslatorRegistry.PROVIDER_AUTO
+        ).getOrThrow()
+        assertEquals(TranslatorRegistry.PROVIDER_OFFLINE, activeOutcome.engineId)
+        assertTrue(activeOutcome.usedOfflineFallback)
+        assertEquals(listOf("离线译文"), activeOutcome.translations)
+        assertEquals(2, requests.size)
+    }
+
+    @Test
+    fun testSlidingHistoryWireOrder_andContractObjectRealignsOutOfOrderIds() = runBlocking {
+        val history = SlidingTranslationHistory()
+        val cache = TranslationMemoryCache()
+        val offline = DynamicOfflineDouble()
+        val cfg = config(path = "/v1/chat/completions").copy(
+            historyContextEnabled = true,
+            historyMaxPages = 3,
+            structuredJsonOutput = true
+        )
+
+        val page1 = listOf(
+            TranslationItem("p1_r0", "ユミ、待って！"),
+            TranslationItem("p1_r1", "今行くよ。")
+        )
+        reply = Reply(
+            200,
+            openAiContentReply(
+                JSONObject().put(
+                    "translations",
+                    JSONArray()
+                        .put(JSONObject().put("id", "p1_r1").put("translation", "我现在就来。"))
+                        .put(JSONObject().put("id", "p1_r0").put("translation", "由美，等等！"))
+                ).toString()
+            )
+        )
+        val out1 = TranslatorRegistry.translateRegionsWithCache(
+            items = page1,
+            sourceLang = LangCode.JA,
+            targetLang = LangCode.ZH_CN,
+            onlineConfig = cfg,
+            offline = offline,
+            online = online,
+            cache = cache,
+            pageSignature = "page-1",
+            history = history
+        ).getOrThrow()
+        assertEquals(mapOf("p1_r0" to "由美，等等！", "p1_r1" to "我现在就来。"), out1.translationsById)
+        assertEquals(0, out1.historyPagesUsed)
+        assertEquals(1, history.size())
+
+        val req1Messages = requests.last().body.getJSONArray("messages")
+        assertEquals(2, req1Messages.length())
+        assertEquals("system", req1Messages.getJSONObject(0).getString("role"))
+        assertEquals("user", req1Messages.getJSONObject(1).getString("role"))
+        assertEquals("json_object", requests.last().body.getJSONObject("response_format").getString("type"))
+
+        val page2 = listOf(
+            TranslationItem("p2_r0", "大丈夫？"),
+            TranslationItem("p2_r1", "うん、ありがとう。")
+        )
+        reply = Reply(
+            200,
+            openAiContentReply(
+                JSONObject().put(
+                    "translations",
+                    JSONArray()
+                        .put(JSONObject().put("id", "p2_r1").put("translation", "嗯，谢谢。"))
+                        .put(JSONObject().put("id", "p2_r0").put("translation", "你没事吧？"))
+                ).toString()
+            )
+        )
+        val out2 = TranslatorRegistry.translateRegionsWithCache(
+            items = page2,
+            sourceLang = LangCode.JA,
+            targetLang = LangCode.ZH_CN,
+            onlineConfig = cfg,
+            offline = offline,
+            online = online,
+            cache = cache,
+            pageSignature = "page-2",
+            history = history
+        ).getOrThrow()
+        assertEquals(mapOf("p2_r0" to "你没事吧？", "p2_r1" to "嗯，谢谢。"), out2.translationsById)
+        assertEquals(1, out2.historyPagesUsed)
+
+        // [system, user(page1), assistant(page1), user(page2)]
+        val req2Messages = requests.last().body.getJSONArray("messages")
+        assertEquals(4, req2Messages.length())
+        assertEquals("system", req2Messages.getJSONObject(0).getString("role"))
+        assertEquals("user", req2Messages.getJSONObject(1).getString("role"))
+        assertEquals("assistant", req2Messages.getJSONObject(2).getString("role"))
+        assertEquals("user", req2Messages.getJSONObject(3).getString("role"))
+        assertTrue(req2Messages.getJSONObject(1).getString("content").contains("p1_r0"))
+        assertTrue(req2Messages.getJSONObject(2).getString("content").contains("由美，等等！"))
+        assertEquals(page2, openAiInputItems(requests.last().body))
+    }
+
+    @Test
+    fun testGlossaryInjection_matchingOnlyInVolatileUser_vsFullInSystemPrefixBeforeHistory() = runBlocking {
+        val rawGlossary = "ユミ->由美 # 主角\nハナ->花奈 # 配角"
+        val page1 = listOf(TranslationItem("g1_r0", "ユミおはよう"))
+        val page2 = listOf(TranslationItem("g2_r0", "ユミ、大丈夫？"))
+        val offline = DynamicOfflineDouble()
+
+        // 1. MATCHING_ONLY: 仅注入本页命中的词条到易变最后一条 user 消息，不含未命中的「ハナ」
+        val matchingHistory = SlidingTranslationHistory()
+        val matchingCfg = config(path = "/v1/chat/completions").copy(
+            glossaryMode = GlossaryInjectMode.MATCHING_ONLY,
+            glossaryRawText = rawGlossary
+        )
+        reply = Reply(
+            200,
+            openAiContentReply(
+                JSONObject().put(
+                    "translations",
+                    JSONArray().put(JSONObject().put("id", "g1_r0").put("translation", "由美早上好"))
+                ).toString()
+            )
+        )
+        val matchingOut = TranslatorRegistry.translateRegionsWithCache(
+            items = page1,
+            sourceLang = LangCode.JA,
+            targetLang = LangCode.ZH_CN,
+            onlineConfig = matchingCfg,
+            offline = offline,
+            online = online,
+            cache = TranslationMemoryCache(),
+            pageSignature = "gp-1",
+            history = matchingHistory
+        ).getOrThrow()
+        assertEquals(1, matchingOut.matchedGlossaryCount)
+        val matchingMessages = requests.last().body.getJSONArray("messages")
+        assertEquals(2, matchingMessages.length())
+        assertFalse(matchingMessages.getJSONObject(0).getString("content").contains("ハナ"))
+        val matchingUser = matchingMessages.getJSONObject(1).getString("content")
+        assertTrue(matchingUser.contains("GLOSSARY:"))
+        assertTrue(matchingUser.contains("ユミ -> 由美"))
+        assertFalse(matchingUser.contains("ハナ"))
+
+        // 2. FULL: 全表作为 system 消息放在历史 user/assistant 对之前，便于 Prompt Cache 复用
+        val fullHistory = SlidingTranslationHistory()
+        val fullCfg = config(path = "/v1/chat/completions").copy(
+            glossaryMode = GlossaryInjectMode.FULL,
+            glossaryRawText = rawGlossary
+        )
+        fullHistory.recordPage(
+            langPairKey = "ja->zh-CN",
+            pageSignature = "gp-prev",
+            items = page1,
+            translationsById = mapOf("g1_r0" to "由美早上好")
+        )
+        reply = Reply(
+            200,
+            openAiContentReply(
+                JSONObject().put(
+                    "translations",
+                    JSONArray().put(JSONObject().put("id", "g2_r0").put("translation", "由美，没事吧？"))
+                ).toString()
+            )
+        )
+        val fullOut = TranslatorRegistry.translateRegionsWithCache(
+            items = page2,
+            sourceLang = LangCode.JA,
+            targetLang = LangCode.ZH_CN,
+            onlineConfig = fullCfg,
+            offline = offline,
+            online = online,
+            cache = TranslationMemoryCache(),
+            pageSignature = "gp-2",
+            history = fullHistory
+        ).getOrThrow()
+        assertEquals(2, fullOut.matchedGlossaryCount)
+        val fullMessages = requests.last().body.getJSONArray("messages")
+        // [system(contract), system(full glossary), user(prev), assistant(prev), user(current)]
+        assertEquals(5, fullMessages.length())
+        assertEquals("system", fullMessages.getJSONObject(0).getString("role"))
+        assertEquals("system", fullMessages.getJSONObject(1).getString("role"))
+        val fullGlossarySystem = fullMessages.getJSONObject(1).getString("content")
+        assertTrue(fullGlossarySystem.contains("ユミ -> 由美"))
+        assertTrue(fullGlossarySystem.contains("ハナ -> 花奈"))
+        assertEquals("user", fullMessages.getJSONObject(2).getString("role"))
+        assertEquals("assistant", fullMessages.getJSONObject(3).getString("role"))
+        assertEquals("user", fullMessages.getJSONObject(4).getString("role"))
+        assertFalse(fullMessages.getJSONObject(4).getString("content").contains("GLOSSARY:"))
+    }
+
+    @Test
+    fun testStructuredResponseFormat400_retriesWithoutResponseFormatAndSucceeds() = runBlocking {
+        val items = listOf(TranslationItem("rf_0", "おはよう。"))
+        val req = TranslationRequest(items.map { it.text }, LangCode.JA, LangCode.ZH_CN, items = items)
+        var attempt = 0
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = JSONObject(request.body.readUtf8())
+                requests.add(
+                    CapturedRequest(
+                        method = request.method.orEmpty(),
+                        path = request.path.orEmpty(),
+                        authorization = request.getHeader("Authorization"),
+                        customAuth = request.getHeader("X-API-Key"),
+                        extraHeader = request.getHeader("X-Test-Option"),
+                        body = body
+                    )
+                )
+                attempt++
+                return if (attempt == 1) {
+                    MockResponse()
+                        .setResponseCode(400)
+                        .setHeader("Content-Type", "application/json; charset=utf-8")
+                        .setBody("""{"error":{"message":"response_format json_object is not supported"}}""")
+                } else {
+                    MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("Content-Type", "application/json; charset=utf-8")
+                        .setBody(
+                            openAiContentReply(
+                                JSONObject().put(
+                                    "translations",
+                                    JSONArray().put(JSONObject().put("id", "rf_0").put("translation", "早上好。"))
+                                ).toString()
+                            )
+                        )
+                }
+            }
+        }
+
+        val cfg = config(path = "/v1/chat/completions").copy(structuredJsonOutput = true)
+        assertEquals(listOf("早上好。"), online.translateBatch(req, cfg).getOrThrow())
+        assertEquals(2, requests.size)
+        val reqList = requests.toList()
+        assertTrue(reqList[0].body.has("response_format"))
+        assertFalse(reqList[1].body.has("response_format"))
+    }
+
+    @Test
+    fun testContextLengthOverflow400_dropsHistoryAndRetriesCleanly() = runBlocking {
+        val history = SlidingTranslationHistory()
+        val prevItems = listOf(TranslationItem("h1_0", "前のページ"))
+        history.recordPage("ja->zh-CN", "prev", prevItems, mapOf("h1_0" to "上一页"))
+
+        val items = listOf(TranslationItem("c1_0", "次のページ"))
+        var attempt = 0
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = JSONObject(request.body.readUtf8())
+                requests.add(
+                    CapturedRequest(
+                        method = request.method.orEmpty(),
+                        path = request.path.orEmpty(),
+                        authorization = request.getHeader("Authorization"),
+                        customAuth = request.getHeader("X-API-Key"),
+                        extraHeader = request.getHeader("X-Test-Option"),
+                        body = body
+                    )
+                )
+                attempt++
+                return if (attempt == 1) {
+                    MockResponse()
+                        .setResponseCode(400)
+                        .setHeader("Content-Type", "application/json; charset=utf-8")
+                        .setBody("""{"error":{"message":"This model's maximum context length is exceeded"}}""")
+                } else {
+                    MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("Content-Type", "application/json; charset=utf-8")
+                        .setBody(
+                            openAiContentReply(
+                                JSONObject().put(
+                                    "translations",
+                                    JSONArray().put(JSONObject().put("id", "c1_0").put("translation", "下一页"))
+                                ).toString()
+                            )
+                        )
+                }
+            }
+        }
+
+        val cfg = config(path = "/v1/chat/completions").copy(
+            historyContextEnabled = true,
+            historyMaxPages = 3
+        )
+        val out = TranslatorRegistry.translateRegionsWithCache(
+            items = items,
+            sourceLang = LangCode.JA,
+            targetLang = LangCode.ZH_CN,
+            onlineConfig = cfg,
+            offline = DynamicOfflineDouble(),
+            online = online,
+            cache = TranslationMemoryCache(),
+            pageSignature = "curr",
+            history = history
+        ).getOrThrow()
+
+        assertEquals(mapOf("c1_0" to "下一页"), out.translationsById)
+        assertEquals(2, requests.size)
+        val reqList = requests.toList()
+        assertEquals(4, reqList[0].body.getJSONArray("messages").length())
+        assertEquals(2, reqList[1].body.getJSONArray("messages").length())
+    }
+
+    @Test
+    fun testVisionContext_optInOnly_fallback400ToText_andApiTestNeverSendsImage() = runBlocking {
+        val fakeDataUrl = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/"
+        val items = listOf(TranslationItem("v1_0", "おはよう。"))
+        val history = SlidingTranslationHistory()
+        history.recordPage(
+            "ja->zh-CN",
+            "v-prev",
+            listOf(TranslationItem("vp_0", "前のセリフ")),
+            mapOf("vp_0" to "前一句台词")
+        )
+        reply = Reply(
+            200,
+            openAiContentReply(
+                JSONObject().put(
+                    "translations",
+                    JSONArray().put(JSONObject().put("id", "v1_0").put("translation", "早上好。"))
+                ).toString()
+            )
+        )
+
+        // 1. 默认 visionContextEnabled = false：即使传入 dataUrl 也绝不上送 image_url
+        val optOutCfg = config(path = "/v1/chat/completions").copy(visionContextEnabled = false)
+        val optOut = TranslatorRegistry.translateRegionsWithCache(
+            items = items,
+            sourceLang = LangCode.JA,
+            targetLang = LangCode.ZH_CN,
+            onlineConfig = optOutCfg,
+            offline = DynamicOfflineDouble(),
+            online = online,
+            cache = TranslationMemoryCache(),
+            pageSignature = "v-optout",
+            visionImageDataUrl = fakeDataUrl,
+            history = history
+        ).getOrThrow()
+        assertFalse(optOut.usedVisionContext)
+        assertFalse(requests.last().body.toString().contains("image_url"))
+
+        // 2. visionContextEnabled = true：仅最后一条 user 消息携带 image_url，历史绝不带图
+        requests.clear()
+        val optInCfg = config(path = "/v1/chat/completions").copy(visionContextEnabled = true)
+        val optIn = TranslatorRegistry.translateRegionsWithCache(
+            items = items,
+            sourceLang = LangCode.JA,
+            targetLang = LangCode.ZH_CN,
+            onlineConfig = optInCfg,
+            offline = DynamicOfflineDouble(),
+            online = online,
+            cache = TranslationMemoryCache(),
+            pageSignature = "v-optin",
+            visionImageDataUrl = fakeDataUrl,
+            history = history
+        ).getOrThrow()
+        assertTrue(optIn.usedVisionContext)
+        val optInMessages = requests.single().body.getJSONArray("messages")
+        for (i in 0 until optInMessages.length() - 1) {
+            assertFalse("History message $i must never contain image_url", optInMessages.getJSONObject(i).toString().contains("image_url"))
+        }
+        val lastContent = optInMessages.getJSONObject(optInMessages.length() - 1).getJSONArray("content")
+        assertEquals("text", lastContent.getJSONObject(0).getString("type"))
+        assertEquals("image_url", lastContent.getJSONObject(1).getString("type"))
+        assertEquals(fakeDataUrl, lastContent.getJSONObject(1).getJSONObject("image_url").getString("url"))
+
+        // 3. 服务端返回 400 不支持视觉输入时，自动降级为纯文本重试一次并成功
+        requests.clear()
+        var attempt = 0
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val body = JSONObject(request.body.readUtf8())
+                requests.add(
+                    CapturedRequest(
+                        method = request.method.orEmpty(),
+                        path = request.path.orEmpty(),
+                        authorization = request.getHeader("Authorization"),
+                        customAuth = request.getHeader("X-API-Key"),
+                        extraHeader = request.getHeader("X-Test-Option"),
+                        body = body
+                    )
+                )
+                attempt++
+                return if (attempt == 1) {
+                    MockResponse()
+                        .setResponseCode(400)
+                        .setHeader("Content-Type", "application/json; charset=utf-8")
+                        .setBody("""{"error":{"message":"This model does not support image input"}}""")
+                } else {
+                    MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("Content-Type", "application/json; charset=utf-8")
+                        .setBody(
+                            openAiContentReply(
+                                JSONObject().put(
+                                    "translations",
+                                    JSONArray().put(JSONObject().put("id", "v1_0").put("translation", "早上好（纯文本降级）。"))
+                                ).toString()
+                            )
+                        )
+                }
+            }
+        }
+        val fallbackOut = TranslatorRegistry.translateRegionsWithCache(
+            items = items,
+            sourceLang = LangCode.JA,
+            targetLang = LangCode.ZH_CN,
+            onlineConfig = optInCfg,
+            offline = DynamicOfflineDouble(),
+            online = online,
+            cache = TranslationMemoryCache(),
+            pageSignature = "v-fallback",
+            visionImageDataUrl = fakeDataUrl,
+            history = history
+        ).getOrThrow()
+        assertEquals("早上好（纯文本降级）。", fallbackOut.translationsById["v1_0"])
+        assertEquals(2, requests.size)
+        val fbList = requests.toList()
+        assertTrue(fbList[0].body.toString().contains("image_url"))
+        assertFalse(fbList[1].body.toString().contains("image_url"))
+
+        // 4. ApiTestClient.testTranslate 即使草稿开启 visionContextEnabled 也绝不发送 image_url
+        requests.clear()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                requests.add(
+                    CapturedRequest(
+                        method = request.method.orEmpty(),
+                        path = request.path.orEmpty(),
+                        authorization = request.getHeader("Authorization"),
+                        customAuth = request.getHeader("X-API-Key"),
+                        extraHeader = request.getHeader("X-Test-Option"),
+                        body = JSONObject(request.body.readUtf8())
+                    )
+                )
+                return MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "application/json; charset=utf-8")
+                    .setBody(openAiContentReply("""{"translations":["图书馆九点开门。"]}"""))
+            }
+        }
+        val testResult = ApiTestClient.testTranslate(optInCfg.copy(enabled = false, visionContextEnabled = true))
+        assertTrue(testResult.success)
+        assertFalse(requests.single().body.toString().contains("image_url"))
+    }
+
+    @Test
+    fun testProductionParseRetry_retriesOnceOnDuplicateIdAndSucceeds() = runBlocking {
+        val items = listOf(
+            TranslationItem("pr_0", "おはよう。"),
+            TranslationItem("pr_1", "またね。")
+        )
+        val req = TranslationRequest(items.map { it.text }, LangCode.JA, LangCode.ZH_CN, items = items)
+        var attempt = 0
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                requests.add(
+                    CapturedRequest(
+                        method = request.method.orEmpty(),
+                        path = request.path.orEmpty(),
+                        authorization = request.getHeader("Authorization"),
+                        customAuth = request.getHeader("X-API-Key"),
+                        extraHeader = request.getHeader("X-Test-Option"),
+                        body = JSONObject(request.body.readUtf8())
+                    )
+                )
+                attempt++
+                val content = if (attempt == 1) {
+                    JSONObject().put(
+                        "translations",
+                        JSONArray()
+                            .put(JSONObject().put("id", "pr_0").put("translation", "早上好。"))
+                            .put(JSONObject().put("id", "pr_0").put("translation", "重复ID。"))
+                    ).toString()
+                } else {
+                    JSONObject().put(
+                        "translations",
+                        JSONArray()
+                            .put(JSONObject().put("id", "pr_1").put("translation", "再见。"))
+                            .put(JSONObject().put("id", "pr_0").put("translation", "早上好。"))
+                    ).toString()
+                }
+                return MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", "application/json; charset=utf-8")
+                    .setBody(openAiContentReply(content))
+            }
+        }
+
+        val productionTranslator = ConfigurableApiTranslator(defaultParseRetries = 1)
+        val result = productionTranslator.translateBatch(req, config(path = "/v1/chat/completions")).getOrThrow()
+        assertEquals(listOf("早上好。", "再见。"), result)
+        assertEquals(2, requests.size)
+    }
+
+    @Test
+    fun testVisionContextEncoder_computeCropAndScale_strictlyCropsChromeAndCapsLongSide() {
+        // 1080x2400 手机屏幕，顶部 280px 为状态栏 + 浏览器地址栏，底部 140px 为导航栏
+        val readingBounds = PixelBox(left = 0, top = 280, right = 1080, bottom = 2260)
+        val plan = VisionContextEncoder.computeCropAndScale(1080, 2400, readingBounds)
+        assertEquals(readingBounds, plan.cropBox)
+        assertTrue(plan.cropBox.top >= 280)
+        assertTrue(plan.cropBox.bottom <= 2260)
+        assertEquals(1280, maxOf(plan.targetWidth, plan.targetHeight))
+        assertTrue(plan.targetWidth <= 1280 && plan.targetHeight <= 1280)
+        val expectedW = kotlin.math.round(1080.0 * (1280.0 / 1980.0)).toInt()
+        assertEquals(expectedW, plan.targetWidth)
+        assertEquals(1280, plan.targetHeight)
+
+        // 横屏裁剪：越界 readingBounds 严格夹紧到帧边界
+        val wideBounds = PixelBox(left = -40, top = 120, right = 2600, bottom = 1000)
+        val widePlan = VisionContextEncoder.computeCropAndScale(2400, 1080, wideBounds)
+        assertEquals(PixelBox(0, 120, 2400, 1000), widePlan.cropBox)
+        assertEquals(1280, widePlan.targetWidth)
+        assertTrue(widePlan.targetHeight <= 1280)
+
+        // 小图不放大
+        val smallPlan = VisionContextEncoder.computeCropAndScale(600, 800, PixelBox(20, 50, 580, 750))
+        assertEquals(560, smallPlan.targetWidth)
+        assertEquals(700, smallPlan.targetHeight)
+
+        // 完全不相交的 readingBounds 拒绝输出，绝不退回全屏泄露地址栏
+        val disjointPlan = VisionContextEncoder.computeCropAndScale(1080, 2400, PixelBox(0, 2500, 1080, 2800))
+        assertTrue(disjointPlan.cropBox.isEmpty)
+        assertEquals(0, disjointPlan.targetWidth)
+        assertEquals(0, disjointPlan.targetHeight)
+    }
+
     private fun config(protocol: ApiProtocol = ApiProtocol.OPENAI_COMPAT, path: String = "/translate") =
         TranslatorConfig(
             enabled = true,
@@ -897,14 +1782,33 @@ class OnlineApiVerificationTest {
         return JSONObject().put("choices", JSONArray().put(JSONObject().put("message", message))).toString()
     }
 
-    private fun openAiInput(body: JSONObject): List<String> {
-        val content = body.getJSONArray("messages").getJSONObject(1).getString("content")
-        return JSONObject(content).getJSONArray("texts").strings()
+    private fun lastUserPayloadJson(body: JSONObject): JSONObject {
+        val messages = body.getJSONArray("messages")
+        val contentNode = messages.getJSONObject(messages.length() - 1).get("content")
+        val rawText = when (contentNode) {
+            is String -> contentNode
+            is JSONArray -> {
+                var found = ""
+                for (i in 0 until contentNode.length()) {
+                    val part = contentNode.getJSONObject(i)
+                    if (part.optString("type") == "text") {
+                        found = part.getString("text")
+                        break
+                    }
+                }
+                found
+            }
+            else -> contentNode.toString()
+        }
+        val jsonPart = rawText.substringBefore("\n\nGLOSSARY:").substringBefore("\n\nUse the attached page image").trim()
+        return JSONObject(jsonPart)
     }
 
+    private fun openAiInput(body: JSONObject): List<String> =
+        lastUserPayloadJson(body).getJSONArray("texts").strings()
+
     private fun openAiInputItems(body: JSONObject): List<TranslationItem> {
-        val content = body.getJSONArray("messages").getJSONObject(1).getString("content")
-        val array = JSONObject(content).getJSONArray("items")
+        val array = lastUserPayloadJson(body).getJSONArray("items")
         return List(array.length()) { index ->
             val obj = array.getJSONObject(index)
             TranslationItem(obj.getString("id"), obj.getString("text"))

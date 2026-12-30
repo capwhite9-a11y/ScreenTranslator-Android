@@ -97,6 +97,41 @@ data class TranslationItem(
 )
 
 /**
+ * 单条术语表词条（支持 Sakura / TSV / JSON 导入，用于在线翻译一致性约束）
+ */
+data class GlossaryTerm(
+    val source: String,
+    val target: String,
+    val note: String = ""
+)
+
+/**
+ * 术语表注入策略：
+ * - [OFF]：关闭术语表注入
+ * - [MATCHING_ONLY]：仅注入本页原文中字面命中的词条（省 Token，推荐移动端默认）
+ * - [FULL]：全表放入静态系统前缀（配合 Prompt Cache 复用）
+ */
+enum class GlossaryInjectMode(val id: String, val displayName: String) {
+    OFF("off", "关闭术语表"),
+    MATCHING_ONLY("matching", "仅匹配本页词条（推荐）"),
+    FULL("full", "全表注入（缓存前缀）");
+
+    companion object {
+        fun fromId(id: String?): GlossaryInjectMode =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: MATCHING_ONLY
+    }
+}
+
+/**
+ * 跨页滑动翻译历史中的单页已完结问答记录（按 user/assistant 轮次注入，优化 Prompt Cache 与语气一致性）
+ */
+data class TranslationHistoryTurn(
+    val pageSignature: String,
+    val items: List<TranslationItem>,
+    val translations: List<TranslationItem>
+)
+
+/**
  * 批量翻译请求对象
  */
 data class TranslationRequest(
@@ -104,7 +139,11 @@ data class TranslationRequest(
     val sourceLang: LangCode = LangCode.AUTO,
     val targetLang: LangCode = LangCode.ZH_CN,
     val glossary: Map<String, String> = emptyMap(),
-    val items: List<TranslationItem> = emptyList()
+    val items: List<TranslationItem> = emptyList(),
+    val historyTurns: List<TranslationHistoryTurn> = emptyList(),
+    val glossaryTerms: List<GlossaryTerm> = emptyList(),
+    val glossaryMode: GlossaryInjectMode = GlossaryInjectMode.OFF,
+    val visionImageDataUrl: String? = null
 )
 
 /**
@@ -123,12 +162,29 @@ data class TranslatorConfig(
     val requestBodyTemplate: String = DEFAULT_JSON_BODY_TEMPLATE,
     val responseJsonPath: String = DEFAULT_RESPONSE_JSON_PATH,
     val timeoutMillis: Long = 15_000L,
-    val extraHeaders: Map<String, String> = emptyMap()
+    val extraHeaders: Map<String, String> = emptyMap(),
+    /** 是否启用 OpenAI 兼容结构化 JSON 响应约束（网关返回 400 不支持时自动降级兼容） */
+    val structuredJsonOutput: Boolean = true,
+    /** 是否启用跨页翻译历史上下文（仅保留近 N 页已过滤正文，默认开启） */
+    val historyContextEnabled: Boolean = true,
+    /** 跨页历史最大保留页数（0..6，默认 3 页） */
+    val historyMaxPages: Int = DEFAULT_HISTORY_MAX_PAGES,
+    /** 跨页历史估算 Token 预算（默认 4000） */
+    val historyTokenBudget: Int = DEFAULT_HISTORY_TOKEN_BUDGET,
+    /** 术语表注入模式（默认仅匹配本页词条） */
+    val glossaryMode: GlossaryInjectMode = GlossaryInjectMode.MATCHING_ONLY,
+    /** 用户在 App 内编辑/粘贴的原始术语表（支持 Sakura / TSV / JSON） */
+    val glossaryRawText: String = "",
+    /** 视觉辅助翻译开关：严格默认关闭，仅用户显式开启后上传裁剪掉状态栏/地址栏后的缩放页图 */
+    val visionContextEnabled: Boolean = false
 ) {
     companion object {
         const val DEFAULT_JSON_BODY_TEMPLATE =
             """{"source":"{{source}}","target":"{{target}}","texts":{{texts_json}}}"""
         const val DEFAULT_RESPONSE_JSON_PATH = "translations"
+        const val DEFAULT_HISTORY_MAX_PAGES = 3
+        const val MAX_HISTORY_PAGES = 6
+        const val DEFAULT_HISTORY_TOKEN_BUDGET = 4_000
     }
 }
 

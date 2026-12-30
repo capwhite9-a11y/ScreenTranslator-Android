@@ -28,7 +28,34 @@ data class LatencyStatsMs(
     val sampleCount: Int,
     val medianMs: Double,
     val maxMs: Double
-)
+) {
+    /**
+     * 严格格式化：n=0 时显示「暂无样本」，绝不伪造 0.0ms。
+     */
+    fun format(label: String): String = if (sampleCount <= 0) {
+        "$label：暂无样本"
+    } else {
+        String.format(Locale.US, "%s：%.1f/%.1f ms (n=%d)", label, medianMs, maxMs, sampleCount)
+    }
+}
+
+/**
+ * 端到端清层耗时与内部阶段耗时分离报告。
+ */
+data class ClearLatencyReport(
+    val e2eFrameToInvisible: LatencyStatsMs,
+    val internalDetectToRequest: LatencyStatsMs,
+    val internalRequestToClear: LatencyStatsMs,
+    val internalDetectToClearCommit: LatencyStatsMs
+) {
+    fun formatSummary(): String {
+        val e2e = e2eFrameToInvisible.format("端到端（底图首变→旧层不可见）")
+        val detect = internalDetectToRequest.format("检测→请求")
+        val request = internalRequestToClear.format("请求→清除提交")
+        val internalTotal = internalDetectToClearCommit.format("检测→清除提交")
+        return "清层耗时（中位/最大）：$e2e\n内部计时：$detect · $request · $internalTotal"
+    }
+}
 
 class PipelineDiagnostics(
     private val maxEntries: Int = 300,
@@ -85,7 +112,38 @@ class PipelineDiagnostics(
     }
 
     @Synchronized
-    fun computeStageLatencyMs(startKind: String, endKind: String): LatencyStatsMs {
+    fun computeStageLatencyMs(startKind: String, endKind: String): LatencyStatsMs =
+        computeStageLatencyInternal(startKind, endKind, requireEndOverlayHidden = false)
+
+    @Synchronized
+    fun computeClearLatencyReport(): ClearLatencyReport = ClearLatencyReport(
+        e2eFrameToInvisible = computeStageLatencyInternal(
+            startKind = AutoTranslateCoordinator.EVT_FRAME_FIRST_CHANGED,
+            endKind = AutoTranslateCoordinator.EVT_CLEAR_RENDERED,
+            requireEndOverlayHidden = true
+        ),
+        internalDetectToRequest = computeStageLatencyInternal(
+            startKind = AutoTranslateCoordinator.EVT_FAST_CHANGE_DETECTED,
+            endKind = AutoTranslateCoordinator.EVT_CLEAR_REQUESTED,
+            requireEndOverlayHidden = false
+        ),
+        internalRequestToClear = computeStageLatencyInternal(
+            startKind = AutoTranslateCoordinator.EVT_CLEAR_REQUESTED,
+            endKind = AutoTranslateCoordinator.EVT_CLEAR_RENDERED,
+            requireEndOverlayHidden = true
+        ),
+        internalDetectToClearCommit = computeStageLatencyInternal(
+            startKind = AutoTranslateCoordinator.EVT_FAST_CHANGE_DETECTED,
+            endKind = AutoTranslateCoordinator.EVT_CLEAR_RENDERED,
+            requireEndOverlayHidden = true
+        )
+    )
+
+    private fun computeStageLatencyInternal(
+        startKind: String,
+        endKind: String,
+        requireEndOverlayHidden: Boolean
+    ): LatencyStatsMs {
         val startsByVersion = HashMap<Long, Long>()
         val samples = mutableListOf<Double>()
         for (event in buffer) {
@@ -94,6 +152,7 @@ class PipelineDiagnostics(
                     startsByVersion.putIfAbsent(event.contentVersion, event.monotonicNanos)
                 }
                 endKind -> {
+                    if (requireEndOverlayHidden && event.overlayVisible) continue
                     val startNs = startsByVersion.remove(event.contentVersion)
                     if (startNs != null && event.monotonicNanos >= startNs) {
                         samples.add((event.monotonicNanos - startNs) / 1_000_000.0)

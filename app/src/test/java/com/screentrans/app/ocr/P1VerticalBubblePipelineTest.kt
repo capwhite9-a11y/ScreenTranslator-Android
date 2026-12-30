@@ -566,6 +566,40 @@ class P1VerticalBubblePipelineTest {
         assertTrue(crop.right >= dialogueBoxes.first().right && crop.right < neighbor.left)
     }
 
+    @Test
+    fun structured_shortRightColumnWithTallLeftColumnInSingleBlock_splitsRightToLeftAndPopulatesDiagnostics() {
+        val shortRight = PixelBox(620, 120, 650, 152) // height 32, width 30 -> aspect 1.07 (< 1.35)
+        val tallLeft = PixelBox(580, 118, 610, 290)   // height 172, width 30 -> aspect 5.73 (>= 1.35)
+        val union = shortRight.union(tallLeft)
+        val block = OcrBlockInfo(
+            id = 1,
+            text = "急に虫が飛んできてえっ",
+            box = union,
+            lines = listOf(
+                OcrLineInfo("急に虫が飛んできて", tallLeft, confidence = 0.91f),
+                OcrLineInfo("えっ", shortRight, confidence = 0.87f)
+            ),
+            confidence = 0.89f
+        )
+        val regions = TextBlockMerger.groupStructuredBlocks(
+            blocks = listOf(block),
+            frameId = 104L,
+            screenWidth = 1080,
+            screenHeight = 1920,
+            script = OcrScript.JAPANESE,
+            rawRecognizerLineCount = 2
+        )
+        assertEquals(1, regions.size)
+        val r = regions.single()
+        assertEquals(TextOrientation.VERTICAL, r.orientation)
+        assertEquals("えっ急に虫が飛んできて", r.mergedSourceText)
+        assertEquals(listOf("えっ", "急に虫が飛んできて"), r.columnTextsInOrder)
+        assertEquals(listOf(shortRight, tallLeft), r.columnBoxesInOrder)
+        assertNotNull(r.diagnostics)
+        assertEquals(2, r.diagnostics!!.rawRecognizerLineCount)
+        assertTrue(r.diagnostics!!.mergeDecisionNote.contains("merged="))
+    }
+
     private fun solidImage(width: Int, height: Int, argb: Int): ArgbImage =
         ArgbImage(width, height, IntArray(width * height) { argb })
 

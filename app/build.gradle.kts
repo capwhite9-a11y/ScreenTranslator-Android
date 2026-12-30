@@ -20,8 +20,8 @@ android {
         applicationId = "com.screentrans.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.3.1"
+        versionCode = 7
+        versionName = "0.3.3"
 
         ndk {
             abiFilters += "arm64-v8a"

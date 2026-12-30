@@ -10,21 +10,15 @@ import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.ConnectException
 import java.net.UnknownHostException
-import java.util.concurrent.TimeUnit
-import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import okhttp3.Call
-import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -37,13 +31,12 @@ import org.json.JSONObject
  * 2. [ApiProtocol.DEEPL]：DeepL Free / Pro `/v2/translate` 接口；
  * 3. [ApiProtocol.CUSTOM_JSON]：自定义 HTTP JSON 模板（支持 `{{items_json}}`、`{{texts_json}}` 批量或 `{{text}}` 逐条）+ 响应 JSON 路径提取。
  */
-class ConfigurableApiTranslator : TranslationEngine {
+class ConfigurableApiTranslator(
+    private val defaultParseRetries: Int = 0
+) : TranslationEngine {
     override val id = PROVIDER_ID
     override val displayName = "自定义在线 API"
     override val description = "在 App 内配置接口协议、Endpoint、密钥与解析路径，无需修改源码"
-
-    // 不跟随重定向，避免将鉴权头泄露给跳转目标。
-    private val baseClient by lazy { OkHttpClient.Builder().followRedirects(false).build() }
 
     override fun isConfigured(config: TranslatorConfig): Boolean {
         val url = config.endpointUrl.trim()
@@ -70,27 +63,32 @@ class ConfigurableApiTranslator : TranslationEngine {
             return Result.failure(TranslationException.NotConfigured("在线翻译 API 配置不完整，请先在「配置翻译 API」中补全"))
         }
         if (request.texts.isEmpty()) return Result.success(emptyList())
+        val sanitized = TranslationContentFilter.sanitizeRequestForOnline(request)
+        if (sanitized.request.texts.isEmpty()) {
+            return Result.failure(TranslationException.ParseError("请求项已全部被安全过滤，未发送到远端"))
+        }
 
         return withContext(Dispatchers.IO) {
             try {
-                val timeout = config.timeoutMillis.coerceIn(2_000L, 120_000L)
-                val client = baseClient.newBuilder()
-                    .callTimeout(timeout, TimeUnit.MILLISECONDS)
-                    .connectTimeout(timeout, TimeUnit.MILLISECONDS)
-                    .readTimeout(timeout, TimeUnit.MILLISECONDS)
-                    .writeTimeout(timeout, TimeUnit.MILLISECONDS)
-                    .build()
-
-                val translated = when (config.protocol) {
-                    ApiProtocol.OPENAI_COMPAT -> executeOpenAiCompat(client, request, config)
-                    ApiProtocol.DEEPL -> executeDeepL(client, request, config)
-                    ApiProtocol.CUSTOM_JSON -> executeCustomJson(client, request, config)
+                val attempt = executeWithDetails(sanitized.request, config)
+                if (attempt.error != null) {
+                    throw attempt.error
                 }
+                val translated = attempt.translations.orEmpty()
                 val key = config.apiKey.trim()
                 if (translated.any { it.isBlank() || (key.isNotEmpty() && it.contains(key)) }) {
                     throw TranslationException.ParseError("接口返回了空白或不安全的译文")
                 }
-                Result.success(translated)
+                val restored = if (sanitized.blockedByIndex.isEmpty()) {
+                    translated
+                } else {
+                    val out = MutableList(request.texts.size) { "" }
+                    sanitized.keptIndices.forEachIndexed { filteredIdx, origIdx ->
+                        out[origIdx] = translated.getOrElse(filteredIdx) { "" }
+                    }
+                    out
+                }
+                Result.success(restored)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: TranslationException) {
@@ -118,6 +116,22 @@ class ConfigurableApiTranslator : TranslationEngine {
     }
 
     /**
+     * 供正式翻译与 API 配置页测试翻译共用的真实执行入口。
+     * 返回 HTTP 状态码与服务端响应的 `model`（缺失时为 null），即使解析失败或正文为空也保留元数据。
+     */
+    internal suspend fun executeWithDetails(
+        request: TranslationRequest,
+        config: TranslatorConfig
+    ): DetailedTranslationAttempt {
+        val client = ApiTestClient.createSafeClient(config.timeoutMillis)
+        return when (config.protocol) {
+            ApiProtocol.OPENAI_COMPAT -> executeOpenAiCompat(client, request, config)
+            ApiProtocol.DEEPL -> executeDeepL(client, request, config)
+            ApiProtocol.CUSTOM_JSON -> executeCustomJson(client, request, config)
+        }
+    }
+
+    /**
      * 供 App 内「测试接口」按钮直接验证未保存的表单草稿。
      */
     suspend fun testConnection(
@@ -138,66 +152,161 @@ class ConfigurableApiTranslator : TranslationEngine {
         client: OkHttpClient,
         request: TranslationRequest,
         config: TranslatorConfig
-    ): List<String> {
+    ): DetailedTranslationAttempt {
         val alignedItems = alignedItemsOrNull(request)
-        val useRegionIds = alignedItems != null
-        val basePrompt = config.systemPrompt.trim().ifBlank {
-            buildDefaultOpenAiPrompt(request.sourceLang, request.targetLang, request.glossary, useRegionIds)
-        }
-        val systemContent = if (alignedItems != null && alignedItems.size > 1) {
-            basePrompt + "\nThe items array contains sequential manga dialogue regions from the same page in reading order. " +
-                "Use adjacent dialogue to resolve pronouns, tone and elliptical phrases naturally in ${request.targetLang.displayName}. " +
-                "Return only a JSON array with one translation per exact input id (regionId), each exactly once, " +
-                "using objects with string fields id and translation. Never merge, concatenate, split or drop bubbles."
-        } else {
-            basePrompt
-        }
-        val userPayload = JSONObject()
-            .put("source", request.sourceLang.code)
-            .put("target", request.targetLang.code)
-            .apply {
-                if (alignedItems != null) {
-                    put("items", buildItemsJsonArray(alignedItems))
-                } else {
-                    put("texts", JSONArray(request.texts))
-                }
+        val visionAllowed = config.visionContextEnabled && !request.visionImageDataUrl.isNullOrBlank()
+        // 纵深防御：未显式开启视觉上下文时，在进入组装层前直接剥离图像字段。
+        val effectiveRequest = if (visionAllowed) request else request.copy(visionImageDataUrl = null)
+
+        var includeResponseFormat = config.structuredJsonOutput
+        var includeVision = visionAllowed
+        var maxHistoryPagesOverride: Int? = null
+        var triedResponseFormatFallback = false
+        var triedVisionFallback = false
+        var triedHistoryDrop = false
+        var parseAttemptsUsed = 0
+        @Suppress("UNUSED_VARIABLE")
+        var visionFallbackToText = false
+
+        val allowParseRetry = defaultParseRetries > 0 &&
+            !(request.items.isEmpty() && request.historyTurns.isEmpty() && request.visionImageDataUrl == null)
+        val maxParseRetries = if (allowParseRetry) defaultParseRetries else 0
+        val resolvedUrl = ApiTestClient.resolveOpenAiChatEndpoint(config.endpointUrl)
+
+        while (true) {
+            kotlin.coroutines.coroutineContext.ensureActive()
+            val assembled = OnlineTranslationContract.assembleOpenAiMessages(
+                request = effectiveRequest,
+                alignedItems = alignedItems,
+                config = config,
+                includeVision = includeVision,
+                maxHistoryPagesOverride = maxHistoryPagesOverride,
+                includeResponseFormat = includeResponseFormat
+            )
+
+            val payload = JSONObject()
+                .put("model", config.modelOrAppId.trim())
+                .put("temperature", 0.1)
+                .put("messages", assembled.messages)
+            if (assembled.responseFormat != null) {
+                payload.put("response_format", assembled.responseFormat)
             }
-            .toString()
 
-        val messages = JSONArray()
-            .put(JSONObject().put("role", "system").put("content", systemContent))
-            .put(JSONObject().put("role", "user").put("content", userPayload))
+            val raw = ApiTestClient.awaitRawResponse(
+                client.newCall(buildPostRequest(config, payload.toString(), resolvedUrl))
+            )
+            if (raw.code !in 200..299) {
+                if ((raw.code == 400 || raw.code == 422) &&
+                    includeResponseFormat &&
+                    assembled.responseFormat != null &&
+                    !triedResponseFormatFallback &&
+                    OnlineTranslationContract.isResponseFormatUnsupportedError(raw.code, raw.body)
+                ) {
+                    includeResponseFormat = false
+                    triedResponseFormatFallback = true
+                    continue
+                }
+                if ((raw.code == 400 || raw.code == 422) &&
+                    includeVision &&
+                    assembled.usedVision &&
+                    !triedVisionFallback &&
+                    OnlineTranslationContract.isVisionUnsupportedError(raw.code, raw.body)
+                ) {
+                    includeVision = false
+                    triedVisionFallback = true
+                    visionFallbackToText = true
+                    continue
+                }
+                if ((raw.code == 400 || raw.code == 413) &&
+                    assembled.includedHistoryPages > 0 &&
+                    !triedHistoryDrop &&
+                    OnlineTranslationContract.isContextLengthError(raw.code, raw.body)
+                ) {
+                    maxHistoryPagesOverride = 0
+                    triedHistoryDrop = true
+                    continue
+                }
+                return DetailedTranslationAttempt(
+                    httpStatus = raw.code,
+                    error = buildHttpError(raw.code)
+                )
+            }
 
-        val payload = JSONObject()
-            .put("model", config.modelOrAppId.trim())
-            .put("temperature", 0.1)
-            .put("messages", messages)
+            val trimmedBody = raw.body.trim()
+            if (trimmedBody.isBlank()) {
+                return DetailedTranslationAttempt(
+                    httpStatus = raw.code,
+                    error = TranslationException.ParseError("接口响应体为空")
+                )
+            }
+            if (!trimmedBody.startsWith("{")) {
+                return DetailedTranslationAttempt(
+                    httpStatus = raw.code,
+                    error = TranslationException.ParseError("响应体不是有效的 JSON 对象")
+                )
+            }
+            val root = try {
+                JSONObject(trimmedBody)
+            } catch (_: JSONException) {
+                return DetailedTranslationAttempt(
+                    httpStatus = raw.code,
+                    error = TranslationException.ParseError("响应 JSON 解析失败，请检查接口响应格式")
+                )
+            }
+            val responseModel = ApiTestClient.extractResponseModel(root)
+            val rawContent = try {
+                val choices = root.optJSONArray("choices")
+                    ?: throw TranslationException.ParseError("响应中缺少 choices 字段")
+                if (choices.length() == 0) {
+                    throw TranslationException.ParseError("响应 choices 为空")
+                }
+                val messageObj = choices.optJSONObject(0)?.optJSONObject("message")
+                    ?: throw TranslationException.ParseError("响应中缺少 choices[0].message")
+                messageObj.opt("content") as? String
+                    ?: throw TranslationException.ParseError("响应中缺少字符串类型的 choices[0].message.content")
+            } catch (e: TranslationException) {
+                return DetailedTranslationAttempt(
+                    httpStatus = raw.code,
+                    responseModel = responseModel,
+                    error = e
+                )
+            }
 
-        val body = awaitBody(client.newCall(buildPostRequest(config, payload.toString())))
-        val trimmedBody = body.trim()
-        if (!trimmedBody.startsWith("{")) {
-            throw TranslationException.ParseError("响应体不是有效的 JSON 对象")
+            val parsedResult = OnlineTranslationContract.parseAndValidateResponse(
+                rawContent = rawContent,
+                expectedCount = request.texts.size,
+                alignedItems = alignedItems
+            )
+            if (parsedResult.isSuccess) {
+                return DetailedTranslationAttempt(
+                    translations = parsedResult.getOrThrow().translations,
+                    httpStatus = raw.code,
+                    responseModel = responseModel
+                )
+            }
+
+            if (parseAttemptsUsed < maxParseRetries) {
+                parseAttemptsUsed++
+                continue
+            }
+
+            val safeMessage = ApiTestClient.sanitizeDiagnosticText(
+                parsedResult.exceptionOrNull()?.message,
+                config
+            ).ifBlank { "模型返回译文格式无效" }
+            return DetailedTranslationAttempt(
+                httpStatus = raw.code,
+                responseModel = responseModel,
+                error = TranslationException.ParseError(safeMessage, cause = null)
+            )
         }
-        val root = JSONObject(trimmedBody)
-        val choices = root.optJSONArray("choices")
-            ?: throw TranslationException.ParseError("响应中缺少 choices 字段")
-        if (choices.length() == 0) {
-            throw TranslationException.ParseError("响应 choices 为空")
-        }
-        val messageObj = choices.optJSONObject(0)?.optJSONObject("message")
-            ?: throw TranslationException.ParseError("响应中缺少 choices[0].message")
-        val rawContent = messageObj.opt("content") as? String
-            ?: throw TranslationException.ParseError("响应中缺少字符串类型的 choices[0].message.content")
-
-        val expectedIds = alignedItems?.map { it.regionId }.orEmpty()
-        return parseOpenAiTranslationList(rawContent, request.texts.size, expectedIds)
     }
 
     private suspend fun executeDeepL(
         client: OkHttpClient,
         request: TranslationRequest,
         config: TranslatorConfig
-    ): List<String> {
+    ): DetailedTranslationAttempt {
         val payload = JSONObject()
             .put("text", JSONArray(request.texts))
             .put("target_lang", toDeepLTargetCode(request.targetLang))
@@ -208,21 +317,53 @@ class ConfigurableApiTranslator : TranslationEngine {
         } else {
             config
         }
-        val body = awaitBody(client.newCall(buildPostRequest(effectiveConfig, payload.toString())))
-        val trimmedBody = body.trim()
+        val raw = ApiTestClient.awaitRawResponse(
+            client.newCall(buildPostRequest(effectiveConfig, payload.toString()))
+        )
+        if (raw.code !in 200..299) {
+            return DetailedTranslationAttempt(
+                httpStatus = raw.code,
+                error = buildHttpError(raw.code)
+            )
+        }
+        val trimmedBody = raw.body.trim()
+        if (trimmedBody.isBlank()) {
+            return DetailedTranslationAttempt(
+                httpStatus = raw.code,
+                error = TranslationException.ParseError("接口响应体为空")
+            )
+        }
         if (!trimmedBody.startsWith("{")) {
-            throw TranslationException.ParseError("DeepL 响应不是有效的 JSON 对象")
+            return DetailedTranslationAttempt(
+                httpStatus = raw.code,
+                error = TranslationException.ParseError("DeepL 响应不是有效的 JSON 对象")
+            )
         }
-        val items = JSONObject(trimmedBody).optJSONArray("translations")
-            ?: throw TranslationException.ParseError("DeepL 响应缺少 translations 数组")
-        if (items.length() != request.texts.size) {
-            throw TranslationException.ParseError("预期 ${request.texts.size} 条译文，DeepL 返回 ${items.length()} 条")
-        }
-        return List(items.length()) { index ->
-            val itemObj = items.optJSONObject(index)
-                ?: throw TranslationException.ParseError("DeepL 响应第 $index 项不是合法对象")
-            itemObj.opt("text") as? String
-                ?: throw TranslationException.ParseError("DeepL 响应第 $index 项缺少字符串类型的 text 字段")
+        return try {
+            val root = JSONObject(trimmedBody)
+            val items = root.optJSONArray("translations")
+                ?: throw TranslationException.ParseError("DeepL 响应缺少 translations 数组")
+            if (items.length() != request.texts.size) {
+                throw TranslationException.ParseError("预期 ${request.texts.size} 条译文，DeepL 返回 ${items.length()} 条")
+            }
+            val translations = List(items.length()) { index ->
+                val itemObj = items.optJSONObject(index)
+                    ?: throw TranslationException.ParseError("DeepL 响应第 $index 项不是合法对象")
+                itemObj.opt("text") as? String
+                    ?: throw TranslationException.ParseError("DeepL 响应第 $index 项缺少字符串类型的 text 字段")
+            }
+            DetailedTranslationAttempt(
+                translations = translations,
+                httpStatus = raw.code,
+                responseModel = ApiTestClient.extractResponseModel(root)
+            )
+        } catch (e: TranslationException) {
+            DetailedTranslationAttempt(httpStatus = raw.code, error = e)
+        } catch (_: JSONException) {
+            DetailedTranslationAttempt(
+                httpStatus = raw.code,
+                error = TranslationException.ParseError("响应 JSON 解析失败，请检查接口响应格式")
+            )
         }
     }
 
@@ -230,7 +371,7 @@ class ConfigurableApiTranslator : TranslationEngine {
         client: OkHttpClient,
         request: TranslationRequest,
         config: TranslatorConfig
-    ): List<String> {
+    ): DetailedTranslationAttempt {
         val template = config.requestBodyTemplate.trim()
         val responsePath = config.responseJsonPath.trim()
         val alignedItems = alignedItemsOrNull(request)
@@ -249,16 +390,45 @@ class ConfigurableApiTranslator : TranslationEngine {
                     singleText = null,
                     itemsJson = buildItemsJsonArray(effectiveItems).toString()
                 )
-                val body = awaitBody(client.newCall(buildPostRequest(config, payload)))
-                val expectedIds = if (hasItemsPlaceholder || alignedItems != null) {
-                    effectiveItems.map { it.regionId }
-                } else {
-                    emptyList()
+                val raw = ApiTestClient.awaitRawResponse(
+                    client.newCall(buildPostRequest(config, payload))
+                )
+                if (raw.code !in 200..299) {
+                    return DetailedTranslationAttempt(httpStatus = raw.code, error = buildHttpError(raw.code))
                 }
-                extractByPath(body, responsePath, request.texts.size, expectedIds)
+                if (raw.body.isBlank()) {
+                    return DetailedTranslationAttempt(
+                        httpStatus = raw.code,
+                        error = TranslationException.ParseError("接口响应体为空")
+                    )
+                }
+                val responseModel = ApiTestClient.extractResponseModel(raw.body)
+                try {
+                    val expectedIds = if (hasItemsPlaceholder || alignedItems != null) {
+                        effectiveItems.map { it.regionId }
+                    } else {
+                        emptyList()
+                    }
+                    val translations = extractByPath(raw.body, responsePath, request.texts.size, expectedIds)
+                    DetailedTranslationAttempt(
+                        translations = translations,
+                        httpStatus = raw.code,
+                        responseModel = responseModel
+                    )
+                } catch (e: TranslationException) {
+                    DetailedTranslationAttempt(httpStatus = raw.code, responseModel = responseModel, error = e)
+                } catch (_: JSONException) {
+                    DetailedTranslationAttempt(
+                        httpStatus = raw.code,
+                        responseModel = responseModel,
+                        error = TranslationException.ParseError("响应 JSON 解析失败，请检查接口响应格式")
+                    )
+                }
             }
             template.contains("{{text}}") -> {
                 val results = ArrayList<String>(request.texts.size)
+                var lastStatus: Int? = null
+                var lastModel: String? = null
                 for (item in request.texts) {
                     kotlin.coroutines.coroutineContext.ensureActive()
                     val payload = renderTemplate(
@@ -270,96 +440,65 @@ class ConfigurableApiTranslator : TranslationEngine {
                         singleText = item,
                         itemsJson = null
                     )
-                    val body = awaitBody(client.newCall(buildPostRequest(config, payload)))
-                    val extracted = extractByPath(body, responsePath, 1)
-                    results.add(extracted.first())
+                    val raw = ApiTestClient.awaitRawResponse(
+                        client.newCall(buildPostRequest(config, payload))
+                    )
+                    lastStatus = raw.code
+                    if (raw.code !in 200..299) {
+                        return DetailedTranslationAttempt(httpStatus = raw.code, error = buildHttpError(raw.code))
+                    }
+                    if (raw.body.isBlank()) {
+                        return DetailedTranslationAttempt(
+                            httpStatus = raw.code,
+                            error = TranslationException.ParseError("接口响应体为空")
+                        )
+                    }
+                    lastModel = ApiTestClient.extractResponseModel(raw.body)
+                    try {
+                        val extracted = extractByPath(raw.body, responsePath, 1)
+                        results.add(extracted.first())
+                    } catch (e: TranslationException) {
+                        return DetailedTranslationAttempt(httpStatus = raw.code, responseModel = lastModel, error = e)
+                    } catch (_: JSONException) {
+                        return DetailedTranslationAttempt(
+                            httpStatus = raw.code,
+                            responseModel = lastModel,
+                            error = TranslationException.ParseError("响应 JSON 解析失败，请检查接口响应格式")
+                        )
+                    }
                 }
-                results
+                DetailedTranslationAttempt(
+                    translations = results,
+                    httpStatus = lastStatus,
+                    responseModel = lastModel
+                )
             }
-            else -> throw TranslationException.NotConfigured(
-                "自定义请求体模板必须包含 {{items_json}}、{{texts_json}}（批量模式）或 {{text}}（逐条模式）占位符"
+            else -> DetailedTranslationAttempt(
+                error = TranslationException.NotConfigured(
+                    "自定义请求体模板必须包含 {{items_json}}、{{texts_json}}（批量模式）或 {{text}}（逐条模式）占位符"
+                )
             )
         }
     }
 
-    private fun buildPostRequest(config: TranslatorConfig, jsonBody: String): Request {
+    private fun buildPostRequest(
+        config: TranslatorConfig,
+        jsonBody: String,
+        targetUrl: String = config.endpointUrl.trim()
+    ): Request {
         val builder = Request.Builder()
-            .url(config.endpointUrl.trim())
+            .url(targetUrl)
             .post(jsonBody.toRequestBody(JSON_MEDIA_TYPE))
-
-        val key = config.apiKey.trim()
-        when (config.authMode) {
-            AuthMode.BEARER -> if (key.isNotBlank()) builder.header("Authorization", "Bearer $key")
-            AuthMode.DEEPL_AUTH_KEY -> if (key.isNotBlank()) builder.header("Authorization", "DeepL-Auth-Key $key")
-            AuthMode.CUSTOM_HEADER -> {
-                val headerName = config.authHeaderName.trim()
-                if (headerName.isNotBlank() && key.isNotBlank()) {
-                    builder.header(headerName, key)
-                }
-            }
-            AuthMode.NONE -> Unit
-        }
-
-        for ((name, value) in config.extraHeaders) {
-            if (name.isNotBlank()) builder.header(name.trim(), value.trim())
-        }
-        return builder.build()
+        return ApiTestClient.applyAuthAndHeaders(builder, config).build()
     }
 
-    private suspend fun awaitBody(call: Call): String = suspendCancellableCoroutine { cont ->
-        cont.invokeOnCancellation { call.cancel() }
-        call.enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                cont.resumeWithException(e)
-            }
-
-            override fun onResponse(call: Call, response: Response) {
-                val outcome = runCatching {
-                    response.use { res ->
-                        if (!res.isSuccessful) {
-                            val code = res.code
-                            val message = if (code == 401 || code == 403) {
-                                "接口认证失败（HTTP $code），请检查 API Key 或鉴权头"
-                            } else {
-                                "接口返回 HTTP $code"
-                            }
-                            throw TranslationException.ApiError(code, message)
-                        }
-                        val text = res.body?.string().orEmpty()
-                        if (text.isBlank()) throw TranslationException.ParseError("接口响应体为空")
-                        text
-                    }
-                }
-                cont.resumeWith(outcome)
-            }
-        })
-    }
-
-    private fun buildDefaultOpenAiPrompt(
-        source: LangCode,
-        target: LangCode,
-        glossary: Map<String, String>,
-        useRegionIds: Boolean = false
-    ): String {
-        val srcName = if (source == LangCode.AUTO) "auto-detected language" else source.displayName
-        val glossaryPart = if (glossary.isEmpty()) {
-            ""
+    private fun buildHttpError(code: Int): TranslationException.ApiError {
+        val message = if (code == 401 || code == 403) {
+            "接口认证失败（HTTP $code），请检查 API Key 或鉴权头"
         } else {
-            val pairs = glossary.entries.joinToString("; ") { "${it.key} => ${it.value}" }
-            " Follow this glossary strictly: $pairs."
+            "接口返回 HTTP $code"
         }
-        return if (useRegionIds) {
-            "You are a concise, accurate screen translator. Translate every object's \"text\" inside the input JSON's " +
-                "\"items\" array from $srcName into ${target.displayName}.$glossaryPart " +
-                "Return ONLY a valid JSON array of objects in the schema [{\"id\":\"f1_r0\",\"translation\":\"...\"}] " +
-                "covering every input \"id\" exactly once without omitting or inventing IDs. " +
-                "Do not add markdown fences or explanations."
-        } else {
-            "You are a concise, accurate screen translator. Translate every string inside the input JSON's " +
-                "\"texts\" array from $srcName into ${target.displayName}.$glossaryPart " +
-                "Return ONLY a valid JSON array of translated strings with the exact same length and order as \"texts\". " +
-                "Do not add markdown fences or explanations."
-        }
+        return TranslationException.ApiError(code, message)
     }
 
     private fun toDeepLTargetCode(lang: LangCode): String = when (lang) {

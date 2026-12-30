@@ -99,7 +99,8 @@ class FrameDiffEngine(private val gridSize: Int = DEFAULT_GRID_SIZE) {
                 maxTileMad = diff.maxTileMad
             )
         }
-        val global = diff.mad >= changeThreshold
+        val global = diff.mad >= changeThreshold &&
+            (diff.totalChangedCells >= MIN_GLOBAL_CHANGED_CELLS || diff.mad >= changeThreshold * GLOBAL_FLAT_SHIFT_FACTOR)
         val local = diff.hasLocalChange(changeThreshold)
         return FrameProbeResult(
             changed = global || local,
@@ -108,6 +109,7 @@ class FrameDiffEngine(private val gridSize: Int = DEFAULT_GRID_SIZE) {
             reason = when {
                 global -> "content_changed"
                 local -> "local_content_changed"
+                diff.mad >= changeThreshold -> "minor_global_noise"
                 diff.totalChangedCells > 0 && diff.maxTileMad >= localMadThreshold(changeThreshold) ->
                     "minor_local_noise"
                 else -> "below_threshold"
@@ -283,6 +285,8 @@ class FrameDiffEngine(private val gridSize: Int = DEFAULT_GRID_SIZE) {
         private const val MIN_ACTIVE_CELLS_PER_TILE = 12
         private const val PIXEL_CHANGE_DELTA = 18
         private const val MIN_CHANGED_CELLS_IN_TILE = 16
+        private const val MIN_GLOBAL_CHANGED_CELLS = 16
+        private const val GLOBAL_FLAT_SHIFT_FACTOR = 1.75
         private fun localMadThreshold(threshold: Double) = maxOf(threshold * 2.4, 0.085)
         const val DEFAULT_GRID_SIZE = 64
         const val DEFAULT_CHANGE_THRESHOLD = 0.035

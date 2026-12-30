@@ -9,6 +9,8 @@ import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_CLEAR_
 import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_CLEAR_REQUESTED
 import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_COMMIT_REJECTED
 import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_FAST_CHANGE_DETECTED
+import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_FRAME_FIRST_CHANGED
+import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_LEFT_TARGET_APP
 import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_OVERLAY_HIDE
 import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_OVERLAY_SHOW
 import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_OVERLAY_SKIP_SAME
@@ -31,6 +33,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -491,6 +494,121 @@ class P0AutoTranslateRegressionTest {
         assertFalse(event.overlayVisible)
         val latency = diagnostics.computeStageLatencyMs(EVT_FAST_CHANGE_DETECTED, EVT_CLEAR_RENDERED)
         assertEquals(LatencyStatsMs(1, 16.0, 16.0), latency)
+    }
+
+    @Test
+    fun clearLatencyReport_separatesE2eFromInternalAndFormatsZeroSamplesExplicitly() = runTest {
+        var nanos = 200_000_000L
+        val diagnostics = PipelineDiagnostics(logToLogcat = false, clockMs = { 1000L }, nanoClock = { nanos })
+        val emptyReport = diagnostics.computeClearLatencyReport()
+        assertEquals(0, emptyReport.e2eFrameToInvisible.sampleCount)
+        assertEquals(0, emptyReport.internalDetectToRequest.sampleCount)
+        val emptySummary = emptyReport.formatSummary()
+        assertTrue(emptySummary.contains("暂无样本"))
+        assertFalse(emptySummary.contains("0.0"))
+
+        val fixture = fixture(diagnostics)
+        val (host, coordinator) = fixture
+        coordinator.onManualTrigger()
+
+        // 模拟底图首变时间早于主线程检测时间 5ms，清除提交再晚 16ms
+        val frameCapturedAt = nanos
+        nanos += 5_000_000L
+        host.page = PAGE_2
+        assertTrue(fixture.fastProbe(99L, capturedNanos = frameCapturedAt))
+        val version = coordinator.currentContentVersion()
+        assertEquals(1, diagnostics.countOf(EVT_FRAME_FIRST_CHANGED))
+        nanos += 16_000_000L
+        coordinator.notifyClearRendered(version, 99L)
+
+        val report = diagnostics.computeClearLatencyReport()
+        assertEquals(LatencyStatsMs(1, 21.0, 21.0), report.e2eFrameToInvisible)
+        assertEquals(LatencyStatsMs(1, 16.0, 16.0), report.internalDetectToClearCommit)
+        assertEquals(LatencyStatsMs(1, 0.0, 0.0), report.internalDetectToRequest)
+        assertEquals(LatencyStatsMs(1, 16.0, 16.0), report.internalRequestToClear)
+        val summary = report.formatSummary()
+        assertTrue(summary.contains("端到端"))
+        assertTrue(summary.contains("21.0/21.0 ms (n=1)"))
+        assertTrue(summary.contains("内部计时"))
+        assertTrue(summary.contains("16.0/16.0 ms (n=1)"))
+    }
+
+    @Test
+    fun onLeftTargetApp_clearsImmediately_dropsLateResult_andSuppressesLauncherAutoTranslate() = runTest {
+        val fixture = fixture()
+        val (host, coordinator, diagnostics) = fixture
+        coordinator.onManualTrigger()
+        assertEquals(PAGE_1.translation, host.visibleTranslation)
+
+        val late = host.holdNextTranslation()
+        val oldTask = launch { coordinator.onManualTrigger() }
+        advanceTimeBy(CLEAN_SETTLE_MS)
+        runCurrent()
+        assertTrue(late.isWaiting)
+        val oldContent = coordinator.currentContentVersion()
+        val oldGeometry = coordinator.currentGeometryVersion()
+
+        coordinator.onLeftTargetApp("home_pressed")
+        assertTrue(coordinator.isLeftTargetAppSuppressed())
+        assertTrue(coordinator.isCurrentPageDismissed())
+        assertFalse(coordinator.isTaskValid(oldContent, oldGeometry))
+        assertNull(host.visibleTranslation)
+        assertEquals(1, diagnostics.countOf(EVT_LEFT_TARGET_APP))
+        assertEquals(1, diagnostics.countOf(EVT_CLEAR_REQUESTED))
+
+        // 幂等重复调用（如 onUserLeaveHint + onStop + onDestroy）不产生重复版本变更或异常
+        val verAfterLeave = coordinator.currentContentVersion()
+        val geomAfterLeave = coordinator.currentGeometryVersion()
+        coordinator.onWindowFocusLost("activity_stopped")
+        assertEquals(verAfterLeave, coordinator.currentContentVersion())
+        assertEquals(geomAfterLeave, coordinator.currentGeometryVersion())
+
+        // 迟到结果必须被丢弃
+        late.deliver()
+        oldTask.join()
+        val rejected = diagnostics.snapshot().single { it.kind == EVT_COMMIT_REJECTED }
+        assertEquals("left_target_app", rejected.reason)
+        assertNull(host.visibleTranslation)
+
+        // 切换到桌面画面并静置 30 秒，绝不把桌面当新漫画页自动翻译
+        host.page = PAGE_2
+        val countsBeforeLauncher = host.counts
+        assertFalse(fixture.fastProbe(77L))
+        repeat(10) { coordinator.onAutoTick() }
+        coordinator.onEnvironmentChanged("launcher_rotated")
+        assertTrue(coordinator.isLeftTargetAppSuppressed())
+        coordinator.onAutoTick()
+        assertEquals(countsBeforeLauncher, host.counts)
+        assertNull(host.visibleTranslation)
+
+        // 用户主动点悬浮球后恢复翻译入口
+        coordinator.onManualTrigger()
+        assertFalse(coordinator.isLeftTargetAppSuppressed())
+        assertEquals(PAGE_2.translation, host.visibleTranslation)
+    }
+
+    @Test
+    fun ordinaryTapLikeNoiseAndFaintGlobalScrim_doNotFalseClear() {
+        val engine = FrameDiffEngine()
+        val baseline = IntArray(GRID * GRID) { 200 }
+        engine.commitBaseline(GrayscaleSample(GRID, GRID, GRID, baseline))
+
+        // 轻微全局变暗（例如点按半透明蒙层 delta=10）：MAD=0.039 > 0.035 但无显著对比度像素变化，不误清层
+        val faintScrim = IntArray(GRID * GRID) { 190 }
+        val scrimResult = engine.probeAgainstBaseline(GrayscaleSample(GRID, GRID, GRID, faintScrim), CONTENT, listOf(BALL))
+        assertFalse(scrimResult.changed)
+        assertEquals("minor_global_noise", scrimResult.reason)
+
+        // 局部小圆点/点按涟漪（单个 tile 内 5x5 区域，maxTileMad ≈ 0.098 < 0.11）：不误清层
+        val rippleBaseline = IntArray(GRID * GRID) { 255 }
+        engine.commitBaseline(GrayscaleSample(GRID, GRID, GRID, rippleBaseline))
+        val tapRipple = rippleBaseline.copyOf()
+        for (y in 20..24) {
+            for (x in 20..24) tapRipple[y * GRID + x] = 0
+        }
+        val rippleResult = engine.probeAgainstBaseline(GrayscaleSample(GRID, GRID, GRID, tapRipple), CONTENT, listOf(BALL))
+        assertFalse(rippleResult.changed)
+        assertEquals("minor_local_noise", rippleResult.reason)
     }
 
     @Test

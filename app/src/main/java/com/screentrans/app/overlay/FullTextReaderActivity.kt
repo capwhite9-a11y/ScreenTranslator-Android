@@ -1,0 +1,367 @@
+package com.screentrans.app.overlay
+
+import android.content.Context
+import android.content.Intent
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
+import android.os.Build
+import android.os.Bundle
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.ViewGroup.LayoutParams
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.activity.OnBackPressedCallback
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import kotlin.math.roundToInt
+
+/**
+ * 独立 Activity 承载「横排全文」双语对照面板：
+ * - 替代原 WindowManager TYPE_APPLICATION_OVERLAY 全屏浮层，可靠接收 Back / Enter / Menu / Home / 最近任务 / 切 App 生命周期；
+ * - 仅使用标准 Activity 生命周期（不拦系统导航、不申请全局按键权限）；
+ * - 离开阅读器后自动 finish 并触发 [FullTextReaderBridge.notifyLeftApp]，返回阅读器时不自行恢复全文面板。
+ */
+class FullTextReaderActivity : AppCompatActivity() {
+
+    private var sessionId: Long = 0L
+    private var explicitCloseHandled = false
+    private val density: Float get() = resources.displayMetrics.density
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        sessionId = intent?.getLongExtra(EXTRA_SESSION_ID, 0L) ?: 0L
+        val snapshot = FullTextReaderBridge.currentSnapshot(sessionId)
+        if (snapshot == null || !FullTextReaderBridge.isSessionActive(sessionId)) {
+            explicitCloseHandled = true
+            finishWithoutTransition()
+            return
+        }
+
+        configureWindow()
+        setContentView(buildRootLayout(snapshot))
+
+        FullTextReaderBridge.attachActivityFinish(sessionId) {
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    explicitCloseHandled = true
+                    finishWithoutTransition()
+                }
+            }
+        }
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                handleBackClose()
+            }
+        })
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val action = FullTextReaderKeyPolicy.resolveKeyEvent(
+            keyCode = event.keyCode,
+            action = event.action,
+            isEditingTextInput = isEditingTextInput(),
+            repeatCount = event.repeatCount
+        )
+        return when (action) {
+            FullTextReaderKeyAction.CLOSE_READER -> {
+                handleKeyClose()
+                true
+            }
+            FullTextReaderKeyAction.CONSUME -> true
+            FullTextReaderKeyAction.IGNORE -> super.dispatchKeyEvent(event)
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (!isChangingConfigurations && !isFinishing && !explicitCloseHandled) {
+            handleLeftApp("user_leave_hint")
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (FullTextReaderBridge.shouldTreatStopAsLeavingApp(
+                isChangingConfigurations = isChangingConfigurations,
+                isFinishing = isFinishing,
+                explicitCloseHandled = explicitCloseHandled
+            )
+        ) {
+            handleLeftApp("activity_stopped")
+        }
+    }
+
+    override fun onDestroy() {
+        FullTextReaderBridge.detachActivityFinish(sessionId)
+        if (!isChangingConfigurations && !explicitCloseHandled && FullTextReaderBridge.isSessionActive(sessionId)) {
+            explicitCloseHandled = true
+            FullTextReaderBridge.notifyLeftApp(sessionId, "activity_destroyed")
+        }
+        super.onDestroy()
+    }
+
+    private fun isEditingTextInput(): Boolean {
+        val focused = currentFocus ?: return false
+        return focused is EditText && focused.isEnabled
+    }
+
+    private fun handleReturnToOverlay() {
+        if (explicitCloseHandled) return
+        explicitCloseHandled = true
+        FullTextReaderBridge.requestReturnToOverlay(sessionId)
+        finishWithoutTransition()
+    }
+
+    private fun handleDismissOverlay() {
+        if (explicitCloseHandled) return
+        explicitCloseHandled = true
+        FullTextReaderBridge.requestDismissOverlay(sessionId)
+        finishWithoutTransition()
+    }
+
+    private fun handleBackClose() {
+        if (explicitCloseHandled) return
+        explicitCloseHandled = true
+        FullTextReaderBridge.requestCloseByBackOrKey(sessionId, FullTextReaderCloseAction.SYSTEM_BACK)
+        finishWithoutTransition()
+    }
+
+    private fun handleKeyClose() {
+        if (explicitCloseHandled) return
+        explicitCloseHandled = true
+        FullTextReaderBridge.requestCloseByBackOrKey(sessionId, FullTextReaderCloseAction.KEY_CLOSE)
+        finishWithoutTransition()
+    }
+
+    private fun handleLeftApp(reason: String) {
+        if (explicitCloseHandled) return
+        explicitCloseHandled = true
+        FullTextReaderBridge.notifyLeftApp(sessionId, reason)
+        finishWithoutTransition()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun finishWithoutTransition() {
+        finish()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+        } else {
+            overridePendingTransition(0, 0)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun configureWindow() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.setBackgroundDrawable(ColorDrawable(0xFF0F172A.toInt()))
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
+        } else {
+            overridePendingTransition(0, 0)
+        }
+    }
+
+    private fun buildRootLayout(snapshot: FullTextReaderSnapshot): LinearLayout {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            isClickable = true
+            setBackgroundColor(0xFF0F172A.toInt())
+        }
+
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(8), dp(10), dp(4))
+            addView(
+                modalActionButton("返回原位覆盖") { handleReturnToOverlay() },
+                LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(6)
+                }
+            )
+            addView(
+                modalActionButton("关闭译文") { handleDismissOverlay() },
+                LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(6)
+                }
+            )
+        }
+
+        val metaHeader = TextView(this).apply {
+            textSize = 12f
+            setTextColor(0xFF94A3B8.toInt())
+            setPadding(dp(14), dp(4), dp(14), dp(8))
+            text = if (snapshot.timingSummary.isBlank()) {
+                snapshot.pageStatsHeader
+            } else {
+                "${snapshot.pageStatsHeader}\n${snapshot.timingSummary}"
+            }
+        }
+
+        val cardsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(4), dp(12), dp(20))
+        }
+        snapshot.cards.forEach { card ->
+            cardsContainer.addView(buildComparisonCard(card), cardLayoutParams())
+        }
+
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            addView(cardsContainer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        }
+
+        root.addView(actions, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        root.addView(metaHeader, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        root.addView(scroll, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+
+        ViewCompat.setOnApplyWindowInsetsListener(root) { view, windowInsets ->
+            val insets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            view.setPadding(insets.left, insets.top, insets.right, insets.bottom)
+            windowInsets
+        }
+        return root
+    }
+
+    private fun buildComparisonCard(card: FullTextReaderCard): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(12), dp(10), dp(12), dp(12))
+        background = rounded(0xFF1E293B.toInt(), 12, strokeColor = 0x26FFFFFF)
+
+        addView(
+            TextView(this@FullTextReaderActivity).apply {
+                text = card.badgeText
+                textSize = 11.5f
+                setTextColor(card.badgeTextColor)
+                setPadding(dp(8), dp(3), dp(8), dp(3))
+                background = rounded(card.badgeBgColor, 8)
+            },
+            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
+        )
+
+        if (!card.fallbackReason.isNullOrBlank()) {
+            addSectionText(this, "保留原因", card.fallbackReason, 13f, 0xFFFDE68A.toInt(), 0xFF94A3B8.toInt())
+        }
+        if (!card.diagnosticsDetail.isNullOrBlank()) {
+            addSectionText(this, "区域诊断详情", card.diagnosticsDetail, 11.5f, 0xFFBAE6FD.toInt(), 0xFF94A3B8.toInt())
+        }
+        if (card.columns.size > 1) {
+            val ordered = card.columns.mapIndexed { index, text -> "#${index + 1} $text" }.joinToString("\n")
+            addSectionText(this, "逐列 OCR（阅读顺序）", ordered, 13f, 0xFFCBD5E1.toInt(), 0xFF94A3B8.toInt())
+        }
+        addSectionText(this, "OCR 原文", card.rawOcrText.ifBlank { "（空）" }, 13f, 0xFFCBD5E1.toInt(), 0xFF94A3B8.toInt())
+        val input = card.sentToTranslatorText.ifBlank { card.mergedSourceText }
+        addSectionText(this, "实际送译输入", input.ifBlank { "（空）" }, 13.5f, 0xFFE2E8F0.toInt(), 0xFF94A3B8.toInt())
+        if (card.rawTranslatedText.isNotBlank()) {
+            addSectionText(this, "引擎原始输出", card.rawTranslatedText, 13f, 0xFFE2E8F0.toInt(), 0xFF94A3B8.toInt())
+        }
+        addSectionText(this, "最终译文", card.translatedText.ifBlank { "（未返回译文）" }, 16f, Color.WHITE, 0xFF93C5FD.toInt())
+
+        val engineInfo = when (card.fromCache) {
+            true -> "本次实际引擎：${card.engineLabel} · 命中缓存"
+            false -> "本次实际引擎：${card.engineLabel} · 实时请求"
+            null -> "本次实际引擎：${card.engineLabel}"
+        }
+        addSectionText(this, "缓存/引擎", engineInfo, 11f, 0xFFCBD5E1.toInt(), 0xFF94A3B8.toInt())
+    }
+
+    private fun addSectionText(
+        parent: LinearLayout,
+        label: String,
+        value: String,
+        valueSizeSp: Float,
+        valueColor: Int,
+        labelColor: Int
+    ) {
+        parent.addView(
+            TextView(this).apply {
+                text = label
+                textSize = 11f
+                setTextColor(labelColor)
+                setPadding(0, dp(8), 0, dp(2))
+            },
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+        )
+        parent.addView(
+            TextView(this).apply {
+                text = value
+                textSize = valueSizeSp
+                setTextColor(valueColor)
+                setLineSpacing(dp(2).toFloat(), 1f)
+            },
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+        )
+    }
+
+    private fun modalActionButton(label: String, action: () -> Unit) = Button(this).apply {
+        text = label
+        textSize = 13.5f
+        isAllCaps = false
+        isFocusableInTouchMode = false
+        setTextColor(0xFFE2EEFF.toInt())
+        minHeight = dp(44)
+        minimumHeight = dp(44)
+        background = ripplePill(0xFF1E293B.toInt(), radiusDp = 10)
+        setOnClickListener { action() }
+    }
+
+    private fun cardLayoutParams() =
+        LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(10)
+        }
+
+    private fun ripplePill(fillColor: Int, radiusDp: Int = 14): RippleDrawable =
+        RippleDrawable(
+            ColorStateList.valueOf(0x45FFFFFF),
+            rounded(fillColor, radiusDp),
+            rounded(Color.WHITE, radiusDp)
+        )
+
+    private fun dp(value: Int): Int = (value * density).roundToInt()
+
+    private fun rounded(color: Int, radiusDp: Int, strokeColor: Int = Color.TRANSPARENT) =
+        GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = dp(radiusDp).toFloat()
+            if (strokeColor != Color.TRANSPARENT) {
+                setStroke(maxOf(1, dp(1)), strokeColor)
+            }
+        }
+
+    companion object {
+        const val EXTRA_SESSION_ID = "extra_full_text_session_id"
+
+        /**
+         * 构造启动独立全文面板 Activity 的 Intent。
+         * 严禁在 Intent extras 中放入 OCR 原文、译文、API 密钥或阅读网址。
+         */
+        fun createIntent(context: Context, sessionId: Long): Intent =
+            Intent(context, FullTextReaderActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_NO_ANIMATION or
+                        Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+                )
+                putExtra(EXTRA_SESSION_ID, sessionId)
+            }
+    }
+}

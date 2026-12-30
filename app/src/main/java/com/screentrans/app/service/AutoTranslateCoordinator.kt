@@ -69,6 +69,9 @@ class AutoTranslateCoordinator<Frame, Item>(
     private var dismissedCurrentPage = false
 
     @Volatile
+    private var leftTargetAppSuppressed = false
+
+    @Volatile
     private var idleDelayMs: Long = stabilizeDelayMs.coerceAtLeast(100L)
 
     // Serialize short state transitions and overlay commits only. No suspension or OCR under this lock.
@@ -95,6 +98,7 @@ class AutoTranslateCoordinator<Frame, Item>(
     fun currentGeometryVersion(): Long = geometryVersion.get()
     fun currentFrameId(): Long = latestFrameId.get()
     fun isCurrentPageDismissed(): Boolean = dismissedCurrentPage
+    fun isLeftTargetAppSuppressed(): Boolean = leftTargetAppSuppressed
 
     fun setSmartIdleDelayMs(millis: Long) {
         idleDelayMs = millis.coerceAtLeast(100L)
@@ -105,7 +109,7 @@ class AutoTranslateCoordinator<Frame, Item>(
 
     fun isTaskValid(contentVersion: Long, geometryVersion: Long = currentGeometryVersion()): Boolean =
         contentVersion == this.contentVersion.get() && geometryVersion == this.geometryVersion.get() &&
-            !dismissedCurrentPage
+            !dismissedCurrentPage && !leftTargetAppSuppressed
 
     private fun version() = Version(currentContentVersion(), currentGeometryVersion(), currentFrameId())
 
@@ -141,13 +145,57 @@ class AutoTranslateCoordinator<Frame, Item>(
             pendingChange?.let { record(EVT_IDLE_COUNTDOWN_CANCELLED, it.version, "user_dismissed") }
             pendingChange = null
             diffEngine.clearPendingProbe()
+            val visible = host.isOverlayShowing()
             host.hideOverlay()
+            if (visible) record(EVT_CLEAR_REQUESTED, version(), "user_dismissed", activeTaskId, overlayVisible = false)
             record(EVT_USER_DISMISS, version(), "user_dismissed", activeTaskId, overlayVisible = false)
         }
     }
 
+    /**
+     * 离开目标阅读器（Home / 最近任务 / 切到其他 App / 失去窗口焦点）：
+     * - 立即递增 contentVersion 与 geometryVersion，使所有在途任务和「返回原位覆盖」校验失效；
+     * - 取消智能停留倒计时，立即撤下旧译文与修复补丁；
+     * - 抑制自动翻译，避免把桌面/最近任务/其他 App 当作新漫画页启动翻译；
+     * - 完全幂等：重复调用或与延迟回调竞态均安全。
+     */
+    fun onLeftTargetApp(reason: String = "left_target_app") {
+        synchronized(stateLock) {
+            val wasVisible = host.isOverlayShowing()
+            val hadPending = pendingChange != null
+            if (leftTargetAppSuppressed && !wasVisible && !hadPending) {
+                host.hideOverlay()
+                return
+            }
+            geometryVersion.incrementAndGet()
+            contentVersion.incrementAndGet()
+            dismissedCurrentPage = true
+            leftTargetAppSuppressed = true
+            lastCommittedSignature = null
+            lastAutoError = null
+            pendingChange?.let { record(EVT_IDLE_COUNTDOWN_CANCELLED, it.version, reason) }
+            pendingChange = null
+            dismissedProbe = null
+            manualCaptureVersion = null
+            diffEngine.reset()
+            val current = version()
+            record(EVT_VERSION_INVALIDATED, current, reason, activeTaskId, overlayVisible = false)
+            record(EVT_LEFT_TARGET_APP, current, reason, activeTaskId, overlayVisible = false)
+            host.hideOverlay()
+            if (wasVisible) {
+                record(EVT_CLEAR_REQUESTED, current, reason, activeTaskId, overlayVisible = false)
+            }
+            record(EVT_OVERLAY_HIDE, current, reason, activeTaskId, overlayVisible = false)
+        }
+    }
+
+    fun onWindowFocusLost(reason: String = "window_focus_lost") {
+        onLeftTargetApp(reason)
+    }
+
     fun onConfigChanged(clearOverlay: Boolean) {
         synchronized(stateLock) {
+            leftTargetAppSuppressed = false
             resetPage()
             if (clearOverlay) {
                 host.hideOverlay()
@@ -170,6 +218,10 @@ class AutoTranslateCoordinator<Frame, Item>(
         synchronized(stateLock) {
             geometryVersion.incrementAndGet()
             resetPage()
+            if (leftTargetAppSuppressed) {
+                // Keep launcher auto-translate suppressed if rotation happens after leaving the reader.
+                dismissedCurrentPage = true
+            }
             val current = version()
             val visible = host.isOverlayShowing()
             record(EVT_VERSION_INVALIDATED, current, reason, activeTaskId)
@@ -180,8 +232,17 @@ class AutoTranslateCoordinator<Frame, Item>(
         }
     }
 
-    fun notifyClearRendered(contentVersion: Long = currentContentVersion(), frameId: Long = currentFrameId()) {
-        record(EVT_CLEAR_RENDERED, Version(contentVersion, currentGeometryVersion(), frameId), "clear_rendered")
+    fun notifyClearRendered(
+        contentVersion: Long = currentContentVersion(),
+        frameId: Long = currentFrameId(),
+        geometryVersion: Long = currentGeometryVersion()
+    ) {
+        record(
+            EVT_CLEAR_RENDERED,
+            Version(contentVersion, geometryVersion, frameId),
+            "clear_rendered",
+            overlayVisible = false
+        )
     }
 
     /** Call from a thread on which the host can read and update its overlay. */
@@ -193,7 +254,9 @@ class AutoTranslateCoordinator<Frame, Item>(
         capturedNanos: Long = System.nanoTime(),
         scheduleFollowUp: Boolean = true
     ): Boolean = synchronized(stateLock) {
-        if (host.isUserInteractingWithBall() || manualCaptureVersion == currentContentVersion()) return false
+        if (leftTargetAppSuppressed || host.isUserInteractingWithBall() || manualCaptureVersion == currentContentVersion()) {
+            return false
+        }
         if (frameId > 0 && frameId <= currentFrameId()) return false
         val probe = Probe(sample, contentBounds, excludedBoxes)
         // During settling the clean baseline is still the previous page. Repeated samples of
@@ -247,9 +310,14 @@ class AutoTranslateCoordinator<Frame, Item>(
         val visible = host.isOverlayShowing()
         if (capturedNanos != null) {
             diagnostics.record(
-                kind = EVT_FAST_CHANGE_DETECTED, generation = current.content,
+                kind = EVT_FRAME_FIRST_CHANGED, generation = current.content,
                 contentVersion = current.content, frameId = current.frame, geometryVersion = current.geometry,
                 mad = result.mad, reason = result.reason, monotonicNanos = capturedNanos, overlayVisible = visible
+            )
+            diagnostics.record(
+                kind = EVT_FAST_CHANGE_DETECTED, generation = current.content,
+                contentVersion = current.content, frameId = current.frame, geometryVersion = current.geometry,
+                mad = result.mad, reason = result.reason, overlayVisible = visible
             )
             record(EVT_VERSION_INVALIDATED, current, "fast_page_change")
         } else {
@@ -281,6 +349,10 @@ class AutoTranslateCoordinator<Frame, Item>(
         val pending: PageChange?
         val initial: Boolean
         synchronized(stateLock) {
+            if (leftTargetAppSuppressed) {
+                record(EVT_PROBE_SKIP, version(), "left_target_app_suppressed")
+                return
+            }
             if (host.isUserInteractingWithBall()) {
                 record(EVT_PROBE_SKIP, version(), "ball_interacting")
                 return
@@ -415,6 +487,7 @@ class AutoTranslateCoordinator<Frame, Item>(
             contentVersion.incrementAndGet()
             manualCaptureVersion = currentContentVersion()
             dismissedCurrentPage = false
+            leftTargetAppSuppressed = false
             pendingChange = null
             dismissedProbe = null
             diffEngine.clearPendingProbe()
@@ -477,7 +550,11 @@ class AutoTranslateCoordinator<Frame, Item>(
 
             // Cache hits and delayed results take the same checked commit path.
             synchronized(stateLock) {
-                val rejectReason = if (dismissedCurrentPage) "user_dismissed_in_flight" else "stale_generation"
+                val rejectReason = when {
+                    leftTargetAppSuppressed -> "left_target_app"
+                    dismissedCurrentPage -> "user_dismissed_in_flight"
+                    else -> "stale_generation"
+                }
                 if (!validate(expected, rejectReason, taskId)) return
                 commitPayload(payload, automatic, triggerReason, taskId, expected)
             }
@@ -553,8 +630,10 @@ class AutoTranslateCoordinator<Frame, Item>(
         const val EVT_OVERLAY_SKIP_SAME = "OVERLAY_SKIP_SAME"
         const val EVT_COMMIT_REJECTED = "COMMIT_REJECTED_STALE"
         const val EVT_USER_DISMISS = "USER_DISMISS"
+        const val EVT_LEFT_TARGET_APP = "LEFT_TARGET_APP"
         const val EVT_TASK_CANCELLED = "TASK_CANCELLED"
         const val EVT_PIPELINE_ERROR = "PIPELINE_ERROR"
+        const val EVT_FRAME_FIRST_CHANGED = "FRAME_FIRST_CHANGED"
         const val EVT_FAST_CHANGE_DETECTED = "FAST_CHANGE_DETECTED"
         const val EVT_VERSION_INVALIDATED = "VERSION_INVALIDATED"
         const val EVT_CLEAR_REQUESTED = "CLEAR_REQUESTED"

@@ -2,10 +2,12 @@ package com.screentrans.app.ocr
 
 import com.screentrans.app.model.ArgbImage
 import com.screentrans.app.model.OcrBlockInfo
+import com.screentrans.app.model.OcrElementInfo
 import com.screentrans.app.model.OcrScript
 import com.screentrans.app.model.OcrTextBlock
 import com.screentrans.app.model.PixelBox
 import com.screentrans.app.model.Point2i
+import com.screentrans.app.model.RegionDiagnostics
 import com.screentrans.app.model.RegionRole
 import com.screentrans.app.model.TextRegion
 import com.screentrans.app.model.boxToPolygon
@@ -13,6 +15,7 @@ import java.lang.Character.UnicodeScript
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.hypot
+import kotlin.math.min
 
 enum class TextOrientation { HORIZONTAL, VERTICAL }
 
@@ -100,72 +103,104 @@ object TextBlockMerger {
         screenWidth: Int,
         screenHeight: Int,
         script: OcrScript = OcrScript.JAPANESE,
-        image: ArgbImage? = null
+        image: ArgbImage? = null,
+        rawRecognizerLineCount: Int = 0
     ): List<TextRegion> {
         if (screenWidth <= 0 || screenHeight <= 0 || blocks.isEmpty()) return emptyList()
         val screen = PixelBox(0, 0, screenWidth, screenHeight)
-        val units = expandStructuredUnits(blocks, screen, script, image)
+        val inputLineCount = if (rawRecognizerLineCount > 0) {
+            rawRecognizerLineCount
+        } else {
+            blocks.sumOf { it.lines.size.coerceAtLeast(1) }
+        }
+        val expandedUnits = expandStructuredUnits(blocks, screen, script, image)
+        if (expandedUnits.isEmpty()) return emptyList()
+
+        // 1) 合并前先对高重叠/高相似度重复 OCR 框去重（如同一行被重复识别出 seating / sweating）
+        val (units, dedupNotes) = deduplicateOverlappingUnits(expandedUnits)
         if (units.isEmpty()) return emptyList()
 
-        val sfxSet = detectSfxUnits(units, screenWidth, screenHeight)
-        val remainingAfterSfx = units.filter { it !in sfxSet }
-        val smallNoteSet = detectSmallNoteUnits(remainingAfterSfx, image)
-        val mainUnits = remainingAfterSfx.filter { it !in smallNoteSet }.sortedWith(structuredUnitOrder)
+        // 2) 先按气泡、空间邻近度与一致方向分组，避免倾斜/彩色多行对白在分组前被拆成独立 SFX
+        val smallNoteSet = detectSmallNoteUnits(units, image, screenWidth, screenHeight)
+        val mainUnits = units.filter { it !in smallNoteSet }.sortedWith(structuredUnitOrder)
 
-        val mainGroups = groupMainStructuredUnits(mainUnits, screenWidth, script, image).map { group ->
-            val role = if (image != null && detectRectangularNarrationBox(image, group.box)) {
-                RegionRole.NARRATION
-            } else {
-                RegionRole.DIALOGUE
+        val rawMainGroups = groupMainStructuredUnits(mainUnits, screenWidth, script, image)
+        val mainGroups = rawMainGroups.map { group ->
+            val role = when {
+                isSfxOrDisplayGroup(group, rawMainGroups, screenWidth, screenHeight) -> RegionRole.SFX_OR_DISPLAY
+                image != null && detectRectangularNarrationBox(image, group.box) -> RegionRole.NARRATION
+                else -> RegionRole.DIALOGUE
             }
-            group.copy(role = role)
+            val roleReason = when (role) {
+                RegionRole.SFX_OR_DISPLAY -> "role=SFX_OR_DISPLAY(isolated_oversized_or_tilted_onomatopoeia)"
+                RegionRole.NARRATION -> "role=NARRATION(rect_border)"
+                RegionRole.DIALOGUE -> {
+                    val maxTilt = group.partsInOrder.maxOfOrNull { polygonTiltDegrees(it.polygon) } ?: 0.0
+                    if (maxTilt >= 12.0) {
+                        "role=DIALOGUE(tilt=${maxTilt.toInt()}d_not_sfx)"
+                    } else {
+                        "role=DIALOGUE"
+                    }
+                }
+                RegionRole.SMALL_NOTE -> "role=SMALL_NOTE"
+            }
+            group.copy(role = role, decisionNotes = group.decisionNotes + roleReason)
         }
 
         val smallNoteGroups = groupSmallNoteUnits(
             units = smallNoteSet.sortedWith(structuredUnitOrder),
             script = script,
             image = image
-        )
+        ).map { it.copy(decisionNotes = it.decisionNotes + "role=SMALL_NOTE") }
 
-        val sfxGroups = sfxSet.sortedWith(structuredUnitOrder).map { unit ->
-            val orientation = if ((script == OcrScript.JAPANESE || script == OcrScript.CHINESE) &&
-                isVerticalCandidate(unit)
-            ) {
-                TextOrientation.VERTICAL
-            } else {
-                TextOrientation.HORIZONTAL
-            }
-            StructuredGroup(
-                firstId = unit.id,
-                partsInOrder = listOf(unit),
-                box = unit.box,
-                lineCount = unit.lineCount,
-                orientation = orientation,
-                role = RegionRole.SFX_OR_DISPLAY,
-                columnBoxesInOrder = unit.lineBoxes.ifEmpty { listOf(unit.box) },
-                columnTextsInOrder = listOf(unit.rawText.trim()).filter { it.isNotEmpty() }
-            )
-        }
-
-        val allGroups = mainGroups + smallNoteGroups + sfxGroups
+        val allGroups = mainGroups + smallNoteGroups
         val (verticalGroups, horizontalGroups) = allGroups.partition { it.orientation == TextOrientation.VERTICAL }
         val sortedGroups = sortStructuredPage(verticalGroups, horizontalGroups)
 
         return sortedGroups.mapIndexed { index, group ->
-            val rawOcrText = group.partsInOrder
+            val orderedParts = group.partsInOrder
+            val sanitizedParts = orderedParts.map { part ->
+                sanitizeTrailingDecorativeMisread(part, image)
+            }
+            val rawOcrText = orderedParts
                 .sortedBy { it.inputOrder }
                 .map { it.rawText.trim() }
                 .filter { it.isNotEmpty() }
                 .joinToString("\n")
-            val mergedSourceText = joinReadingOrderText(group.partsInOrder.map { it.rawText })
-            val lineBoxes = group.partsInOrder.flatMap { it.lineBoxes }.ifEmpty { listOf(group.box) }
-            val polygon = if (group.partsInOrder.size == 1) {
-                group.partsInOrder.single().polygon
+            val mergedSourceText = joinReadingOrderText(sanitizedParts.map { it.text })
+            val sanitizedColumnTexts = if (group.columnTextsInOrder.size == sanitizedParts.size) {
+                sanitizedParts.map { it.text.trim() }.filter { it.isNotEmpty() }
+            } else {
+                group.columnTextsInOrder
+            }
+            val lineBoxes = orderedParts.flatMap { it.lineBoxes }.ifEmpty { listOf(group.box) }
+            val polygon = if (orderedParts.size == 1) {
+                orderedParts.single().polygon
             } else {
                 boxToPolygon(group.box)
             }
-            val confValues = group.partsInOrder.mapNotNull { it.confidence }
+            val confValues = orderedParts.mapNotNull { it.confidence }
             val avgConfidence = if (confValues.isEmpty()) null else confValues.average().toFloat().coerceIn(0f, 1f)
+
+            val scriptInfo = KoreanSfxPreprocessor.classifyRegionScript(mergedSourceText)
+            val noteParts = mutableListOf<String>()
+            noteParts.add("rawBoxes=${orderedParts.size}")
+            noteParts.add("orient=${group.orientation.name}")
+            if (orderedParts.size > 1) {
+                val ids = orderedParts.joinToString(",") { it.id.toString() }
+                noteParts.add("merged=[$ids]")
+            } else {
+                noteParts.add("single=[${orderedParts.first().id}]")
+            }
+            for (part in orderedParts) {
+                dedupNotes[part.id]?.let { noteParts.add(it) }
+            }
+            for (sr in sanitizedParts) {
+                if (sr.note.isNotEmpty()) noteParts.add(sr.note)
+            }
+            noteParts.addAll(group.decisionNotes)
+            noteParts.add(scriptInfo.note)
+            val mergeDecisionNote = noteParts.joinToString("; ")
 
             TextRegion(
                 regionId = "f${frameId}_r${index}",
@@ -179,7 +214,11 @@ object TextBlockMerger {
                 confidence = avgConfidence,
                 sourceLineBoxesInFrame = lineBoxes,
                 columnBoxesInOrder = group.columnBoxesInOrder.ifEmpty { lineBoxes },
-                columnTextsInOrder = group.columnTextsInOrder
+                columnTextsInOrder = sanitizedColumnTexts,
+                diagnostics = RegionDiagnostics(
+                    rawRecognizerLineCount = inputLineCount,
+                    mergeDecisionNote = mergeDecisionNote
+                )
             )
         }
     }
@@ -434,7 +473,8 @@ object TextBlockMerger {
         val polygon: List<Point2i>,
         val lineCount: Int,
         val lineBoxes: List<PixelBox>,
-        val confidence: Float?
+        val confidence: Float?,
+        val elements: List<OcrElementInfo> = emptyList()
     )
 
     private data class StructuredGroup(
@@ -445,7 +485,14 @@ object TextBlockMerger {
         val orientation: TextOrientation,
         val role: RegionRole,
         val columnBoxesInOrder: List<PixelBox> = emptyList(),
-        val columnTextsInOrder: List<String> = emptyList()
+        val columnTextsInOrder: List<String> = emptyList(),
+        val decisionNotes: List<String> = emptyList()
+    )
+
+    internal data class TrailingSanitizeResult(
+        val text: String,
+        val stripped: Boolean,
+        val note: String
     )
 
     private val structuredUnitOrder = compareBy<StructuredUnit>({ it.box.top }, { it.box.left }, { it.id })
@@ -482,7 +529,8 @@ object TextBlockMerger {
                             polygon = clampPolygon(line.polygon, clipped, screen),
                             lineCount = 1,
                             lineBoxes = listOf(clipped),
-                            confidence = lineConf
+                            confidence = lineConf,
+                            elements = line.elements
                         )
                     )
                 }
@@ -541,7 +589,8 @@ object TextBlockMerger {
                             polygon = clampPolygon(block.polygon, unionBox, screen),
                             lineCount = validLines.size,
                             lineBoxes = validLines.map { it.box },
-                            confidence = combinedConf
+                            confidence = combinedConf,
+                            elements = validLines.flatMap { it.elements }
                         )
                     )
                 }
@@ -616,12 +665,29 @@ object TextBlockMerger {
         image: ArgbImage?
     ): Boolean {
         if (lines.size <= 1) return false
-        if ((script == OcrScript.JAPANESE || script == OcrScript.CHINESE) &&
-            lines.count { hasVerticalAspect(it.box.width, it.box.height) } > lines.size / 2
-        ) {
-            return true
+        if (script == OcrScript.JAPANESE || script == OcrScript.CHINESE) {
+            val vertCount = lines.count { hasVerticalAspect(it.box.width, it.box.height) }
+            if (vertCount > lines.size / 2) return true
+            // 当双列竖排中其中一列较短导致高宽比不足 1.35 时，若仍呈左右并排排列也应拆分为独立列
+            if (vertCount >= 1 && lines.size >= 2) {
+                var sideBySide = true
+                for (i in 0 until lines.size - 1) {
+                    val a = lines[i].box
+                    val b = lines[i + 1].box
+                    val hOverlap = horizontalOverlap(a, b)
+                    if (hOverlap >= 0.30 * minOf(a.width, b.width)) {
+                        sideBySide = false
+                        break
+                    }
+                }
+                if (sideBySide) return true
+            }
         }
-        if (lines.any { polygonTiltDegrees(it.polygon) >= 12.0 }) return true
+        // 仅在多行倾斜角明显不一致时拆分；同一气泡内一致倾斜的对白行不应仅因倾斜被拆散
+        val tilts = lines.map { polygonTiltDegrees(it.polygon) }
+        val maxTilt = tilts.maxOrNull() ?: 0.0
+        val minTilt = tilts.minOrNull() ?: 0.0
+        if (maxTilt >= 12.0 && maxTilt - minTilt >= 15.0) return true
 
         val dims = lines.map { unitGlyphDim(it) }
         val maxDim = dims.maxOrNull() ?: 0.0
@@ -640,46 +706,340 @@ object TextBlockMerger {
         return false
     }
 
-    private fun detectSfxUnits(
-        units: List<StructuredUnit>,
-        screenWidth: Int,
-        screenHeight: Int
-    ): Set<StructuredUnit> {
-        if (units.isEmpty()) return emptySet()
-        val minScreen = minOf(screenWidth, screenHeight)
-        val absOversizedThreshold = maxOf(64.0, 0.068 * minScreen)
-        val dims = units.map { unitGlyphDim(it) }.sorted()
-        val medianDim = dims[dims.size / 2]
+    /**
+     * 对同一行带内高重叠、文本高度相似或相互包含的重复 OCR 框去重（如 f88_r2 中重叠识别出的 seating / sweating），
+     * 严格要求垂直重叠 + 水平重叠 + 文本相似三重条件，避免误删上下堆叠的正常对白行。
+     */
+    private fun deduplicateOverlappingUnits(
+        units: List<StructuredUnit>
+    ): Pair<List<StructuredUnit>, Map<Int, String>> {
+        if (units.size < 2) return units to emptyMap()
+        val dropped = BooleanArray(units.size)
+        val notes = mutableMapOf<Int, String>()
 
-        val result = LinkedHashSet<StructuredUnit>()
-        for (unit in units) {
-            if (polygonTiltDegrees(unit.polygon) >= 12.0) {
-                result.add(unit)
-                continue
-            }
-            val dim = unitGlyphDim(unit)
-            if (dim >= absOversizedThreshold) {
-                result.add(unit)
-                continue
-            }
-            if (units.size >= 2 &&
-                unit.lineCount == 1 &&
-                unit.rawText.trim().length <= 12 &&
-                dim >= maxOf(50.0, 2.1 * medianDim) &&
-                !hasCloseSameSizePeer(unit, units)
-            ) {
-                result.add(unit)
+        for (i in units.indices) {
+            if (dropped[i]) continue
+            for (j in i + 1 until units.size) {
+                if (dropped[j]) continue
+                val a = units[i]
+                val b = units[j]
+                val inter = a.box.intersect(b.box) ?: continue
+                val interArea = inter.width.toLong() * inter.height.toLong()
+                if (interArea <= 0L) continue
+                val areaA = a.box.width.toLong() * a.box.height.toLong()
+                val areaB = b.box.width.toLong() * b.box.height.toLong()
+                val minArea = minOf(areaA, areaB).coerceAtLeast(1L)
+                val unionArea = (areaA + areaB - interArea).coerceAtLeast(1L)
+                val iou = interArea.toFloat() / unionArea.toFloat()
+                val containment = interArea.toFloat() / minArea.toFloat()
+                val vOverlapRatio = verticalOverlap(a.box, b.box).toFloat() / minOf(a.box.height, b.box.height).coerceAtLeast(1).toFloat()
+                val hOverlapRatio = horizontalOverlap(a.box, b.box).toFloat() / minOf(a.box.width, b.box.width).coerceAtLeast(1).toFloat()
+
+                if (vOverlapRatio < 0.55f || hOverlapRatio < 0.45f) continue
+                if (iou < 0.45f && containment < 0.65f) continue
+
+                val sim = normalizedTextSimilarity(a.rawText, b.rawText)
+                val normA = normalizeForDedup(a.rawText)
+                val normB = normalizeForDedup(b.rawText)
+                val isSubstring = normA.length >= 2 && normB.length >= 2 && (normA.contains(normB) || normB.contains(normA))
+                if (!isSubstring && sim < 0.60) continue
+
+                val keepA = pickPreferredDuplicate(a, b, normA, normB)
+                val winner = if (keepA) a else b
+                val loser = if (keepA) b else a
+                val loserIdx = if (keepA) j else i
+                dropped[loserIdx] = true
+                val prevNote = notes[winner.id]
+                val reason = "dedup_overlap_dropped:'${loser.rawText.trim()}'(iou=${"%.2f".format(iou)},sim=${"%.2f".format(sim)})"
+                notes[winner.id] = if (prevNote == null) reason else "$prevNote; $reason"
+                if (!keepA) break
             }
         }
-        return result
+        return units.filterIndexed { idx, _ -> !dropped[idx] } to notes
     }
 
-    private fun hasCloseSameSizePeer(target: StructuredUnit, units: List<StructuredUnit>): Boolean {
-        val targetDim = unitGlyphDim(target)
+    private fun pickPreferredDuplicate(
+        a: StructuredUnit,
+        b: StructuredUnit,
+        normA: String,
+        normB: String
+    ): Boolean {
+        val lenDiff = normA.length - normB.length
+        if (lenDiff != 0) return lenDiff > 0
+        val confA = a.confidence ?: 0f
+        val confB = b.confidence ?: 0f
+        if (abs(confA - confB) >= 0.04f) return confA > confB
+        val punctA = a.rawText.count { it == '…' || it == '!' || it == '?' || it == '.' }
+        val punctB = b.rawText.count { it == '…' || it == '!' || it == '?' || it == '.' }
+        if (punctA != punctB) return punctA > punctB
+        return a.inputOrder <= b.inputOrder
+    }
+
+    private fun normalizeForDedup(text: String): String = buildString {
+        for (ch in text.lowercase()) {
+            if (ch.isLetterOrDigit() || isCjk(ch.code)) append(ch)
+        }
+    }
+
+    private fun normalizedTextSimilarity(a: String, b: String): Double {
+        val s1 = normalizeForDedup(a)
+        val s2 = normalizeForDedup(b)
+        if (s1.isEmpty() || s2.isEmpty()) return 0.0
+        if (s1 == s2) return 1.0
+        val maxLen = maxOf(s1.length, s2.length)
+        val dist = levenshteinDistance(s1, s2)
+        return 1.0 - dist.toDouble() / maxLen.toDouble()
+    }
+
+    private fun levenshteinDistance(a: String, b: String): Int {
+        val prev = IntArray(b.length + 1) { it }
+        val curr = IntArray(b.length + 1)
+        for (i in 1..a.length) {
+            curr[0] = i
+            for (j in 1..b.length) {
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                curr[j] = min(min(curr[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost)
+            }
+            System.arraycopy(curr, 0, prev, 0, prev.size)
+        }
+        return prev[b.length]
+    }
+
+    /**
+     * 仅在可验证条件下剥离紧跟省略号/句末标点后的装饰符号误读数字（如爱心 ♡ 被误读为 9/6，出现 sweating..9）。
+     * 绝不全局删除数字：对 "Room 9"、"at 9"、"3.9"、"19"、"No. 9" 等真实数字一律原样保留。
+     */
+    private fun sanitizeTrailingDecorativeMisread(
+        unit: StructuredUnit,
+        image: ArgbImage?
+    ): TrailingSanitizeResult = sanitizeTrailingDecorativeMisreadText(
+        text = unit.rawText,
+        box = unit.box,
+        lineConfidence = unit.confidence,
+        elements = unit.elements,
+        image = image
+    )
+
+    internal fun sanitizeTrailingDecorativeMisreadText(
+        text: String,
+        box: PixelBox,
+        lineConfidence: Float?,
+        elements: List<OcrElementInfo> = emptyList(),
+        image: ArgbImage? = null
+    ): TrailingSanitizeResult {
+        val trimmed = text.trim()
+        if (trimmed.length < 3) return TrailingSanitizeResult(trimmed, false, "")
+        val lastChar = trimmed.last()
+        if (lastChar != '9' && lastChar != '6') {
+            return TrailingSanitizeResult(trimmed, false, "")
+        }
+        val beforeLast = trimmed.dropLast(1)
+        // 若末尾数字前是空白、字母或普通数字（如 "Room 9"、"Room9"、"19"、"02"），绝不处理
+        val prev = beforeLast.lastOrNull() ?: return TrailingSanitizeResult(trimmed, false, "")
+        if (prev.isWhitespace() || prev.isLetterOrDigit()) {
+            return TrailingSanitizeResult(trimmed, false, "")
+        }
+        val followsEllipsis = beforeLast.endsWith("…") || beforeLast.endsWith("..")
+        val followsSentencePunct = (prev == '!' || prev == '?') &&
+            beforeLast.length >= 2 &&
+            beforeLast[beforeLast.length - 2].isLetter()
+        if (!followsEllipsis && !followsSentencePunct) {
+            return TrailingSanitizeResult(trimmed, false, "")
+        }
+
+        // 若是 "3..9" 等数字前缀异常，仍不误删
+        val prefixWithoutPunct = beforeLast.trimEnd('.', '…', '!', '?')
+        if (prefixWithoutPunct.isEmpty() || prefixWithoutPunct.last().isDigit()) {
+            return TrailingSanitizeResult(trimmed, false, "")
+        }
+
+        val lastElem = elements.lastOrNull { it.text.trim() == lastChar.toString() || it.text.trim().endsWith(lastChar) }
+        val elemConf = lastElem?.confidence
+        val effectiveConf = elemConf ?: lineConfidence
+        val lowConfEvidence = effectiveConf != null && (
+            (followsEllipsis && effectiveConf < 0.72f) ||
+                (followsSentencePunct && elemConf != null && elemConf < 0.65f)
+            )
+
+        var pixelEvidenceReason: String? = null
+        if (image != null && box.width >= 16 && box.height >= 8) {
+            val refBox = if (lastElem != null && !lastElem.box.isEmpty) lastElem.box else box
+            val glyphBox = if (lastElem != null && lastElem.text.trim() == lastChar.toString()) {
+                lastElem.box
+            } else {
+                val estW = (refBox.height * 0.75).toInt().coerceIn(6, (refBox.width / 3).coerceAtLeast(6))
+                PixelBox((refBox.right - estW).coerceAtLeast(refBox.left), refBox.top, refBox.right, refBox.bottom)
+            }
+            val bodyBox = PixelBox(
+                left = box.left,
+                top = box.top,
+                right = (glyphBox.left - 2).coerceAtLeast(box.left + 4),
+                bottom = box.bottom
+            )
+            if (hasDecorativeChromaMismatch(image, bodyBox, glyphBox)) {
+                pixelEvidenceReason = "chroma_mismatch"
+            } else if (followsEllipsis && hasHeartLikeSilhouette(image, glyphBox)) {
+                pixelEvidenceReason = "heart_shape"
+            }
+        }
+
+        val evidence = when {
+            pixelEvidenceReason != null -> pixelEvidenceReason
+            lowConfEvidence -> "low_conf=${"%.2f".format(effectiveConf)}"
+            else -> null
+        }
+
+        return if (evidence != null) {
+            TrailingSanitizeResult(
+                text = beforeLast,
+                stripped = true,
+                note = "trailing_symbol_misread_stripped:'$lastChar'(ctx=${if (followsEllipsis) "ellipsis" else "punct"}+$evidence)"
+            )
+        } else {
+            TrailingSanitizeResult(
+                text = trimmed,
+                stripped = false,
+                note = "trailing_digit_preserved:'$lastChar'(insufficient_evidence)"
+            )
+        }
+    }
+
+    private fun hasDecorativeChromaMismatch(image: ArgbImage, bodyBox: PixelBox, glyphBox: PixelBox): Boolean {
+        val bodyClip = bodyBox.intersect(PixelBox(0, 0, image.width, image.height)) ?: return false
+        val glyphClip = glyphBox.intersect(PixelBox(0, 0, image.width, image.height)) ?: return false
+        val bodyBgLuma = estimateLocalBgLuma(image, bodyClip)
+        val glyphBgLuma = estimateLocalBgLuma(image, glyphClip)
+
+        fun avgForegroundColor(clip: PixelBox, bgLuma: Int): DoubleArray? {
+            var sr = 0.0
+            var sg = 0.0
+            var sb = 0.0
+            var satSum = 0.0
+            var count = 0
+            for (y in clip.top until clip.bottom) {
+                for (x in clip.left until clip.right) {
+                    val px = image.getPixel(x, y)
+                    val luma = pixelLuma(px)
+                    if (abs(luma - bgLuma) >= 35) {
+                        val r = (px ushr 16) and 0xFF
+                        val g = (px ushr 8) and 0xFF
+                        val b = px and 0xFF
+                        val maxC = maxOf(r, g, b)
+                        val minC = minOf(r, g, b)
+                        sr += r
+                        sg += g
+                        sb += b
+                        satSum += if (maxC == 0) 0.0 else (maxC - minC).toDouble() / maxC.toDouble()
+                        count++
+                    }
+                }
+            }
+            if (count < 6) return null
+            return doubleArrayOf(sr / count, sg / count, sb / count, satSum / count)
+        }
+
+        val bodyStats = avgForegroundColor(bodyClip, bodyBgLuma) ?: return false
+        val glyphStats = avgForegroundColor(glyphClip, glyphBgLuma) ?: return false
+        val colorDist = hypot(hypot(bodyStats[0] - glyphStats[0], bodyStats[1] - glyphStats[1]), bodyStats[2] - glyphStats[2])
+        val satDiff = abs(glyphStats[3] - bodyStats[3])
+        return glyphStats[3] >= 0.35 && (colorDist >= 65.0 || satDiff >= 0.25)
+    }
+
+    private fun hasHeartLikeSilhouette(image: ArgbImage, glyphBox: PixelBox): Boolean {
+        val clip = glyphBox.intersect(PixelBox(0, 0, image.width, image.height)) ?: return false
+        if (clip.width < 8 || clip.height < 8) return false
+        val bgLuma = estimateLocalBgLuma(image, clip)
+        val midX = (clip.left + clip.right) / 2
+        val topY = clip.top + clip.height / 5
+        val botY = clip.bottom - maxOf(2, clip.height / 4)
+
+        var topCenterInk = 0
+        var topLeftInk = 0
+        var topRightInk = 0
+        var botCenterInk = 0
+        var botOuterInk = 0
+
+        for (y in clip.top until topY.coerceAtLeast(clip.top + 1)) {
+            for (x in clip.left until clip.right) {
+                if (abs(pixelLuma(image.getPixel(x, y)) - bgLuma) >= 40) {
+                    when {
+                        abs(x - midX) <= maxOf(1, clip.width / 8) -> topCenterInk++
+                        x < midX -> topLeftInk++
+                        else -> topRightInk++
+                    }
+                }
+            }
+        }
+        for (y in botY.coerceAtMost(clip.bottom - 1) until clip.bottom) {
+            for (x in clip.left until clip.right) {
+                if (abs(pixelLuma(image.getPixel(x, y)) - bgLuma) >= 40) {
+                    if (abs(x - midX) <= maxOf(1, clip.width / 4)) botCenterInk++ else botOuterInk++
+                }
+            }
+        }
+        return topLeftInk >= 2 && topRightInk >= 2 && topCenterInk < minOf(topLeftInk, topRightInk) &&
+            botCenterInk >= 2 && botOuterInk <= botCenterInk / 2
+    }
+
+    /**
+     * 分组后角色判定：
+     * - 颜色、倾斜度或装饰字体本身不足以把多行对白或正常句子判为 SFX_OR_DISPLAY；
+     * - 仅对孤立的超大字号拟声词/艺术字，或孤立且明显倾斜的短拟声词/紧凑符号标记 SFX_OR_DISPLAY。
+     */
+    private fun isSfxOrDisplayGroup(
+        group: StructuredGroup,
+        allMainGroups: List<StructuredGroup>,
+        screenWidth: Int,
+        screenHeight: Int
+    ): Boolean {
+        if (group.lineCount != 1 || group.partsInOrder.size != 1) return false
+        val unit = group.partsInOrder.single()
+        val trimmed = unit.rawText.trim()
+        if (trimmed.isEmpty()) return false
+
+        val minScreen = minOf(screenWidth, screenHeight)
+        val absOversizedThreshold = maxOf(64.0, 0.068 * minScreen)
+        val dims = allMainGroups.map { groupGlyphDim(it) }.sorted()
+        val medianDim = dims[dims.size / 2]
+        val dim = groupGlyphDim(group)
+
+        if (dim >= absOversizedThreshold && !hasCloseSameSizeGroupPeer(group, allMainGroups)) {
+            return true
+        }
+        if (allMainGroups.size >= 2 &&
+            trimmed.length <= 12 &&
+            dim >= maxOf(50.0, 2.1 * medianDim) &&
+            !hasCloseSameSizeGroupPeer(group, allMainGroups)
+        ) {
+            return true
+        }
+
+        // 仅倾斜度 >= 15° 且本身是孤立无空格的短拟声词/全大写短喊声时标 SFX；
+        // 普通英文对白（带空格、多词、或小写单词如 "sweating…"）一律保留为 DIALOGUE。
+        val tilt = polygonTiltDegrees(unit.polygon)
+        if (tilt >= 15.0 && !trimmed.any(Char::isWhitespace) && trimmed.length <= 8) {
+            val hasCjkOrHangul = trimmed.codePoints().anyMatch(::isCjk)
+            val isAllCapsShout = trimmed.any { it.isLetter() } && trimmed.none { it.isLowerCase() }
+            if (hasCjkOrHangul || isAllCapsShout) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun groupGlyphDim(group: StructuredGroup): Double =
+        if (group.orientation == TextOrientation.VERTICAL) {
+            group.box.width.toDouble() / group.lineCount.coerceAtLeast(1)
+        } else {
+            group.box.height.toDouble() / group.lineCount.coerceAtLeast(1)
+        }
+
+    private fun hasCloseSameSizeGroupPeer(target: StructuredGroup, groups: List<StructuredGroup>): Boolean {
+        val targetDim = groupGlyphDim(target)
         val maxDist = maxOf(2.0 * targetDim, 48.0)
-        return units.any { other ->
+        return groups.any { other ->
             if (other === target) return@any false
-            val otherDim = unitGlyphDim(other)
+            val otherDim = groupGlyphDim(other)
             val similarSize = maxOf(targetDim, otherDim) <= 1.35 * minOf(targetDim, otherDim)
             if (!similarSize) return@any false
             val hGap = horizontalGap(target.box, other.box)
@@ -691,12 +1051,22 @@ object TextBlockMerger {
 
     private fun detectSmallNoteUnits(
         units: List<StructuredUnit>,
-        image: ArgbImage?
+        image: ArgbImage?,
+        screenWidth: Int,
+        screenHeight: Int
     ): Set<StructuredUnit> {
         if (units.size < 2) return emptySet()
+        val absOversizedThreshold = maxOf(64.0, 0.068 * minOf(screenWidth, screenHeight))
+        val anchorCandidates = units.filter { u ->
+            val dim = unitGlyphDim(u)
+            val isTiltedCompactSfx = polygonTiltDegrees(u.polygon) >= 15.0 &&
+                !u.rawText.trim().any(Char::isWhitespace) &&
+                u.rawText.trim().length <= 8
+            dim < absOversizedThreshold && !isTiltedCompactSfx
+        }
         val result = LinkedHashSet<StructuredUnit>()
         for (unit in units) {
-            if (isSmallNoteAgainstNeighbors(unit, units, image)) {
+            if (isSmallNoteAgainstNeighbors(unit, anchorCandidates, image)) {
                 result.add(unit)
             }
         }
@@ -1006,22 +1376,36 @@ object TextBlockMerger {
             val height = minOf(h1, h2)
             if (maxOf(h1, h2) > 1.65 * height) return null
 
+            val tiltA = polygonTiltDegrees(last.polygon)
+            val tiltB = polygonTiltDegrees(next.polygon)
+            val maxTilt = maxOf(tiltA, tiltB)
+            val tiltDiff = abs(tiltA - tiltB)
+            // 倾斜角差异过大通常属于不同气泡或效果字，拒绝误合并
+            if (maxTilt >= 8.0 && tiltDiff > 14.0) return null
+            val consistentlyTilted = maxTilt >= 6.0 && tiltDiff <= 10.0
+
             val gap = b.top - a.bottom
+            val minGap = if (consistentlyTilted) -0.68 * height else -0.2 * height
             val shortLabels = maxOf(a.width, b.width) <= 3.5 * height
-            val maxGap = height * (if (shortLabels) 0.45 else 0.85)
-            if (gap < -0.2 * height || gap > maxGap) return null
+            val maxGap = height * (if (shortLabels) 0.70 else 0.95)
+            if (gap < minGap || gap > maxGap) return null
+            if (consistentlyTilted && (b.centerY - a.centerY) < 0.35 * height) return null
 
             val overlap = horizontalOverlap(a, b)
             val leftOffset = abs(a.left - b.left)
             if (overlap <= 0) return null
-            if (overlap < 0.6 * minOf(a.width, b.width) && leftOffset > 0.6 * height) return null
+            val minOverlapRatio = if (consistentlyTilted) 0.35 else 0.50
+            if (overlap < minOverlapRatio * minOf(a.width, b.width) && leftOffset > 0.65 * height) return null
 
             val unionWidth = bounds.union(b).width
             val maxWidth = maxOf(widest, b.width)
-            if (unionWidth - maxWidth > minOf(0.25 * maxWidth, 0.06 * screenWidth)) return null
+            val allowedGrowRatio = if (consistentlyTilted) 0.32 else 0.25
+            val allowedGrowScreen = if (consistentlyTilted) 0.08 else 0.06
+            if (unionWidth - maxWidth > minOf(allowedGrowRatio * maxWidth, allowedGrowScreen * screenWidth)) return null
 
             val offset = minOf(leftOffset, abs(a.centerX - b.centerX))
-            if (offset > maxOf(1.5 * height, 0.25 * maxWidth)) return null
+            val maxOffsetRatio = if (consistentlyTilted) 0.32 else 0.25
+            if (offset > maxOf(1.5 * height, maxOffsetRatio * maxWidth)) return null
 
             if (image != null && hasHorizontalBarrier(image, a, b)) return null
             return (abs(gap) + 0.5 * offset) / height
