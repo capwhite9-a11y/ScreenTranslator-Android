@@ -533,11 +533,32 @@ object MangaInPlaceEngine {
             }
         }
 
-        // 4. 异常失控重复幻觉（极长暴涨）
-        if (sourceNonWs.length >= 5 && translatedNonWs.length >= 28 && translatedNonWs.length > sourceNonWs.length * 5) {
-            return "译文长度异常膨胀（疑似错译/重复输出）"
+        // 4. 异常失控重复幻觉（连续 4 次以上短语死循环，或极端暴涨）
+        if (hasRunawayRepetition(translatedNonWs) ||
+            (sourceNonWs.length >= 6 && translatedNonWs.length >= 80 && translatedNonWs.length > sourceNonWs.length * 8)
+        ) {
+            return "译文出现异常重复或极端膨胀（疑似幻觉输出）"
         }
         return null
+    }
+
+    private fun hasRunawayRepetition(text: String): Boolean {
+        if (text.length < 12) return false
+        val maxUnit = minOf(12, text.length / 4)
+        for (unitLen in 2..maxUnit) {
+            val limit = text.length - unitLen * 4
+            for (start in 0..limit) {
+                var allMatch = true
+                for (rep in 1 until 4) {
+                    if (!text.regionMatches(start, text, start + rep * unitLen, unitLen)) {
+                        allMatch = false
+                        break
+                    }
+                }
+                if (allMatch) return true
+            }
+        }
+        return false
     }
 
     private fun kanaRatio(text: String): Float {
