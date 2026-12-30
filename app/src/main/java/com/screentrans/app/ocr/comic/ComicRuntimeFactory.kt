@@ -98,7 +98,7 @@ object ComicRuntimeFactory {
             runCatching { activeSession?.close() }
             activeSession = null
             activeKey = null
-            val opened = OrtReflectionSession.open(modelFile, intraOpThreads = threads)
+            val opened = OrtReflectionSession.open(modelFile, intraOpThreads = threads, useXnnpack = true)
             activeSession = opened
             activeKey = key
             return opened
@@ -122,6 +122,7 @@ object ComicRuntimeFactory {
             lease: ModelLease
         ): DetectorTensorOutput {
             val bundle = bundles.resolveBundle(lease)
+            val config = bundles.resolveConfig(lease)
             val session = sessionFor(bundle.detectorModel, threads)
             val outputs = session.runSingleFloatInput(
                 inputData = inputNchw,
@@ -129,6 +130,20 @@ object ComicRuntimeFactory {
             )
             require(outputs.isNotEmpty()) { "Detector produced no outputs" }
             val det = outputs[0]
+            val isDbNet = config.detectorOutputMode == "dbnet" ||
+                (det.shape.size == 4 && det.shape[0] == 1L && det.shape[1] == 1L)
+            if (isDbNet) {
+                val mapH = det.shape[det.shape.size - 2].toInt()
+                val mapW = det.shape.last().toInt()
+                return DbNetBoxDecoder.decode(
+                    probMap = det.data,
+                    width = mapW,
+                    height = mapH,
+                    binThreshold = config.dbNetThreshold,
+                    boxThreshold = config.scoreThreshold,
+                    unclipRatio = config.dbNetUnclipRatio
+                )
+            }
             val stride = det.shape.lastOrNull()?.toInt() ?: 6
             require(stride >= 6) { "Expected detector box tensor [..., >=6], got stride=$stride" }
             val count = det.data.size / stride

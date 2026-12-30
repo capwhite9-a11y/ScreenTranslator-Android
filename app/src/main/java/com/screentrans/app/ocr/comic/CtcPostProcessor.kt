@@ -29,7 +29,8 @@ object CtcPostProcessor {
         vocabSize: Int,
         alphabet: List<String>,
         blankIndex: Int = 0,
-        insertKoreanBlankSpaces: Boolean = false
+        insertKoreanBlankSpaces: Boolean = false,
+        isProbabilities: Boolean = false
     ): CtcDecodeResult {
         require(blankIndex in 0 until vocabSize)
         require(timeSteps.toLong() * vocabSize == logits.size.toLong())
@@ -76,13 +77,20 @@ object CtcPostProcessor {
             }
             if (label == blankIndex) continue
 
-            // Subtract the winning logit so its unnormalized softmax weight is exactly 1.
-            var sum = 0.0
-            for (i in 0 until vocabSize) {
-                sum += exp((logits[offset + i] - best).toDouble())
+            if (isProbabilities) {
+                val top1 = best.coerceIn(0f, 1f).toDouble()
+                val top2 = if (second.isFinite()) second.coerceIn(0f, 1f).toDouble() else 0.0
+                confidenceSum += top1
+                marginSum += (top1 - top2).coerceAtLeast(0.0)
+            } else {
+                // Subtract the winning logit so its unnormalized softmax weight is exactly 1.
+                var sum = 0.0
+                for (i in 0 until vocabSize) {
+                    sum += exp((logits[offset + i] - best).toDouble())
+                }
+                confidenceSum += 1.0 / sum
+                marginSum += (1.0 - exp((second - best).toDouble())) / sum
             }
-            confidenceSum += 1.0 / sum
-            marginSum += (1.0 - exp((second - best).toDouble())) / sum
         }
         finishRun(timeSteps)
         if (glyphs.isEmpty()) return CtcDecodeResult("", glyphs, 0f, false)

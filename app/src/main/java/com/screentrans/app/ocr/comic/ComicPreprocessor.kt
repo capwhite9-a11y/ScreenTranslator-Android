@@ -61,7 +61,16 @@ class DetectorWorkspace(maxInputSize: Int = 768) {
     }
 }
 
-fun fillLetterboxNchw(image: ArgbImage, window: DetectionWindow, workspace: DetectorWorkspace): FloatArray {
+private val IMAGENET_MEAN = floatArrayOf(0.485f, 0.456f, 0.406f)
+private val IMAGENET_INV_STD = floatArrayOf(1f / (255f * 0.229f), 1f / (255f * 0.224f), 1f / (255f * 0.225f))
+private val IMAGENET_OFFSET = floatArrayOf(0.485f / 0.229f, 0.456f / 0.224f, 0.406f / 0.225f)
+
+fun fillLetterboxNchw(
+    image: ArgbImage,
+    window: DetectionWindow,
+    workspace: DetectorWorkspace,
+    useImageNetNorm: Boolean = false
+): FloatArray {
     val (box, n, scale, padX, padY) = window
     require(scale > 0 && !box.isEmpty && box.left >= 0 && box.top >= 0 &&
         box.right <= image.width && box.bottom <= image.height)
@@ -72,7 +81,7 @@ fun fillLetterboxNchw(image: ArgbImage, window: DetectionWindow, workspace: Dete
     y.prepare(n, box.top, box.height, image.width, padY, scale)
     val pixels = image.pixels
     val plane = n * n
-    out.fill(0f) // neutral gray padding
+    out.fill(0f) // neutral gray / mean padding
     for (row in 0 until n) {
         val top = y.low[row]
         if (top < 0) continue
@@ -88,11 +97,18 @@ fun fillLetterboxNchw(image: ArgbImage, window: DetectionWindow, workspace: Dete
             val c = pixels[bottom + left]
             val d = pixels[bottom + right]
             var index = row * n + col
+            var channel = 0
             for (shift in 16 downTo 0 step 8) {
                 val v0 = ((a ushr shift) and 255) * (1f - wx) + ((b ushr shift) and 255) * wx
                 val v1 = ((c ushr shift) and 255) * (1f - wx) + ((d ushr shift) and 255) * wx
-                out[index] = (v0 + (v1 - v0) * wy - 127.5f) / 127.5f
+                val value = v0 + (v1 - v0) * wy
+                out[index] = if (useImageNetNorm) {
+                    value * IMAGENET_INV_STD[channel] - IMAGENET_OFFSET[channel]
+                } else {
+                    (value - 127.5f) / 127.5f
+                }
                 index += plane
+                channel++
             }
         }
     }

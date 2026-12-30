@@ -18,6 +18,17 @@ class B2PreferencesAndDiagnosticsTest {
     )
 
     @Test
+    fun acceptsOfficialManifestUrlUnchanged() {
+        val url = B2OcrPreferences.DEFAULT_MANIFEST_URL
+        assertEquals(url, B2OcrPreferences.validateManifestUrl(url))
+    }
+
+    @Test
+    fun manifestUrlIsEmptyByDefault() {
+        assertEquals("", B2OcrSettings().manifestUrl)
+    }
+
+    @Test
     fun acceptsAndTrimsHttpAndHttpsUrls() {
         listOf("https://example.org/model.json?v=2", "http://localhost:8080").forEach { url ->
             assertEquals(url, B2OcrPreferences.validateManifestUrl("  $url  "))

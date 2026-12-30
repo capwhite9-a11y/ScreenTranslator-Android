@@ -86,7 +86,8 @@ class MlKitOfflineTranslator : TranslationEngine {
                         )
                     }
 
-                    val translated = translator.translate(text).awaitResult()
+                    val normalizedInput = normalizeOfflineSourceText(text, sourceCode)
+                    val translated = translator.translate(normalizedInput).awaitResult()
                     outputs.add(translated)
                 }
                 Result.success(outputs)
@@ -245,6 +246,37 @@ class MlKitOfflineTranslator : TranslationEngine {
 
     companion object {
         const val PROVIDER_ID = "offline_mlkit"
+
+        private val punctuationRun = Regex("[!?！？]+")
+
+        private fun isHanOrKana(code: Int): Boolean = when (code) {
+            in 0x3040..0x30FF, in 0x31F0..0x31FF, in 0xFF66..0xFF9F,
+            in 0x3400..0x9FFF, in 0xF900..0xFAFF, in 0x20000..0x323AF ->
+                Character.isLetter(code)
+            else -> false
+        }
+
+        // ML Kit 可能在半角标点处截断后文。整组处理，避免在「！？」中间插入空格。
+        internal fun normalizeOfflineSourceText(text: String, sourceCode: String): String {
+            if ("://" in text) return text
+            if (sourceCode != TranslateLanguage.JAPANESE && sourceCode != TranslateLanguage.CHINESE &&
+                text.indices.none { isHanOrKana(text.codePointAt(it)) }
+            ) return text
+
+            return punctuationRun.replace(text) { match ->
+                val start = match.range.first
+                val end = match.range.last + 1
+                val next = if (end < text.length) text.codePointAt(end) else -1
+                val touchesCjk = (start > 0 && isHanOrKana(text.codePointBefore(start))) ||
+                    isHanOrKana(next)
+                val run = if (touchesCjk) {
+                    match.value.replace('!', '！').replace('?', '？')
+                } else {
+                    match.value
+                }
+                if (run.last() in "！？" && Character.isLetterOrDigit(next)) "$run " else run
+            }
+        }
 
         fun toMlKitLanguage(lang: LangCode): String? = when (lang) {
             LangCode.AUTO -> null

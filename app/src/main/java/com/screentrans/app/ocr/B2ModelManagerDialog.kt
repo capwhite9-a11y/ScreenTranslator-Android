@@ -34,7 +34,7 @@ import okhttp3.Request
  * - 开关 B2 优先模式（未就绪时自动回落 ML Kit）；
  * - 可选配置自定义 Manifest URL 按语种下载模型包（未填不发任何网络请求）；
  * - 支持通过系统文件选择器导入本地 .zip 模型包（自动 SHA-256 校验与四文件安全解包检查）；
- * - 支持一键清理全部已缓存 B2 模型包。
+ * - 支持按包卸载或一键清理全部未占用的 B2 模型包。
  */
 object B2ModelManagerDialog {
 
@@ -105,11 +105,32 @@ object B2ModelManagerDialog {
             lp.topMargin = dp(8)
             layoutParams = lp
         }
+        fun secondaryButton(label: String) = MaterialButton(
+            context, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+        ).apply {
+            text = label
+            isAllCaps = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+
+        val presetBtn = secondaryButton("填入官方默认源（mangaOCR v1.0.0）")
+        presetBtn.setOnClickListener {
+            urlInput.setText(B2OcrPreferences.DEFAULT_MANIFEST_URL)
+            B2OcrPreferences.setManifestUrl(context, B2OcrPreferences.DEFAULT_MANIFEST_URL)
+            actionStatus.text = "已填入官方模型源，点击下方按钮即可拉取下载"
+        }
+        container.addView(presetBtn)
         container.addView(actionStatus)
+
+        val uninstallBtn = secondaryButton("选择模型包卸载")
 
         fun renderStatus() {
             val overview = ComicRuntimeFactory.inspectOverview(context, packs, currentScript)
             val installed = packs.listInstalledPacks()
+            uninstallBtn.visibility = if (installed.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
             val detail = buildString {
                 append("当前状态：").append(B2DiagnosticsFormatter.formatStatusBadge(overview)).append('\n')
                 append(B2DiagnosticsFormatter.formatStatusSummary(overview)).append('\n')
@@ -153,6 +174,7 @@ object B2ModelManagerDialog {
             layoutParams = lp
         }
         container.addView(importBtn)
+        container.addView(uninstallBtn)
 
         val clearBtn = MaterialButton(context).apply {
             text = "清理全部 B2 模型缓存"
@@ -164,6 +186,14 @@ object B2ModelManagerDialog {
             layoutParams = lp
         }
         container.addView(clearBtn)
+
+        fun setActionsEnabled(enabled: Boolean) {
+            presetBtn.isEnabled = enabled
+            downloadBtn.isEnabled = enabled
+            importBtn.isEnabled = enabled
+            uninstallBtn.isEnabled = enabled
+            clearBtn.isEnabled = enabled
+        }
 
         renderStatus()
 
@@ -194,9 +224,7 @@ object B2ModelManagerDialog {
                 return@setOnClickListener
             }
             B2OcrPreferences.setManifestUrl(context, validated)
-            downloadBtn.isEnabled = false
-            importBtn.isEnabled = false
-            clearBtn.isEnabled = false
+            setActionsEnabled(false)
             actionStatus.text = "正在拉取 Manifest 并校验下载…"
             scope.launch {
                 val result = withContext(Dispatchers.IO) {
@@ -217,9 +245,7 @@ object B2ModelManagerDialog {
                         target
                     }
                 }
-                downloadBtn.isEnabled = true
-                importBtn.isEnabled = true
-                clearBtn.isEnabled = true
+                setActionsEnabled(true)
                 result.fold(
                     onSuccess = { entry ->
                         actionStatus.text = "已安装 ${entry.id} v${entry.version}（${B2DiagnosticsFormatter.formatByteSize(entry.sizeBytes)}）"
@@ -238,9 +264,45 @@ object B2ModelManagerDialog {
             onRequestLocalZipImport()
         }
 
+        uninstallBtn.setOnClickListener {
+            val available = packs.listInstalledPacks().groupBy { it.entry.id }
+                .filterValues { versions -> versions.none { it.activeLeaseCount > 0 } }
+            if (available.isEmpty()) {
+                actionStatus.text = "暂无可卸载的模型包，请在模型停止使用后重试。"
+                return@setOnClickListener
+            }
+            val ids = available.keys.toTypedArray()
+            MaterialAlertDialogBuilder(context)
+                .setTitle("选择要卸载的模型包（仅列出未占用的包）")
+                .setItems(ids) { _, index ->
+                    val id = ids[index]
+                    MaterialAlertDialogBuilder(context)
+                        .setTitle("卸载模型包？")
+                        .setMessage("将删除模型包 $id 的所有已安装版本。")
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton("卸载") { _, _ ->
+                            setActionsEnabled(false)
+                            scope.launch {
+                                val removed = withContext(Dispatchers.IO) {
+                                    runCatching { packs.uninstallPack(id) }.getOrDefault(false)
+                                }
+                                setActionsEnabled(true)
+                                actionStatus.text = if (removed) "已卸载模型包 $id" else "未能卸载 $id，请检查模型是否仍在使用。"
+                                renderStatus()
+                                onStateChanged()
+                            }
+                        }
+                        .show()
+                }
+                .setNegativeButton("取消", null)
+                .show()
+        }
+
         clearBtn.setOnClickListener {
+            setActionsEnabled(false)
             scope.launch {
                 withContext(Dispatchers.IO) { packs.trimToSize(0L) }
+                setActionsEnabled(true)
                 actionStatus.text = "已清理未占用的 B2 模型缓存。"
                 renderStatus()
                 onStateChanged()

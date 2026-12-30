@@ -109,7 +109,8 @@ class BatchedCtcComicRecognizer(
                             )
                             val decoded = CtcPostProcessor.decodeGreedy(
                                 slice, steps, vocab, config.alphabet, config.blankIndex,
-                                insertKoreanBlankSpaces = script == OcrScript.KOREAN
+                                insertKoreanBlankSpaces = script == OcrScript.KOREAN,
+                                isProbabilities = config.recognizerOutputIsProbabilities
                             )
                             val previous = results[item.id]
                             results[item.id] = if (previous == null) decoded else {

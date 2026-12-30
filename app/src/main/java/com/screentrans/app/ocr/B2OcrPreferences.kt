@@ -8,6 +8,8 @@ import java.net.URISyntaxException
 data class B2OcrSettings(val enabled: Boolean = true, val manifestUrl: String = "")
 
 object B2OcrPreferences {
+    const val DEFAULT_MANIFEST_URL = "https://github.com/capwhite9-a11y/mangaOCR/releases/download/v1.0.0/manifest.json"
+
     private const val KEY_ENABLED = "enabled"
     private const val KEY_MANIFEST_URL = "manifest_url"
 

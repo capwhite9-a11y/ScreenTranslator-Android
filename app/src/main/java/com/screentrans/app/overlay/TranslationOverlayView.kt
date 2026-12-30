@@ -113,6 +113,7 @@ class TranslationOverlayView(
     )
 
     internal var onOccupiedScreenBoxesChanged: (() -> Unit)? = null
+    var onRegionSelectRequest: (() -> Unit)? = null
 
     private val density: Float get() = resources.displayMetrics.density
     private val screenLocation = IntArray(2)
@@ -265,6 +266,10 @@ class TranslationOverlayView(
         openReader()
     }
 
+    private val regionSelectBtn = compactToolbarButton("框选") {
+        onRegionSelectRequest?.invoke()
+    }
+
     private val closeButton = compactToolbarButton("关闭") {
         dismissOverlay()
     }
@@ -282,6 +287,7 @@ class TranslationOverlayView(
         addView(debugToggleButton, toolbarButtonLayoutParams())
         addView(stageCycleButton, toolbarButtonLayoutParams())
         addView(fullTextButton, toolbarButtonLayoutParams())
+        addView(regionSelectBtn, toolbarButtonLayoutParams())
         addView(closeButton, toolbarButtonLayoutParams())
     }
 
@@ -1347,9 +1353,16 @@ class TranslationOverlayView(
         showDebugToggle: Boolean,
         debugStage: DebugPreviewStage = DebugPreviewStage.FINAL_TYPESET
     ) {
-        val safeWidth = safeScreenBounds(fullScreenBounds()).width.coerceAtLeast(dp(300))
-        val reservedForButtons = dp(if (debugEnabled) 316 else if (showDebugToggle) 292 else 248)
+        val safeWidth = safeScreenBounds(fullScreenBounds()).width
+        val compact = safeWidth < dp(if (debugEnabled) 408 else if (showDebugToggle) 336 else 292)
+        val padding = dp(if (compact) 4 else 8)
+        for (button in listOf(peekToggleButton, modeToggleButton, debugToggleButton, fullTextButton, regionSelectBtn, closeButton)) {
+            button.setPadding(padding, dp(4), padding, dp(4))
+        }
+        val reservedForButtons = dp(if (debugEnabled) 372 else if (showDebugToggle) 304 else 260) -
+            (if (compact) dp(40) else 0)
         fullEngineLabel = engineLabel.ifBlank { "屏幕译文" }
+        engineBadge.visibility = if (safeWidth - reservedForButtons >= dp(32)) VISIBLE else GONE
         engineBadge.maxWidth = (safeWidth - reservedForButtons).coerceIn(dp(32), dp(92))
         engineBadge.text = compactEngineBadge(fullEngineLabel)
         updatePeekToggleUi()
@@ -1370,7 +1383,8 @@ class TranslationOverlayView(
         }
 
         stageCycleButton.visibility = if (debugEnabled) VISIBLE else GONE
-        stageCycleButton.text = "层:${debugStage.displayName}"
+        stageCycleButton.text = if (compact) "层" else "层:${debugStage.displayName}"
+        stageCycleButton.contentDescription = "切换调试层，当前${debugStage.displayName}"
         debugToggleButton.visibility = if (showDebugToggle) VISIBLE else GONE
         if (showDebugToggle) {
             debugToggleButton.text = "调试"

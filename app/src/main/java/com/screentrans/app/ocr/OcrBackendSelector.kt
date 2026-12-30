@@ -1,6 +1,7 @@
 package com.screentrans.app.ocr
 
 import android.graphics.Bitmap
+import android.util.Log
 import com.screentrans.app.model.ArgbImage
 import com.screentrans.app.model.FrameCaptureMetadata
 import com.screentrans.app.model.OcrScript
@@ -82,6 +83,9 @@ class OcrBackendSelector(
                     }
                     if (tripped) B2FallbackReason.CIRCUIT_OPEN else B2FallbackReason.INFERENCE_ERROR
                 }
+            }
+            runCatching {
+                Log.w("ScreenTransDiag", "event=B2_FALLBACK reason=${reason.code} err=${error.javaClass.simpleName}: ${error.message}")
             }
             return useFallback(reason, isStillValid, runBackend)
         }

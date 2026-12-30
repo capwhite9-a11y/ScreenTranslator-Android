@@ -37,9 +37,10 @@ class SlidingWindowComicDetector(
         val windows = planDetectionWindows(contentBounds)
         val bubbleCandidates = mutableListOf<Candidate>()
         val lineCandidates = mutableListOf<Candidate>()
+        val useImageNetNorm = config.detectorNormalization == "imagenet"
         for (window in windows) {
             checkOcrFrame(isStillValid)
-            val input = fillLetterboxNchw(image, window, workspace)
+            val input = fillLetterboxNchw(image, window, workspace, useImageNetNorm = useImageNetNorm)
             checkOcrFrame(isStillValid)
             val output = runner.run(input, window.inputSize, tier.threadCount, lease)
             checkOcrFrame(isStillValid)

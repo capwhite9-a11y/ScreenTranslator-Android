@@ -61,6 +61,8 @@ import com.screentrans.app.overlay.FullTextReaderActivity
 import com.screentrans.app.overlay.FullTextReaderBridge
 import com.screentrans.app.overlay.FullTextReaderCallback
 import com.screentrans.app.overlay.FullTextReaderSnapshot
+import com.screentrans.app.overlay.RegionSelectionOverlayView
+import com.screentrans.app.overlay.RegionSelectionPolicy
 import com.screentrans.app.overlay.TranslationOverlayView
 import com.screentrans.app.overlay.feedbackLabel
 import com.screentrans.app.translator.TranslationContentFilter
@@ -143,6 +145,8 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     private lateinit var capture: ScreenCaptureManager
     private lateinit var windows: WindowManager
     private lateinit var overlay: TranslationOverlayView
+    private var regionSelector: RegionSelectionOverlayView? = null
+    private var pendingSnipeCropInScreen: PixelBox? = null
     private lateinit var ball: FloatingBallView
     private data class ProbeGeometry(
         val screenBounds: PixelBox,
@@ -169,7 +173,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     private var lastCapturedMeta: FrameCaptureMetadata? = null
     private val scheduler = TranslationFrameScheduler(
         scope, coordinator,
-        readerOpen = { FullTextReaderBridge.isReaderOpen },
+        readerOpen = { FullTextReaderBridge.isReaderOpen || regionSelector != null },
         smartMode = { session.isSmartIdleMode },
         syncSampling = { syncFastSampling() },
         onProbeError = {
@@ -243,6 +247,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
             rawOcrSummaryProvider = ::rawOcrDiagnosticsSummary,
             versionProvider = { coordinator.currentContentVersion() to coordinator.currentGeometryVersion() }
         )
+        overlay.onRegionSelectRequest = { beginRegionSelection() }
         overlay.attachToWindow(windows)
         ball = FloatingBallView(
             context,
@@ -415,6 +420,8 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
 
     private fun syncFastSampling(forceReset: Boolean = false) {
         if (!::capture.isInitialized || !::overlay.isInitialized) return
+        // A failed or cancelled capture may finish before OCR consumes its selection.
+        if (!scheduler.hasFrame) pendingSnipeCropInScreen = null
         val shouldMonitor = scheduler.shouldMonitor(overlay.isShowingOverlay())
         if (shouldMonitor && (!fastSamplingActive || forceReset)) {
             setFastSampling(true)
@@ -453,7 +460,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     private fun handleFastProbe(probe: PendingFastProbe) {
-        if (FullTextReaderBridge.isReaderOpen) return
+        if (!fastSamplingActive || regionSelector != null || FullTextReaderBridge.isReaderOpen) return
         val fast = probe.frame
         val manualClearOnly = !session.isSmartIdleMode
         // All View state and coordinator host callbacks are confined to the main thread.
@@ -489,6 +496,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     private fun invalidateGeometry(reason: String, rotation: Int) {
+        detachRegionSelector()
         lastDisplayRotation = rotation
         acceptFastSamplesAfterNanos = System.nanoTime()
         pendingFastProbe.set(null)
@@ -586,7 +594,42 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     private fun requestManualFrame() {
+        if (regionSelector != null) return
+        pendingSnipeCropInScreen = null
         scheduler.requestManual()
+    }
+
+    private fun detachRegionSelector() {
+        val selector = regionSelector
+        regionSelector = null
+        pendingSnipeCropInScreen = null
+        selector?.detachFromWindow(windows)
+    }
+
+    private fun beginRegionSelection() {
+        if (!_isRunning.value || FullTextReaderBridge.isReaderOpen) return
+        detachRegionSelector()
+        val selector = RegionSelectionOverlayView(
+            displayContext,
+            onSelectionCancelled = {
+                detachRegionSelector()
+                overlay.setVisibleForCapture(true)
+                syncFastSampling()
+            },
+            onSelectionConfirmed = { screenBox ->
+                detachRegionSelector()
+                overlay.clearBlocks()
+                lastRenderFrame = null
+                pendingSnipeCropInScreen = screenBox
+                scheduler.requestManual()
+            }
+        )
+        regionSelector = selector
+        coordinator.invalidatePendingWork("region_selection")
+        scheduler.cancelFrame()
+        overlay.setVisibleForCapture(false)
+        syncFastSampling()
+        selector.attachToWindow(windows)
     }
 
     private fun dismissOverlay() {
@@ -796,6 +839,16 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         generation: Long
     ): OverlayRenderPayload<InPlaceRenderFrame>? {
         val startGeometryVersion = coordinator.currentGeometryVersion()
+        // The scheduler serializes frames on Main. Consume before the first suspension.
+        val snipeScreenBox = pendingSnipeCropInScreen.also { pendingSnipeCropInScreen = null }
+        val snipeFrameBox = snipeScreenBox?.let {
+            RegionSelectionPolicy.mapScreenSelectionToFrame(
+                it, frame.bitmap.width, frame.bitmap.height,
+                cachedProbeGeometry?.screenBounds ?: PixelBox(0, 0, frame.bitmap.width, frame.bitmap.height)
+            ) ?: return null
+        }
+        // Keep the original content-to-screen transform for filtering and rendering.
+        val ocrMeta = snipeFrameBox?.let { frame.meta.copy(contentBoundsInFrame = it) } ?: frame.meta
         val config = session
         // 整帧 ARGB 像素只在后台线程提取一次，供 OCR、过滤与原位擦字全程复用，避免双份 10MB 拷贝。
         val frameArgb = withContext(Dispatchers.Default) {
@@ -803,10 +856,10 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
             MangaInPlaceEngine.readFramePixels(frame.bitmap)
         }
         if (!coordinator.isTaskValid(generation, startGeometryVersion)) return null
-        val recognizedRegions = try {
+        val ocrRegions = try {
             ocr.recognizeStructured(
                 frame.bitmap,
-                frame.meta,
+                ocrMeta,
                 config.ocrScript,
                 preExtractedArgb = frameArgb,
                 isStillValid = { coordinator.isTaskValid(generation, startGeometryVersion) }
@@ -818,6 +871,9 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         }
         if (!coordinator.isTaskValid(generation, startGeometryVersion)) return null
         currentCoroutineContext().ensureActive()
+        val recognizedRegions = if (snipeFrameBox == null) ocrRegions else ocrRegions.filter {
+            RegionSelectionPolicy.isSelectionOverlapSignificant(it.sourceBoundsInFrame, snipeFrameBox)
+        }
         if (recognizedRegions.isEmpty()) return null
 
         val (activeEngine, activeConfig) = TranslatorRegistry.resolveActiveEngine(this, config.providerId)
@@ -839,18 +895,21 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
             if (!config.debugOverlayEnabled) return null
             null
         } else {
+            val visionBounds = filterResult.visionReadingBoundsInFrame?.let {
+                if (snipeFrameBox == null) it else it.intersect(snipeFrameBox)
+            }
             val visionDataUrl = if (
                 isOnlineTarget &&
                 activeConfig.protocol == ApiProtocol.OPENAI_COMPAT &&
                 activeConfig.visionContextEnabled &&
-                filterResult.visionReadingBoundsInFrame != null &&
+                visionBounds != null &&
                 frame.bitmap.width == frame.meta.captureWidth &&
                 frame.bitmap.height == frame.meta.captureHeight
             ) {
                 withContext(Dispatchers.Default) {
                     VisionContextEncoder.encodeReadingAreaToDataUrl(
                         bitmap = frame.bitmap,
-                        readingBounds = filterResult.visionReadingBoundsInFrame
+                        readingBounds = visionBounds
                     )
                 }
             } else {
@@ -1018,12 +1077,14 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     private fun stopSession() {
+        detachRegionSelector()
         FullTextReaderBridge.closeExternally()
         scope.cancel()
         stopSelf()
     }
 
     override fun onDestroy() {
+        detachRegionSelector()
         FullTextReaderBridge.closeExternally()
         if (::capture.isInitialized) capture.setFastFrameListener(listener = null)
         pendingFastProbe.set(null)
