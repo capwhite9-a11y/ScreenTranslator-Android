@@ -22,6 +22,8 @@ class TranslationMemoryCache(private val maxSize: Int = 500) {
 
     @Synchronized
     fun put(providerId: String, source: String, target: String, text: String, translation: String) {
+        // 请求过滤时的空占位和空白译文不能成为后续页面的缓存命中。
+        if (translation.isBlank()) return
         entries[Key(providerId, source, target, normalize(text))] = translation
         if (entries.size > maxSize) {
             entries.remove(entries.keys.first())

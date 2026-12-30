@@ -182,14 +182,14 @@ class FrameDiffEngine(private val gridSize: Int = DEFAULT_GRID_SIZE) {
         val mad: Double,
         val activeRatio: Double,
         val maxTileMad: Double = 0.0,
-        val secondTileMad: Double = 0.0,
-        val maxTileChangedCells: Int = 0,
+        val strongestQualifiedMad: Double = 0.0,
+        val secondQualifiedMad: Double = 0.0,
         val totalChangedCells: Int = 0
     ) {
         fun hasLocalChange(threshold: Double): Boolean {
             val localThreshold = localMadThreshold(threshold)
-            return maxTileChangedCells >= MIN_CHANGED_CELLS_IN_TILE &&
-                maxTileMad >= localThreshold && (secondTileMad >= localThreshold || maxTileMad >= 0.11)
+            return strongestQualifiedMad >= localThreshold &&
+                (secondQualifiedMad >= localThreshold || strongestQualifiedMad >= 0.11)
         }
     }
 
@@ -264,20 +264,22 @@ class FrameDiffEngine(private val gridSize: Int = DEFAULT_GRID_SIZE) {
         val mad = diffSum.toDouble() / (activeCells * 255.0)
         val ratio = activeCells.toDouble() / contentCells.toDouble()
         var largest = 0.0
-        var second = 0.0
-        var maxTileChangedCells = 0
+        var strongestQualified = 0.0
+        var secondQualified = 0.0
         for (tile in tileCounts.indices) {
             if (tileCounts[tile] < MIN_ACTIVE_CELLS_PER_TILE) continue
             val localMad = tileSums[tile] / (255.0 * tileCounts[tile])
-            if (localMad >= largest) {
-                second = largest
-                largest = localMad
-                maxTileChangedCells = changedCellCounts[tile]
-            } else if (localMad > second) {
-                second = localMad
+            // 诊断保留最大差值。局部变化的两个证据必须各自满足面积和变化点数要求。
+            largest = maxOf(largest, localMad)
+            if (changedCellCounts[tile] < MIN_CHANGED_CELLS_IN_TILE) continue
+            if (localMad >= strongestQualified) {
+                secondQualified = strongestQualified
+                strongestQualified = localMad
+            } else if (localMad > secondQualified) {
+                secondQualified = localMad
             }
         }
-        return MaskedDiff(mad, ratio, largest, second, maxTileChangedCells, changedCells)
+        return MaskedDiff(mad, ratio, largest, strongestQualified, secondQualified, changedCells)
     }
 
     companion object {

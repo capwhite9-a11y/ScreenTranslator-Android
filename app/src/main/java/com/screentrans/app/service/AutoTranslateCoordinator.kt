@@ -80,6 +80,7 @@ class AutoTranslateCoordinator<Frame, Item>(
     private var lastAutoError: String? = null
     private var activeTaskId = 0L
     private var pendingChange: PageChange? = null
+    private var pendingClearCallback: Version? = null
     private var dismissedProbe: Probe? = null
     private var settlingVersion: Long? = null
     private var manualCaptureVersion: Long? = null
@@ -106,6 +107,14 @@ class AutoTranslateCoordinator<Frame, Item>(
 
     fun currentSmartIdleDelayMs(): Long = idleDelayMs
     fun isIdleCountdownPending(): Boolean = synchronized(stateLock) { pendingChange != null }
+
+    internal fun invalidatePendingWork(reason: String): Long = synchronized(stateLock) {
+        pendingChange?.let { record(EVT_IDLE_COUNTDOWN_CANCELLED, it.version, reason) }
+        pendingChange = null
+        manualCaptureVersion = null
+        diffEngine.clearPendingProbe()
+        contentVersion.incrementAndGet()
+    }
 
     fun isTaskValid(contentVersion: Long, geometryVersion: Long = currentGeometryVersion()): Boolean =
         contentVersion == this.contentVersion.get() && geometryVersion == this.geometryVersion.get() &&
@@ -237,12 +246,13 @@ class AutoTranslateCoordinator<Frame, Item>(
         frameId: Long = currentFrameId(),
         geometryVersion: Long = currentGeometryVersion()
     ) {
-        record(
-            EVT_CLEAR_RENDERED,
-            Version(contentVersion, geometryVersion, frameId),
-            "clear_rendered",
-            overlayVisible = false
-        )
+        synchronized(stateLock) {
+            val trigger = Version(contentVersion, geometryVersion, frameId)
+            if (trigger != pendingClearCallback || trigger != version()) return
+            pendingClearCallback = null
+            if (host.isOverlayShowing()) return
+            record(EVT_CLEAR_FRAME_CALLBACK, trigger, "clear_frame_callback", overlayVisible = false)
+        }
     }
 
     /** Call from a thread on which the host can read and update its overlay. */
@@ -323,11 +333,15 @@ class AutoTranslateCoordinator<Frame, Item>(
         } else {
             record(EVT_PROBE_CHANGE, current, result.reason, mad = result.mad)
         }
-        if (visible || fast) {
-            host.hideOverlay()
+        pendingClearCallback = current.takeIf { visible }
+        if (visible) {
             val reason = if (fast) "fast_invalidation" else "scroll_or_page_change"
-            record(EVT_CLEAR_REQUESTED, current, reason, overlayVisible = false)
-            if (visible || !scheduleFollowUp) record(EVT_OVERLAY_HIDE, current, reason, overlayVisible = false)
+            record(EVT_CLEAR_REQUESTED, current, reason, overlayVisible = true)
+            host.hideOverlay()
+            record(EVT_OVERLAY_HIDE, current, reason, overlayVisible = false)
+        } else if (fast) {
+            // Clean capture can temporarily hide retained content. Invalidate it without timing a clear.
+            host.hideOverlay()
         }
         if (!scheduleFollowUp) return change
         diffEngine.clearPendingProbe()
@@ -637,7 +651,7 @@ class AutoTranslateCoordinator<Frame, Item>(
         const val EVT_FAST_CHANGE_DETECTED = "FAST_CHANGE_DETECTED"
         const val EVT_VERSION_INVALIDATED = "VERSION_INVALIDATED"
         const val EVT_CLEAR_REQUESTED = "CLEAR_REQUESTED"
-        const val EVT_CLEAR_RENDERED = "CLEAR_RENDERED"
+        const val EVT_CLEAR_FRAME_CALLBACK = "CLEAR_FRAME_CALLBACK"
 
         /**
          * 为渲染结果计算单向 SHA-256 指纹（不保存、不打印明文内容）。

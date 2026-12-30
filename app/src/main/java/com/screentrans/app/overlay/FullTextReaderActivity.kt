@@ -35,6 +35,11 @@ class FullTextReaderActivity : AppCompatActivity() {
 
     private var sessionId: Long = 0L
     private var explicitCloseHandled = false
+    private var diagnosticsExpanded = false
+    private lateinit var activeSnapshot: FullTextReaderSnapshot
+    private lateinit var diagToggleButton: Button
+    private lateinit var metaHeaderView: TextView
+    private lateinit var cardsContainerView: LinearLayout
     private val density: Float get() = resources.displayMetrics.density
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -48,6 +53,7 @@ class FullTextReaderActivity : AppCompatActivity() {
         }
 
         configureWindow()
+        activeSnapshot = snapshot
         setContentView(buildRootLayout(snapshot))
 
         FullTextReaderBridge.attachActivityFinish(sessionId) {
@@ -195,40 +201,41 @@ class FullTextReaderActivity : AppCompatActivity() {
                     marginEnd = dp(6)
                 }
             )
+            diagToggleButton = modalActionButton("诊断: 关") {
+                diagnosticsExpanded = !diagnosticsExpanded
+                renderReaderContent()
+            }
+            addView(
+                diagToggleButton,
+                LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(6)
+                }
+            )
             addView(
                 modalActionButton("关闭译文") { handleDismissOverlay() },
-                LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginStart = dp(6)
-                }
+                LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
             )
         }
 
-        val metaHeader = TextView(this).apply {
+        metaHeaderView = TextView(this).apply {
             textSize = 12f
             setTextColor(0xFF94A3B8.toInt())
             setPadding(dp(14), dp(4), dp(14), dp(8))
-            text = if (snapshot.timingSummary.isBlank()) {
-                snapshot.pageStatsHeader
-            } else {
-                "${snapshot.pageStatsHeader}\n${snapshot.timingSummary}"
-            }
         }
 
-        val cardsContainer = LinearLayout(this).apply {
+        cardsContainerView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(4), dp(12), dp(20))
         }
-        snapshot.cards.forEach { card ->
-            cardsContainer.addView(buildComparisonCard(card), cardLayoutParams())
-        }
+        renderReaderContent()
 
         val scroll = ScrollView(this).apply {
             isFillViewport = true
-            addView(cardsContainer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+            addView(cardsContainerView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         }
 
         root.addView(actions, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-        root.addView(metaHeader, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        root.addView(metaHeaderView, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         root.addView(scroll, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
 
         ViewCompat.setOnApplyWindowInsetsListener(root) { view, windowInsets ->
@@ -241,10 +248,102 @@ class FullTextReaderActivity : AppCompatActivity() {
         return root
     }
 
-    private fun buildComparisonCard(card: FullTextReaderCard): LinearLayout = LinearLayout(this).apply {
+    private fun renderReaderContent() {
+        val snapshot = activeSnapshot
+        diagToggleButton.text = if (diagnosticsExpanded) "诊断: 开" else "诊断: 关"
+        diagToggleButton.background = ripplePill(
+            if (diagnosticsExpanded) 0xFF0E7490.toInt() else 0xFF1E293B.toInt(),
+            radiusDp = 10
+        )
+
+        val bodyCards = snapshot.cards.filter { it.source != ReaderTranslationSource.FILTERED }
+        val filteredCards = snapshot.cards.filter { it.source == ReaderTranslationSource.FILTERED }
+        metaHeaderView.text = if (diagnosticsExpanded) {
+            if (snapshot.timingSummary.isBlank()) {
+                snapshot.pageStatsHeader
+            } else {
+                "${snapshot.pageStatsHeader}\n${snapshot.timingSummary}"
+            }
+        } else {
+            val firstLine = snapshot.pageStatsHeader.lineSequence().firstOrNull().orEmpty()
+            buildString {
+                if (firstLine.isNotBlank()) append(firstLine)
+                if (isNotEmpty()) append(" · ")
+                append("正文 ${bodyCards.size} 条")
+                if (filteredCards.isNotEmpty()) append(" · 已过滤非正文 ${filteredCards.size} 条")
+            }
+        }
+
+        cardsContainerView.removeAllViews()
+        if (diagnosticsExpanded) {
+            snapshot.cards.forEach { card ->
+                cardsContainerView.addView(buildComparisonCard(card, verbose = true), cardLayoutParams())
+            }
+        } else {
+            bodyCards.forEach { card ->
+                cardsContainerView.addView(buildComparisonCard(card, verbose = false), cardLayoutParams())
+            }
+            if (filteredCards.isNotEmpty()) {
+                cardsContainerView.addView(
+                    TextView(this).apply {
+                        text = "已自动过滤 ${filteredCards.size} 条非正文（地址栏/水印等），点击顶部「诊断: 关」可查看详情"
+                        textSize = 12f
+                        setTextColor(0xFF94A3B8.toInt())
+                        setPadding(dp(12), dp(10), dp(12), dp(10))
+                        background = rounded(0xFF162033.toInt(), 10, strokeColor = 0x1FFFFFFF)
+                        setOnClickListener {
+                            diagnosticsExpanded = true
+                            renderReaderContent()
+                        }
+                    },
+                    cardLayoutParams()
+                )
+            }
+        }
+    }
+
+    private fun buildComparisonCard(card: FullTextReaderCard, verbose: Boolean): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(12), dp(10), dp(12), dp(12))
         background = rounded(0xFF1E293B.toInt(), 12, strokeColor = 0x26FFFFFF)
+
+        if (!verbose && card.source != ReaderTranslationSource.FILTERED) {
+            addView(
+                TextView(this@FullTextReaderActivity).apply {
+                    text = card.translatedText.ifBlank { "（未返回译文）" }
+                    textSize = 17f
+                    paint.isFakeBoldText = true
+                    setTextColor(Color.WHITE)
+                    setTextIsSelectable(true)
+                },
+                LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+            )
+            if (!card.fallbackReason.isNullOrBlank()) {
+                addView(
+                    TextView(this@FullTextReaderActivity).apply {
+                        text = "未嵌字原因：${card.fallbackReason}"
+                        textSize = 12f
+                        setTextColor(0xFFFDE68A.toInt())
+                        setPadding(0, dp(4), 0, 0)
+                    },
+                    LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+                )
+            }
+            val sourceText = card.mergedSourceText.ifBlank { card.rawOcrText }
+            if (sourceText.isNotBlank()) {
+                addView(
+                    TextView(this@FullTextReaderActivity).apply {
+                        text = sourceText
+                        textSize = 13f
+                        setTextColor(0xFF94A3B8.toInt())
+                        setPadding(0, dp(6), 0, 0)
+                        setTextIsSelectable(true)
+                    },
+                    LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+                )
+            }
+            return@apply
+        }
 
         addView(
             TextView(this@FullTextReaderActivity).apply {
@@ -257,30 +356,9 @@ class FullTextReaderActivity : AppCompatActivity() {
             LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
         )
 
-        if (!card.fallbackReason.isNullOrBlank()) {
-            addSectionText(this, "保留原因", card.fallbackReason, 13f, 0xFFFDE68A.toInt(), 0xFF94A3B8.toInt())
+        card.sections().forEach { section ->
+            addSectionText(this, section.label, section.value, section.sizeSp, section.color, section.labelColor)
         }
-        if (!card.diagnosticsDetail.isNullOrBlank()) {
-            addSectionText(this, "区域诊断详情", card.diagnosticsDetail, 11.5f, 0xFFBAE6FD.toInt(), 0xFF94A3B8.toInt())
-        }
-        if (card.columns.size > 1) {
-            val ordered = card.columns.mapIndexed { index, text -> "#${index + 1} $text" }.joinToString("\n")
-            addSectionText(this, "逐列 OCR（阅读顺序）", ordered, 13f, 0xFFCBD5E1.toInt(), 0xFF94A3B8.toInt())
-        }
-        addSectionText(this, "OCR 原文", card.rawOcrText.ifBlank { "（空）" }, 13f, 0xFFCBD5E1.toInt(), 0xFF94A3B8.toInt())
-        val input = card.sentToTranslatorText.ifBlank { card.mergedSourceText }
-        addSectionText(this, "实际送译输入", input.ifBlank { "（空）" }, 13.5f, 0xFFE2E8F0.toInt(), 0xFF94A3B8.toInt())
-        if (card.rawTranslatedText.isNotBlank()) {
-            addSectionText(this, "引擎原始输出", card.rawTranslatedText, 13f, 0xFFE2E8F0.toInt(), 0xFF94A3B8.toInt())
-        }
-        addSectionText(this, "最终译文", card.translatedText.ifBlank { "（未返回译文）" }, 16f, Color.WHITE, 0xFF93C5FD.toInt())
-
-        val engineInfo = when (card.fromCache) {
-            true -> "本次实际引擎：${card.engineLabel} · 命中缓存"
-            false -> "本次实际引擎：${card.engineLabel} · 实时请求"
-            null -> "本次实际引擎：${card.engineLabel}"
-        }
-        addSectionText(this, "缓存/引擎", engineInfo, 11f, 0xFFCBD5E1.toInt(), 0xFF94A3B8.toInt())
     }
 
     private fun addSectionText(

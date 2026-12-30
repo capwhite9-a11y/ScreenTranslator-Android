@@ -13,6 +13,7 @@ import android.graphics.Point
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.hardware.input.InputManager
 import android.os.Build
 import android.text.TextUtils
 import android.view.Gravity
@@ -24,6 +25,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import com.screentrans.app.model.DebugPreviewStage
 import com.screentrans.app.model.DisplayMode
 import com.screentrans.app.model.InPlaceRenderFrame
@@ -63,21 +65,71 @@ class TranslationOverlayView(
 
     private data class CachedBitmap(val box: PixelBox, val bitmap: Bitmap)
 
+    private sealed class SliceRenderSpec(val windowBox: PixelBox) {
+        class InPlaceItem(
+            windowBox: PixelBox,
+            val item: InPlaceRenderItem,
+            val patch: CachedBitmap?
+        ) : SliceRenderSpec(windowBox)
+
+        class CompatCard(
+            windowBox: PixelBox,
+            val layout: PlannedBlockLayout
+        ) : SliceRenderSpec(windowBox)
+    }
+
+    private inner class BubbleSliceView(context: Context) : View(context) {
+        private val sliceLoc = IntArray(2)
+        var spec: SliceRenderSpec? = null
+
+        init {
+            alpha = 1f
+            setBackgroundColor(Color.TRANSPARENT)
+            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+            visibility = GONE
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val current = spec ?: return
+            getLocationOnScreen(sliceLoc)
+            canvas.save()
+            canvas.translate(-sliceLoc[0].toFloat(), -sliceLoc[1].toFloat())
+            try {
+                when (current) {
+                    is SliceRenderSpec.InPlaceItem -> drawSingleInPlaceItem(canvas, current.item, current.patch)
+                    is SliceRenderSpec.CompatCard -> drawCompatBlock(canvas, current.layout)
+                }
+            } finally {
+                canvas.restore()
+            }
+        }
+    }
+
+    private class BubbleSliceHost(
+        val view: BubbleSliceView,
+        val params: WindowManager.LayoutParams,
+        var attached: Boolean = false
+    )
+
     internal var onOccupiedScreenBoxesChanged: (() -> Unit)? = null
 
     private val density: Float get() = resources.displayMetrics.density
     private val screenLocation = IntArray(2)
     private var windowManager: WindowManager? = null
+    private var mainWindowParams: WindowManager.LayoutParams? = null
     private var mainAttached = false
     private var toolbarAttached = false
     private var readerAttached = false
     private var lastInsets: WindowInsets? = null
+    private val bubbleSlicePool = mutableListOf<BubbleSliceHost>()
 
     private var currentFrame: InPlaceRenderFrame? = null
     private var pendingFrame: InPlaceRenderFrame? = null
     private var legacyContent: LegacyContent? = null
     private var pendingLegacyContent: LegacyContent? = null
     private var activePatches: List<CachedBitmap> = emptyList()
+    private var activePatchesByItemIndex: Map<Int, CachedBitmap> = emptyMap()
     private var debugOriginalRoiBitmaps: List<CachedBitmap> = emptyList()
     private var debugGlyphMaskBitmaps: List<CachedBitmap> = emptyList()
 
@@ -89,6 +141,8 @@ class TranslationOverlayView(
     private var debugControlPinned = false
     private var debugPinnedFrameId = -1L
     private var debugOpaqueControlBitmap: Bitmap? = null
+    private var peekHidden = false
+    private var fullEngineLabel = ""
 
     private val patchPaint = Paint().apply {
         alpha = 255
@@ -104,6 +158,7 @@ class TranslationOverlayView(
     private val patchDstRect = Rect()
     private val inPlaceTextPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
         textAlign = Paint.Align.LEFT
+        isFakeBoldText = true
     }
     private val cardFillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val cardTextPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -146,6 +201,20 @@ class TranslationOverlayView(
         ellipsize = TextUtils.TruncateAt.END
         gravity = Gravity.CENTER_VERTICAL
         setPadding(dp(8), 0, dp(4), 0)
+        setOnClickListener {
+            val detail = fullEngineLabel.ifBlank { text?.toString().orEmpty() }
+            if (detail.isNotBlank()) {
+                Toast.makeText(context, "当前引擎：$detail", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    /**
+     * 一键暂隐译层：保留顶部迷你控制条，立刻隐藏所有译文窗口（含 Android 12+ 紧贴气泡窗），
+     * 解决手指恰好落在大尺寸气泡内起滑时的系统遮挡问题，再点「译文」零耗时恢复。
+     */
+    private val peekToggleButton = compactToolbarButton("原图") {
+        togglePeekHidden()
     }
 
     private val modeToggleButton = compactToolbarButton("嵌字") {
@@ -208,6 +277,7 @@ class TranslationOverlayView(
         setPadding(dp(4), dp(3), dp(4), dp(3))
         background = rounded(0xEB111827.toInt(), 18, strokeColor = 0x38FFFFFF)
         addView(engineBadge, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        addView(peekToggleButton, toolbarButtonLayoutParams())
         addView(modeToggleButton, toolbarButtonLayoutParams())
         addView(debugToggleButton, toolbarButtonLayoutParams())
         addView(stageCycleButton, toolbarButtonLayoutParams())
@@ -307,6 +377,7 @@ class TranslationOverlayView(
             applyCutoutMode(this)
         }
         wm.addView(this, mainParams)
+        mainWindowParams = mainParams
         mainAttached = true
         windowManager = wm
         try {
@@ -315,6 +386,7 @@ class TranslationOverlayView(
             toolbarAttached = true
         } catch (error: RuntimeException) {
             mainAttached = false
+            mainWindowParams = null
             windowManager = null
             runCatching { wm.removeViewImmediate(this) }
             throw error
@@ -323,6 +395,7 @@ class TranslationOverlayView(
 
     fun detachFromWindow(wm: WindowManager) {
         clearBlocks()
+        detachAllSliceWindows(wm)
         detachReaderWindow(wm)
         if (toolbarAttached) {
             toolbarAttached = false
@@ -332,6 +405,7 @@ class TranslationOverlayView(
             mainAttached = false
             runCatching { wm.removeViewImmediate(this) }
         }
+        mainWindowParams = null
         windowManager = null
         lastInsets = null
     }
@@ -381,6 +455,7 @@ class TranslationOverlayView(
 
     fun clearBlocks() {
         visibility = GONE
+        hideAllSliceWindows(clearSpecs = true)
         toolbarWindow.visibility = GONE
         readerWindow.visibility = GONE
         windowManager?.let(::detachReaderWindow)
@@ -395,7 +470,10 @@ class TranslationOverlayView(
         lastDebugHudBox = null
         debugControlPinned = false
         debugPinnedFrameId = -1L
+        peekHidden = false
+        fullEngineLabel = ""
         engineBadge.text = ""
+        updatePeekToggleUi()
         stageCycleButton.visibility = GONE
         recycleCachedBitmaps()
         onOccupiedScreenBoxesChanged?.invoke()
@@ -406,6 +484,7 @@ class TranslationOverlayView(
         val hasContent = hasRenderableContent()
         if (!visible || !hasContent) {
             visibility = GONE
+            hideAllSliceWindows(clearSpecs = false)
             toolbarWindow.visibility = GONE
             if (readerAttached) readerWindow.visibility = GONE
             onOccupiedScreenBoxesChanged?.invoke()
@@ -413,26 +492,79 @@ class TranslationOverlayView(
         }
         if (readerAttached) {
             visibility = GONE
+            hideAllSliceWindows(clearSpecs = false)
             toolbarWindow.visibility = GONE
             readerWindow.visibility = VISIBLE
         } else {
             updateToolbarPosition(syncLayout = true)
-            visibility = VISIBLE
             toolbarWindow.visibility = VISIBLE
+            updatePeekToggleUi()
+            if (peekHidden) {
+                visibility = GONE
+                hideAllSliceWindows(clearSpecs = false)
+            } else if (shouldUseTightSliceWindows() && syncTightSliceWindows()) {
+                visibility = GONE
+            } else {
+                hideAllSliceWindows(clearSpecs = false)
+                syncMainWindowAlphaForTouchPassThrough()
+                visibility = VISIBLE
+                invalidate()
+            }
         }
         onOccupiedScreenBoxesChanged?.invoke()
+    }
+
+    private fun togglePeekHidden() {
+        if (!hasRenderableContent()) return
+        peekHidden = !peekHidden
+        setVisibleForCapture(true)
+    }
+
+    private fun updatePeekToggleUi() {
+        if (peekHidden) {
+            peekToggleButton.text = "译文"
+            peekToggleButton.contentDescription = "已暂隐译层以查看原图或直接翻页，点击恢复译文"
+            peekToggleButton.setTextColor(Color.WHITE)
+            peekToggleButton.background = ripplePill(0xFF0F766E.toInt())
+        } else {
+            peekToggleButton.text = "原图"
+            peekToggleButton.contentDescription = "暂隐译层查看原图或在大气泡内直接滑动翻页"
+            peekToggleButton.setTextColor(0xFFE2E8F0.toInt())
+            peekToggleButton.background = ripplePill(0xFF334155.toInt())
+        }
     }
 
     fun isShowingOverlay(): Boolean {
         if (!hasRenderableContent()) return false
         val mainShowing = visibility == VISIBLE && isAttachedToWindow
+        val sliceShowing = bubbleSlicePool.any { it.attached && it.view.visibility == VISIBLE && it.view.isAttachedToWindow }
+        val toolbarShowing = toolbarAttached && toolbarWindow.visibility == VISIBLE && toolbarWindow.isAttachedToWindow
         val readerShowing = readerAttached && readerWindow.visibility == VISIBLE && readerWindow.isAttachedToWindow
-        return mainShowing || readerShowing
+        return mainShowing || sliceShowing || toolbarShowing || readerShowing
     }
 
     fun getOverlayWindowOrigin(): Point2i {
         getLocationOnScreen(screenLocation)
         return Point2i(screenLocation[0], screenLocation[1])
+    }
+
+    /**
+     * 仅返回自有 UI 控件（顶部控制条、调试 HUD），不包含漫画气泡译文框。
+     * 用于纯净截图后的内容过滤，避免二次点击翻译时把已恢复显示的旧译文气泡误过滤为自有浮层。
+     */
+    fun getChromeScreenBoxes(): List<PixelBox> {
+        if (!isShowingOverlay()) return emptyList()
+        if (readerAttached && readerWindow.visibility == VISIBLE) {
+            return listOf(fullScreenBounds())
+        }
+        return buildList {
+            if (toolbarAttached && toolbarWindow.visibility == VISIBLE) {
+                viewBoxOnScreen(toolbarWindow).takeUnless { it.isEmpty }?.let(::add)
+            }
+            if (currentFrame?.debugEnabled == true) {
+                lastDebugHudBox?.takeUnless { it.isEmpty }?.let(::add)
+            }
+        }
     }
 
     fun getOccupiedScreenBoxes(): List<PixelBox> {
@@ -552,6 +684,7 @@ class TranslationOverlayView(
         planned = emptyList()
         plannedBounds = null
         lastDebugHudBox = null
+        peekHidden = false
 
         if (frame.debugEnabled) {
             debugControlPinned = true
@@ -606,17 +739,20 @@ class TranslationOverlayView(
 
     private fun replaceCachedBitmaps(frame: InPlaceRenderFrame) {
         val patches = mutableListOf<CachedBitmap>()
+        val patchesByIndex = mutableMapOf<Int, CachedBitmap>()
         val rois = mutableListOf<CachedBitmap>()
         val masks = mutableListOf<CachedBitmap>()
         try {
             if (frame.displayMode == DisplayMode.MANGA_INPLACE) {
-                for (item in frame.items) {
+                frame.items.forEachIndexed { index, item ->
                     val patch = item.patchArgb
                     val patchBox = item.patchScreenBox
                     if (item.region.status == RegionStatus.TYPESET_READY &&
                         patch != null && patchBox != null && !patchBox.isEmpty
                     ) {
-                        patches.add(CachedBitmap(patchBox, patch.toAndroidBitmap()))
+                        val cached = CachedBitmap(patchBox, patch.toAndroidBitmap())
+                        patches.add(cached)
+                        patchesByIndex[index] = cached
                     }
                     if (frame.debugEnabled) {
                         val roi = item.debugOriginalRoiArgb
@@ -638,6 +774,7 @@ class TranslationOverlayView(
         }
         recycleCachedBitmaps()
         activePatches = patches
+        activePatchesByItemIndex = patchesByIndex
         debugOriginalRoiBitmaps = rois
         debugGlyphMaskBitmaps = masks
     }
@@ -645,8 +782,11 @@ class TranslationOverlayView(
     private fun recycleCachedBitmaps() {
         recycleBitmaps(activePatches, debugOriginalRoiBitmaps, debugGlyphMaskBitmaps)
         activePatches = emptyList()
+        activePatchesByItemIndex = emptyMap()
         debugOriginalRoiBitmaps = emptyList()
         debugGlyphMaskBitmaps = emptyList()
+        debugOpaqueControlBitmap?.takeUnless { it.isRecycled }?.recycle()
+        debugOpaqueControlBitmap = null
     }
 
     private fun recycleBitmaps(vararg layers: List<CachedBitmap>) {
@@ -677,38 +817,191 @@ class TranslationOverlayView(
         if (stage != DebugPreviewStage.FINAL_TYPESET) return
 
         // 上层：气泡内直接排版中文（零卡片框、零阴影；高方差底色自动启用轻量反色描边）
+        for (item in frame.items) {
+            drawSingleInPlaceText(canvas, item)
+        }
+    }
+
+    private fun drawSingleInPlaceItem(canvas: Canvas, item: InPlaceRenderItem, patch: CachedBitmap?) {
+        if (patch != null && !patch.bitmap.isRecycled) {
+            patchDstRect.set(patch.box.left, patch.box.top, patch.box.right, patch.box.bottom)
+            canvas.drawBitmap(patch.bitmap, null, patchDstRect, patchPaint)
+        }
+        drawSingleInPlaceText(canvas, item)
+    }
+
+    private fun drawSingleInPlaceText(canvas: Canvas, item: InPlaceRenderItem) {
+        if (item.region.status != RegionStatus.TYPESET_READY || item.lines.isEmpty()) return
         inPlaceTextPaint.clearShadowLayer()
         inPlaceTextPaint.textAlign = Paint.Align.LEFT
-        for (item in frame.items) {
-            if (item.region.status != RegionStatus.TYPESET_READY || item.lines.isEmpty()) continue
-            inPlaceTextPaint.textSize = item.fontSizePx
-            val strokeColor = item.textStrokeColor
-            val strokeWidth = item.textStrokeWidthPx
-            val clipBox = item.screenBubbleBounds?.takeUnless { it.isEmpty }
-            if (clipBox != null) {
-                canvas.save()
-                canvas.clipRect(
-                    (clipBox.left - 2).toFloat(),
-                    (clipBox.top - 2).toFloat(),
-                    (clipBox.right + 2).toFloat(),
-                    (clipBox.bottom + 2).toFloat()
-                )
-            }
-            for (line in item.lines) {
-                if (strokeColor != null && strokeWidth > 0f) {
-                    inPlaceTextPaint.style = Paint.Style.STROKE
-                    inPlaceTextPaint.strokeWidth = strokeWidth
-                    inPlaceTextPaint.strokeJoin = Paint.Join.ROUND
-                    inPlaceTextPaint.color = strokeColor
-                    canvas.drawText(line.text, line.xInScreen, line.baselineYInScreen, inPlaceTextPaint)
-                }
-                inPlaceTextPaint.style = Paint.Style.FILL
-                inPlaceTextPaint.color = item.textColor
+        inPlaceTextPaint.textSize = item.fontSizePx
+        val strokeColor = item.textStrokeColor
+        val strokeWidth = item.textStrokeWidthPx
+        val clipBox = item.screenBubbleBounds?.takeUnless { it.isEmpty }
+        if (clipBox != null) {
+            canvas.save()
+            canvas.clipRect(
+                (clipBox.left - 2).toFloat(),
+                (clipBox.top - 2).toFloat(),
+                (clipBox.right + 2).toFloat(),
+                (clipBox.bottom + 2).toFloat()
+            )
+        }
+        for (line in item.lines) {
+            if (strokeColor != null && strokeWidth > 0f) {
+                inPlaceTextPaint.style = Paint.Style.STROKE
+                inPlaceTextPaint.strokeWidth = strokeWidth
+                inPlaceTextPaint.strokeJoin = Paint.Join.ROUND
+                inPlaceTextPaint.color = strokeColor
                 canvas.drawText(line.text, line.xInScreen, line.baselineYInScreen, inPlaceTextPaint)
             }
-            if (clipBox != null) {
-                canvas.restore()
+            inPlaceTextPaint.style = Paint.Style.FILL
+            inPlaceTextPaint.color = item.textColor
+            canvas.drawText(line.text, line.xInScreen, line.baselineYInScreen, inPlaceTextPaint)
+        }
+        if (clipBox != null) {
+            canvas.restore()
+        }
+    }
+
+    /**
+     * Android 12+ (API 31+) 对 alpha > 0.80 的全屏 TYPE_APPLICATION_OVERLAY 会触发 Untrusted Touch 拦截，
+     * 导致底层阅读器完全无法滑动/翻页。正常模式下将每个气泡拆分为紧贴气泡边界的独立不透明窗口（alpha=1.0），
+     * 既保证原位擦字 100% 不透底，又让气泡外绝大多数画面的滑动与点击彻底无阻穿透。
+     */
+    private fun shouldUseTightSliceWindows(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            windowManager != null &&
+            currentFrame?.debugEnabled != true
+
+    private fun buildTightSliceSpecs(): List<SliceRenderSpec> {
+        val screen = fullScreenBounds()
+        val frame = currentFrame
+        if (frame != null && frame.displayMode == DisplayMode.MANGA_INPLACE) {
+            val specs = mutableListOf<SliceRenderSpec>()
+            frame.items.forEachIndexed { index, item ->
+                if (item.region.status != RegionStatus.TYPESET_READY) return@forEachIndexed
+                val patch = activePatchesByItemIndex[index]
+                if (patch == null && item.lines.isEmpty()) return@forEachIndexed
+                val strokePad = if (item.textStrokeWidthPx > 0f) {
+                    ceil(item.textStrokeWidthPx).toInt().coerceAtLeast(1) + 1
+                } else {
+                    1
+                }
+                val rawBox = listOfNotNull(
+                    patch?.box,
+                    item.screenTypesetBox?.takeUnless { it.isEmpty }
+                ).filterNot { it.isEmpty }.reduceOrNull(PixelBox::union) ?: return@forEachIndexed
+                val windowBox = rawBox.expand(strokePad, strokePad).intersect(screen) ?: return@forEachIndexed
+                if (!windowBox.isEmpty) {
+                    specs.add(SliceRenderSpec.InPlaceItem(windowBox, item, patch))
+                }
             }
+            return specs
+        }
+        if (needsCompatLayout()) {
+            ensureCompatLayout()
+            return planned.mapNotNull { layout ->
+                val windowBox = layout.box.expand(2, 2).intersect(screen) ?: return@mapNotNull null
+                if (windowBox.isEmpty) null else SliceRenderSpec.CompatCard(windowBox, layout)
+            }
+        }
+        return emptyList()
+    }
+
+    private fun syncTightSliceWindows(): Boolean {
+        val wm = windowManager ?: return false
+        val specs = buildTightSliceSpecs()
+        if (specs.size > MAX_TIGHT_SLICE_WINDOWS) return false
+        for (i in specs.indices) {
+            val spec = specs[i]
+            val box = spec.windowBox
+            val host = if (i < bubbleSlicePool.size) {
+                bubbleSlicePool[i]
+            } else {
+                val params = WindowManager.LayoutParams(
+                    box.width,
+                    box.height,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.START
+                    x = box.left
+                    y = box.top
+                    alpha = 1f
+                    windowAnimations = 0
+                    applyCutoutMode(this)
+                }
+                BubbleSliceHost(BubbleSliceView(context), params).also(bubbleSlicePool::add)
+            }
+            host.params.x = box.left
+            host.params.y = box.top
+            host.params.width = box.width
+            host.params.height = box.height
+            host.params.alpha = 1f
+            host.view.spec = spec
+            host.view.visibility = VISIBLE
+            try {
+                if (!host.attached) {
+                    wm.addView(host.view, host.params)
+                    host.attached = true
+                } else {
+                    wm.updateViewLayout(host.view, host.params)
+                }
+            } catch (_: RuntimeException) {
+                hideAllSliceWindows(clearSpecs = false)
+                return false
+            }
+            host.view.invalidate()
+        }
+        for (i in specs.size until bubbleSlicePool.size) {
+            val host = bubbleSlicePool[i]
+            host.view.spec = null
+            host.view.visibility = GONE
+        }
+        return true
+    }
+
+    private fun hideAllSliceWindows(clearSpecs: Boolean) {
+        for (host in bubbleSlicePool) {
+            if (clearSpecs) host.view.spec = null
+            host.view.visibility = GONE
+        }
+    }
+
+    private fun detachAllSliceWindows(wm: WindowManager) {
+        for (host in bubbleSlicePool) {
+            host.view.spec = null
+            host.view.visibility = GONE
+            if (host.attached) {
+                host.attached = false
+                runCatching { wm.removeViewImmediate(host.view) }
+            }
+        }
+        bubbleSlicePool.clear()
+    }
+
+    private fun syncMainWindowAlphaForTouchPassThrough() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || !mainAttached) return
+        val wm = windowManager ?: return
+        val params = mainWindowParams ?: return
+        val frame = currentFrame
+        val keepFullOpaque = frame?.debugEnabled == true && frame.debugPreviewStage == DebugPreviewStage.ERASE_ONLY
+        val targetAlpha = if (keepFullOpaque) {
+            1f
+        } else {
+            val maxAllowed = runCatching {
+                context.getSystemService(InputManager::class.java)?.maximumObscuringOpacityForTouch
+            }.getOrNull()?.takeIf { it in 0.1f..1f } ?: 0.8f
+            minOf(1f, maxAllowed)
+        }
+        if (params.alpha != targetAlpha) {
+            params.alpha = targetAlpha
+            runCatching { wm.updateViewLayout(this, params) }
         }
     }
 
@@ -1055,9 +1348,11 @@ class TranslationOverlayView(
         debugStage: DebugPreviewStage = DebugPreviewStage.FINAL_TYPESET
     ) {
         val safeWidth = safeScreenBounds(fullScreenBounds()).width.coerceAtLeast(dp(300))
-        val reservedForButtons = dp(if (debugEnabled) 272 else if (showDebugToggle) 248 else 204)
-        engineBadge.maxWidth = (safeWidth - reservedForButtons).coerceIn(dp(24), dp(128))
-        engineBadge.text = engineLabel.ifBlank { "屏幕译文" }
+        val reservedForButtons = dp(if (debugEnabled) 316 else if (showDebugToggle) 292 else 248)
+        fullEngineLabel = engineLabel.ifBlank { "屏幕译文" }
+        engineBadge.maxWidth = (safeWidth - reservedForButtons).coerceIn(dp(32), dp(92))
+        engineBadge.text = compactEngineBadge(fullEngineLabel)
+        updatePeekToggleUi()
 
         modeToggleButton.visibility = if (showModeToggle) VISIBLE else GONE
         if (showModeToggle) {
@@ -1109,6 +1404,7 @@ class TranslationOverlayView(
         if (externalOpener != null) {
             val snapshot = buildFullTextReaderSnapshot() ?: return
             visibility = GONE
+            hideAllSliceWindows(clearSpecs = false)
             toolbarWindow.visibility = GONE
             onOccupiedScreenBoxesChanged?.invoke()
             externalOpener(snapshot)
@@ -1149,37 +1445,11 @@ class TranslationOverlayView(
             val pageStats = buildPageStatsHeader(frame, engineName)
             val cards = frame.items.map { item ->
                 val region = item.region
-                FullTextReaderCard(
-                    badgeText = buildString {
-                        append("${region.regionId} · ${region.status.label}")
-                        if (region.status != RegionStatus.FILTERED_NON_BODY) {
-                            if (region.translationFromCache) {
-                                append(" · 命中缓存")
-                            } else if (region.translatedText.isNotBlank()) {
-                                append(" · 实时翻译")
-                            }
-                        }
-                        if (region.reOcrAttempted) {
-                            append(if (region.reOcrImproved) " · 二次 OCR 已改善" else " · 二次 OCR 未改善")
-                        }
-                    },
-                    badgeBgColor = statusBadgeBgColor(region.status),
-                    badgeTextColor = statusBadgeTextColor(region.status),
-                    rawOcrText = region.rawOcrText,
-                    mergedSourceText = region.mergedSourceText,
-                    translatedText = if (region.status == RegionStatus.FILTERED_NON_BODY) {
-                        "（已过滤非正文，未发送翻译）"
-                    } else {
-                        region.translatedText
-                    },
+                region.toReaderCard(
                     engineLabel = engineName,
-                    fallbackReason = region.fallbackReason,
-                    diagnosticsDetail = formatRegionDiagnostics(item),
-                    columns = region.columnTextsInOrder,
-                    sentToTranslatorText = region.sentToTranslatorText,
-                    rawTranslatedText = region.rawTranslatedText,
-                    fromCache = if (region.status == RegionStatus.FILTERED_NON_BODY) null else region.translationFromCache
-                )
+                    badgeBgColor = statusBadgeBgColor(region.status),
+                    badgeTextColor = statusBadgeTextColor(region.status)
+                ) { formatRegionDiagnostics(item) }
             }
             return FullTextReaderSnapshot(
                 contentVersion = contentVersion,
@@ -1209,7 +1479,7 @@ class TranslationOverlayView(
             geometryVersion = geometryVersion,
             frameId = 0L,
             engineLabel = engineName,
-            pageStatsHeader = "本次实际引擎：$engineName · 共 ${legacy.blocks.size} 处区域",
+            pageStatsHeader = "翻译引擎：$engineName · 共 ${legacy.blocks.size} 处区域",
             timingSummary = timing,
             cards = cards
         )
@@ -1229,7 +1499,7 @@ class TranslationOverlayView(
         val failedCount = frame.items.count { it.region.status == RegionStatus.FALLBACK_TRANSLATION_FAILED }
         val rawSummary = rawOcrSummaryProvider?.invoke()?.takeIf { it.isNotBlank() }
         return buildString {
-            append("本次实际引擎：$engineName\n")
+            append("翻译引擎：$engineName\n")
             append("全页统计：检测候选 $totalCandidates · OCR 有结果 $recognizedCount · 过滤未送译 $filteredCount · 已翻译 $translatedCount · 已提交嵌字 $typesetCount · 保留原文 $keptOriginalCount\n")
             append("保留细分：背景保护 $bgProtectedCount · 边界不可靠 $unreliableCount · 文本质量 $unreliableTextCount · 空间不足 $overflowCount · 翻译失败 $failedCount")
             if (rawSummary != null) {
@@ -1266,63 +1536,12 @@ class TranslationOverlayView(
 
     private fun populateReaderCards() {
         readerCards.removeAllViews()
-        val frame = currentFrame
-        if (frame != null) {
-            val engineName = frame.engineLabel.ifBlank { "屏幕译文" }
-            val pageStats = buildPageStatsHeader(frame, engineName)
-            readerMetaHeader.text = readerHeader(pageStats)
-            frame.items.forEach { item ->
-                val region = item.region
-                val diagText = formatRegionDiagnostics(item)
-                val card = buildComparisonCard(
-                    badgeText = buildString {
-                        append("${region.regionId} · ${region.status.label}")
-                        if (region.translationFromCache) {
-                            append(" · 命中缓存")
-                        } else if (region.translatedText.isNotBlank()) {
-                            append(" · 实时翻译")
-                        }
-                        if (region.reOcrAttempted) {
-                            append(if (region.reOcrImproved) " · 二次 OCR 已改善" else " · 二次 OCR 未改善")
-                        }
-                    },
-                    badgeBgColor = statusBadgeBgColor(region.status),
-                    badgeTextColor = statusBadgeTextColor(region.status),
-                    fallbackReason = region.fallbackReason,
-                    diagnosticsDetail = diagText,
-                    columns = region.columnTextsInOrder,
-                    rawOcrText = region.rawOcrText,
-                    mergedSourceText = region.mergedSourceText,
-                    sentToTranslatorText = region.sentToTranslatorText,
-                    rawTranslatedText = region.rawTranslatedText,
-                    fromCache = region.translationFromCache,
-                    translatedText = region.translatedText,
-                    engineLabel = engineName
-                )
-                readerCards.addView(card, cardLayoutParams())
-            }
-            return
+        val snapshot = buildFullTextReaderSnapshot() ?: return
+        readerMetaHeader.text = listOf(snapshot.pageStatsHeader, snapshot.timingSummary)
+            .filter { it.isNotBlank() }.joinToString("\n")
+        snapshot.cards.forEach { card ->
+            readerCards.addView(buildComparisonCard(card), cardLayoutParams())
         }
-        val legacy = legacyContent ?: return
-        val engineName = legacy.engineLabel.ifBlank { "屏幕译文" }
-        readerMetaHeader.text = readerHeader("本次实际引擎：$engineName · 共 ${legacy.blocks.size} 处区域")
-        legacy.blocks.forEachIndexed { index, block ->
-            val card = buildComparisonCard(
-                badgeText = "#${index + 1} · 兼容悬浮卡片",
-                badgeBgColor = 0xFF1E3A5F.toInt(),
-                badgeTextColor = 0xFFBFDBFE.toInt(),
-                rawOcrText = block.originalText,
-                mergedSourceText = block.originalText,
-                translatedText = block.translatedText,
-                engineLabel = engineName
-            )
-            readerCards.addView(card, cardLayoutParams())
-        }
-    }
-
-    private fun readerHeader(summary: String): String {
-        val timing = diagnosticsSummaryProvider?.invoke()
-        return if (timing.isNullOrBlank()) summary else "$summary\n$timing"
     }
 
     private fun formatRegionDiagnostics(item: InPlaceRenderItem): String {
@@ -1387,21 +1606,7 @@ class TranslationOverlayView(
         }
     }
 
-    private fun buildComparisonCard(
-        badgeText: String,
-        badgeBgColor: Int,
-        badgeTextColor: Int,
-        rawOcrText: String,
-        mergedSourceText: String,
-        translatedText: String,
-        engineLabel: String,
-        fallbackReason: String? = null,
-        diagnosticsDetail: String? = null,
-        columns: List<String> = emptyList(),
-        sentToTranslatorText: String = "",
-        rawTranslatedText: String = "",
-        fromCache: Boolean? = null
-    ): LinearLayout = LinearLayout(context).apply {
+    private fun buildComparisonCard(card: FullTextReaderCard): LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(12), dp(10), dp(12), dp(12))
         background = rounded(0xFF1E293B.toInt(), 12, strokeColor = 0x26FFFFFF)
@@ -1409,39 +1614,18 @@ class TranslationOverlayView(
         // 区域 ID + 处理状态徽章
         addView(
             TextView(context).apply {
-                text = badgeText
+                text = card.badgeText
                 textSize = 11.5f
-                setTextColor(badgeTextColor)
+                setTextColor(card.badgeTextColor)
                 setPadding(dp(8), dp(3), dp(8), dp(3))
-                background = rounded(badgeBgColor, 8)
+                background = rounded(card.badgeBgColor, 8)
             },
             LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
         )
 
-        if (!fallbackReason.isNullOrBlank()) {
-            addSectionText(this, "保留原因", fallbackReason, 13f, 0xFFFDE68A.toInt(), 0xFF94A3B8.toInt())
+        card.sections().forEach { section ->
+            addSectionText(this, section.label, section.value, section.sizeSp, section.color, section.labelColor)
         }
-        if (!diagnosticsDetail.isNullOrBlank()) {
-            addSectionText(this, "区域诊断详情", diagnosticsDetail, 11.5f, 0xFFBAE6FD.toInt(), 0xFF94A3B8.toInt())
-        }
-        if (columns.size > 1) {
-            val ordered = columns.mapIndexed { index, text -> "#${index + 1} $text" }.joinToString("\n")
-            addSectionText(this, "逐列 OCR（阅读顺序）", ordered, 13f, 0xFFCBD5E1.toInt(), 0xFF94A3B8.toInt())
-        }
-        addSectionText(this, "OCR 原文", rawOcrText.ifBlank { "（空）" }, 13f, 0xFFCBD5E1.toInt(), 0xFF94A3B8.toInt())
-        val input = sentToTranslatorText.ifBlank { mergedSourceText }
-        addSectionText(this, "实际送译输入", input.ifBlank { "（空）" }, 13.5f, 0xFFE2E8F0.toInt(), 0xFF94A3B8.toInt())
-        if (rawTranslatedText.isNotBlank()) {
-            addSectionText(this, "引擎原始输出", rawTranslatedText, 13.5f, 0xFFE2E8F0.toInt(), 0xFF94A3B8.toInt())
-        }
-        addSectionText(this, "最终译文", translatedText.ifBlank { "（未返回译文）" }, 16f, Color.WHITE, 0xFF93C5FD.toInt())
-
-        val engineInfo = when (fromCache) {
-            true -> "本次实际引擎：$engineLabel · 命中缓存"
-            false -> "本次实际引擎：$engineLabel · 实时请求"
-            null -> "本次实际引擎：$engineLabel"
-        }
-        addSectionText(this, "缓存/引擎", engineInfo, 11f, 0xFFCBD5E1.toInt(), 0xFF94A3B8.toInt())
     }
 
     private fun addSectionText(
@@ -1628,4 +1812,25 @@ class TranslationOverlayView(
                 setStroke(maxOf(1, dp(1)), strokeColor)
             }
         }
+
+    private fun compactEngineBadge(rawLabel: String): String {
+        val text = rawLabel.trim()
+        if (text.isEmpty()) return "译文"
+        val prefix = when {
+            text.contains("离线") || text.contains("ML Kit", ignoreCase = true) -> "离线"
+            text.contains("在线") || text.contains("API", ignoreCase = true) ||
+                text.contains("OpenAI", ignoreCase = true) || text.contains("DeepL", ignoreCase = true) -> "在线"
+            else -> text.take(4)
+        }
+        val tag = when {
+            text.contains("视觉") -> "·视觉"
+            text.contains("缓存") -> "·缓存"
+            else -> ""
+        }
+        return prefix + tag
+    }
+
+    companion object {
+        private const val MAX_TIGHT_SLICE_WINDOWS = 16
+    }
 }

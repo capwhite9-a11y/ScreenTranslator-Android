@@ -1,6 +1,7 @@
 package com.screentrans.app.service
 
 import android.app.Activity
+import android.app.KeyguardManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -14,6 +15,7 @@ import android.graphics.Point
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.provider.Settings
 import android.view.Choreographer
 import android.view.Display
@@ -41,7 +43,6 @@ import com.screentrans.app.model.OcrScript
 import com.screentrans.app.model.PixelBox
 import com.screentrans.app.model.RegionStatus
 import com.screentrans.app.model.SmartIdleDelay
-import com.screentrans.app.model.TranslationItem
 import com.screentrans.app.model.TranslationTriggerMode
 import com.screentrans.app.model.TranslatorSessionConfig
 import com.screentrans.app.ocr.FrameChangeDetector
@@ -66,7 +67,6 @@ import kotlin.math.ceil
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -79,8 +79,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, InPlaceRenderFrame> {
@@ -120,7 +118,6 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     private val detector = FrameChangeDetector()
     private val diagnostics = PipelineDiagnostics()
     private val coordinator = AutoTranslateCoordinator(this, diagnostics = diagnostics)
-    private val pipelineLock = Mutex()
     private val ocr = MlKitOcrEngine()
     private lateinit var displayContext: Context
     private lateinit var capture: ScreenCaptureManager
@@ -150,9 +147,20 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     private var session = TranslatorSessionConfig()
     private var lastRenderFrame: InPlaceRenderFrame? = null
     private var lastCapturedMeta: FrameCaptureMetadata? = null
-    private var autoJob: Job? = null
-    private var frameJob: Job? = null
-    private var slowSettleJob: Job? = null
+    private val scheduler = TranslationFrameScheduler(
+        scope, coordinator,
+        readerOpen = { FullTextReaderBridge.isReaderOpen },
+        smartMode = { session.isSmartIdleMode },
+        syncSampling = { syncFastSampling() },
+        onProbeError = {
+            diagnostics.record(
+                kind = AutoTranslateCoordinator.EVT_PROBE_SKIP,
+                generation = coordinator.currentGeneration(),
+                reason = "probe_failed",
+                overlayVisible = isOverlayShowing()
+            )
+        }
+    )
     private var restoreOverlayAfterCapture = false
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -236,7 +244,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         _isRunning.value = true
         scope.launch {
             capture.awaitStop()
-            toast("屏幕共享已结束")
+            toast("屏幕共享授权已结束，请重新启动悬浮翻译")
             stopSession()
         }
     }
@@ -313,6 +321,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         val presentationChanged = previous.displayMode != next.displayMode ||
             previous.debugOverlayEnabled != next.debugOverlayEnabled
         session = next
+        if (previous.isSmartIdleMode && !next.isSmartIdleMode) scheduler.leaveSmartMode()
         coordinator.setSmartIdleDelayMs(session.smartIdleDelayMs)
         _activeTriggerMode.value = next.triggerMode
         if (previous.sourceLang != next.sourceLang ||
@@ -324,7 +333,8 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         // The API settings live on a separate screen and can change without changing the session fields.
         if (translationSettingsChanged || (refreshUnchangedConfig && previous == next)) {
             coordinator.onConfigChanged(clearOverlay = translationSettingsChanged)
-            frameJob?.cancel()
+            scheduler.cancelFrame()
+            syncFastSampling()
         } else if (presentationChanged) {
             refreshDisplayedFramePresentation()
         }
@@ -385,7 +395,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
 
     private fun syncFastSampling(forceReset: Boolean = false) {
         if (!::capture.isInitialized || !::overlay.isInitialized) return
-        val shouldMonitor = session.isSmartIdleMode || overlay.isShowingOverlay() || frameJob?.isActive == true
+        val shouldMonitor = scheduler.shouldMonitor(overlay.isShowingOverlay())
         if (shouldMonitor && (!fastSamplingActive || forceReset)) {
             setFastSampling(true)
         } else if (!shouldMonitor && (fastSamplingActive || forceReset)) {
@@ -399,7 +409,6 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         pendingFastProbe.set(null)
         if (!enabled) {
             capture.setFastFrameListener(listener = null)
-            slowSettleJob?.cancel()
             return
         }
         refreshProbeGeometry()
@@ -428,7 +437,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         val fast = probe.frame
         val manualClearOnly = !session.isSmartIdleMode
         // All View state and coordinator host callbacks are confined to the main thread.
-        if ((manualClearOnly && !overlay.isShowingOverlay() && frameJob?.isActive != true) ||
+        if ((manualClearOnly && !overlay.isShowingOverlay() && !scheduler.hasFrame) ||
             cleanCaptureInProgress || ball.interacting ||
             fast.capturedNanos < acceptFastSamplesAfterNanos
         ) return
@@ -456,22 +465,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
             fast.sample, contentBounds, excluded, fast.frameId, fast.capturedNanos,
             scheduleFollowUp = !manualClearOnly
         )
-        if (changed) {
-            slowSettleJob?.cancel()
-            frameJob?.cancel()
-            if (manualClearOnly) {
-                // 手动翻译模式：翻页/滑动瞬间立即清旧译文与补丁并取消在途旧任务，但绝不自动重新翻译。
-                syncFastSampling()
-                return
-            }
-            val contentVersion = coordinator.currentContentVersion()
-            val settle = scope.launch(start = CoroutineStart.LAZY) {
-                pipelineLock.withLock { coordinator.onFastChangeSettleAndTranslate(contentVersion) }
-            }
-            slowSettleJob = settle
-            frameJob = settle
-            settle.start()
-        }
+        if (changed) scheduler.onPageChanged()
     }
 
     private fun invalidateGeometry(reason: String, rotation: Int) {
@@ -479,9 +473,13 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         acceptFastSamplesAfterNanos = System.nanoTime()
         pendingFastProbe.set(null)
         lastCapturedMeta = null
+        lastRenderFrame = null
+        if (::overlay.isInitialized) {
+            overlay.clearBlocks()
+        }
         FullTextReaderBridge.markStale(reason, shouldCloseActivity = false)
         coordinator.onEnvironmentChanged(reason)
-        frameJob?.cancel()
+        scheduler.cancelFrame()
         refreshProbeGeometry()
         syncFastSampling()
         if (fastSamplingActive) capture.warmUpReader()
@@ -522,73 +520,52 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
             dismissOverlay()
         }
 
+        override fun onStaleReaderClosed(sessionId: Long) {
+            lastRenderFrame = null
+            overlay.clearBlocks()
+            syncFastSampling(forceReset = true)
+        }
+
         override fun onReaderLeftApp(sessionId: Long, reason: String) {
             coordinator.onLeftTargetApp(reason)
-            slowSettleJob?.cancel()
-            frameJob?.cancel()
+            scheduler.cancelFrame()
             syncFastSampling()
         }
     }
 
     private fun openFullTextReaderActivity(snapshot: FullTextReaderSnapshot) {
-        val sessionId = FullTextReaderBridge.openSession(snapshot, fullTextReaderCallback)
+        if (!coordinator.isTaskValid(snapshot.contentVersion, snapshot.geometryVersion)) {
+            overlay.clearBlocks()
+            return
+        }
+        val paused = snapshot.copy(contentVersion = scheduler.pauseForReader())
+        val sessionId = FullTextReaderBridge.openSession(paused, fullTextReaderCallback)
+        syncFastSampling()
         val intent = FullTextReaderActivity.createIntent(this, sessionId)
         try {
             startActivity(intent)
         } catch (_: RuntimeException) {
             FullTextReaderBridge.closeExternally()
-            if (lastRenderFrame != null) {
+            if (lastRenderFrame != null && coordinator.isTaskValid(paused.contentVersion, paused.geometryVersion)) {
                 overlay.setVisibleForCapture(true)
             }
+            syncFastSampling()
         }
     }
 
     private fun scheduleAuto() {
-        autoJob?.cancel()
-        val interval = maxOf(session.autoIntervalMillis, session.smartIdleDelayMs)
-        autoJob = scope.launchAutoTicks(session.isSmartIdleMode, interval) {
-            if (slowSettleJob?.isActive != true && frameJob?.isActive != true &&
-                !coordinator.isIdleCountdownPending()
-            ) {
-                val tick = launch(start = CoroutineStart.LAZY) {
-                    pipelineLock.withLock {
-                        try {
-                            coordinator.onAutoTick()
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (_: RuntimeException) {
-                            diagnostics.record(
-                                kind = AutoTranslateCoordinator.EVT_PROBE_SKIP,
-                                generation = coordinator.currentGeneration(),
-                                reason = "probe_failed",
-                                overlayVisible = isOverlayShowing()
-                            )
-                        }
-                    }
-                }
-                frameJob = tick
-                tick.join()
-            }
-        }
+        scheduler.schedule(maxOf(session.autoIntervalMillis, session.smartIdleDelayMs))
     }
 
     private fun requestManualFrame() {
-        slowSettleJob?.cancel()
-        frameJob?.cancel()
-        val manual = scope.launch(start = CoroutineStart.LAZY) {
-            // A cancelled ML Kit task may still be reading the bitmap. Let its cleanup finish first.
-            pipelineLock.withLock { coordinator.onManualTrigger() }
-        }
-        frameJob = manual
-        syncFastSampling()
-        manual.start()
+        scheduler.requestManual()
     }
 
     private fun dismissOverlay() {
         // Invalidate the generation before cancellation can run the capture cleanup.
         FullTextReaderBridge.markStale("user_dismissed", shouldCloseActivity = true)
         coordinator.onUserDismiss()
-        frameJob?.cancel()
+        scheduler.cancelFrame()
         syncFastSampling()
     }
 
@@ -688,9 +665,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         return if (id != 0) resources.getDimensionPixelSize(id) else 0
     }
 
-    override fun getExcludedOverlayBoxes(): List<PixelBox> {
-        refreshProbeExclusions()
-        val screenBoxes = cachedProbeGeometry?.excludedOverlayBoxes.orEmpty()
+    private fun mapScreenBoxesToFrame(screenBoxes: List<PixelBox>): List<PixelBox> {
         val meta = lastCapturedMeta ?: return screenBoxes
         if (meta.screenWidth <= 0 || meta.screenHeight <= 0) return screenBoxes
         val contentInFrame = meta.contentBoundsInFrame
@@ -712,13 +687,39 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         }
     }
 
+    override fun getExcludedOverlayBoxes(): List<PixelBox> {
+        refreshProbeExclusions()
+        return mapScreenBoxesToFrame(cachedProbeGeometry?.excludedOverlayBoxes.orEmpty())
+    }
+
+    /**
+     * 供纯净截图后的内容过滤使用：仅排除悬浮球与控制条/调试 HUD，不排除旧译文气泡位置，
+     * 否则已有译文时二次手动点击会因 restoreOverlayAfterCapture 恢复旧气泡而把整页真正文全过滤成空结果。
+     */
+    private fun getFilterOverlayChromeBoxes(): List<PixelBox> {
+        val chromeBoxes = buildList {
+            ball.getScreenBounds().takeUnless { it.isEmpty }?.let(::add)
+            addAll(overlay.getChromeScreenBoxes())
+        }
+        return mapScreenBoxesToFrame(chromeBoxes)
+    }
+
     override fun extractSample(frame: CapturedFrame): GrayscaleSample = detector.extractSample(frame.bitmap)
 
     override fun recycleFrame(frame: CapturedFrame) {
         if (!frame.bitmap.isRecycled) frame.bitmap.recycle()
     }
 
+    private fun isDisplayInteractiveAndUnlocked(): Boolean {
+        val power = getSystemService(PowerManager::class.java)
+        if (power != null && !power.isInteractive) return false
+        val keyguard = getSystemService(KeyguardManager::class.java)
+        if (keyguard != null && keyguard.isKeyguardLocked) return false
+        return true
+    }
+
     override suspend fun captureProbeFrame(): CapturedFrame? {
+        if (FullTextReaderBridge.isReaderOpen || !isDisplayInteractiveAndUnlocked()) return null
         refreshProbeGeometry()
         return capture.captureFrameWithMeta(
             waitForFreshFrame = false,
@@ -727,6 +728,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     override suspend fun captureCleanFrame(): CapturedFrame? {
+        if (FullTextReaderBridge.isReaderOpen) return null
         val startVer = coordinator.currentContentVersion()
         restoreOverlayAfterCapture = overlay.isShowingOverlay()
         cleanCaptureInProgress = true
@@ -736,6 +738,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
             overlay.setVisibleForCapture(false)
             refreshProbeExclusions()
             delay(120L)
+            if (FullTextReaderBridge.isReaderOpen || startVer != coordinator.currentContentVersion()) return null
             refreshProbeGeometry()
             return capture.captureFrameWithMeta(
                 waitForFreshFrame = true,
@@ -745,7 +748,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
             try {
                 ball.setVisibleForCapture(true)
                 if (restoreOverlayAfterCapture && coordinator.currentContentVersion() == startVer &&
-                    !coordinator.isCurrentPageDismissed()
+                    !coordinator.isCurrentPageDismissed() && !FullTextReaderBridge.isReaderOpen
                 ) {
                     overlay.setVisibleForCapture(true)
                 }
@@ -766,8 +769,14 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     ): OverlayRenderPayload<InPlaceRenderFrame>? {
         val startGeometryVersion = coordinator.currentGeometryVersion()
         val config = session
+        // 整帧 ARGB 像素只在后台线程提取一次，供 OCR、过滤与原位擦字全程复用，避免双份 10MB 拷贝。
+        val frameArgb = withContext(Dispatchers.Default) {
+            ensureActive()
+            MangaInPlaceEngine.readFramePixels(frame.bitmap)
+        }
+        if (!coordinator.isTaskValid(generation, startGeometryVersion)) return null
         val recognizedRegions = try {
-            ocr.recognizeStructured(frame.bitmap, frame.meta, config.ocrScript)
+            ocr.recognizeStructured(frame.bitmap, frame.meta, config.ocrScript, preExtractedArgb = frameArgb)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -777,38 +786,37 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         currentCoroutineContext().ensureActive()
         if (recognizedRegions.isEmpty()) return null
 
-        val isOnlineTarget = config.providerId != TranslatorRegistry.PROVIDER_OFFLINE &&
-            TranslatorRegistry.isOnlineApiActive(this)
-        val frameArgb = try {
-            com.screentrans.app.model.ArgbImage.fromAndroidBitmap(frame.bitmap)
-        } catch (_: RuntimeException) {
-            null
+        val (activeEngine, activeConfig) = TranslatorRegistry.resolveActiveEngine(this, config.providerId)
+        val isOnlineTarget = activeEngine.id == TranslatorRegistry.PROVIDER_ONLINE
+        val excludedBoxes = getFilterOverlayChromeBoxes()
+        val filterResult = withContext(Dispatchers.Default) {
+            ensureActive()
+            TranslationContentFilter.filterRegionsForTranslation(
+                regions = recognizedRegions,
+                meta = frame.meta,
+                excludedOverlayBoxes = excludedBoxes,
+                isOnlineTarget = isOnlineTarget,
+                image = frameArgb
+            )
         }
-        val filterResult = TranslationContentFilter.filterRegionsForTranslation(
-            regions = recognizedRegions,
-            meta = frame.meta,
-            excludedOverlayBoxes = getExcludedOverlayBoxes(),
-            isOnlineTarget = isOnlineTarget,
-            image = frameArgb
-        )
-        val translationItems = filterResult.translatableRegions.mapNotNull { region ->
-            val sourceText = region.mergedSourceText.ifBlank { region.rawOcrText }.trim()
-            if (sourceText.isEmpty()) null else TranslationItem(region.regionId, sourceText)
-        }
+        if (!coordinator.isTaskValid(generation, startGeometryVersion)) return null
+        val translationItems = filterResult.translationItems()
         val outcome = if (translationItems.isEmpty()) {
             if (!config.debugOverlayEnabled) return null
             null
         } else {
-            val (activeEngine, activeConfig) = TranslatorRegistry.resolveActiveEngine(this, config.providerId)
             val visionDataUrl = if (
-                activeEngine.id == TranslatorRegistry.PROVIDER_ONLINE &&
+                isOnlineTarget &&
                 activeConfig.protocol == ApiProtocol.OPENAI_COMPAT &&
-                activeConfig.visionContextEnabled
+                activeConfig.visionContextEnabled &&
+                filterResult.visionReadingBoundsInFrame != null &&
+                frame.bitmap.width == frame.meta.captureWidth &&
+                frame.bitmap.height == frame.meta.captureHeight
             ) {
                 withContext(Dispatchers.Default) {
                     VisionContextEncoder.encodeReadingAreaToDataUrl(
                         bitmap = frame.bitmap,
-                        readingBounds = filterResult.effectiveReadingBoundsInFrame
+                        readingBounds = filterResult.visionReadingBoundsInFrame
                     )
                 }
             } else {
@@ -847,19 +855,35 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
                 if (res.historyPagesUsed > 0) add("历史${res.historyPagesUsed}页")
                 if (res.matchedGlossaryCount > 0) add("术语${res.matchedGlossaryCount}")
                 if (res.usedVisionContext) add("视觉")
+                if (res.attemptedVisionContext && !res.usedVisionContext) {
+                    add(if (res.usedOfflineFallback) "曾尝试图片" else "曾尝试图片，最终仅文字")
+                }
+                if (res.attemptedHistoryPages > res.historyPagesUsed) add("曾尝试历史${res.attemptedHistoryPages}页")
             }
             if (tags.isEmpty()) res.engineLabel else "${res.engineLabel}（${tags.joinToString("·")}）"
         } ?: if (isOnlineTarget) "在线 API（本帧已全部过滤）" else "本机离线（本帧已全部过滤）"
         _lastActiveEngineLabel.value = effectiveEngineLabel
 
-        val sentById = translationItems.associate { it.regionId to it.text }
+        val sentById = outcome?.requestedInputsById.orEmpty()
         val translatedRegions = filterResult.allRegionsForDisplay.map { region ->
             if (region.status == RegionStatus.FILTERED_NON_BODY) {
                 region
+            } else if (outcome != null && region.regionId in outcome.blockedRegionIds) {
+                val baseDiag = region.diagnostics ?: com.screentrans.app.model.RegionDiagnostics()
+                region.copy(
+                    status = RegionStatus.FILTERED_NON_BODY, fallbackReason = "在线请求前已过滤",
+                    sentToTranslatorText = "", rawTranslatedText = "", translatedText = "",
+                    translationFromCache = false, translationEngineId = null,
+                    diagnostics = baseDiag.copy(
+                        filterCategory = "online_preflight_blocked",
+                        outcomeDetail = "已过滤非正文（在线请求前已拦截）"
+                    )
+                )
             } else {
                 val translated = outcome?.translationsById?.get(region.regionId)?.trim().orEmpty()
                 region.copy(
                     sentToTranslatorText = sentById[region.regionId].orEmpty(),
+                    translationEngineId = outcome?.engineId,
                     rawTranslatedText = outcome?.rawTranslationsById?.get(region.regionId).orEmpty(),
                     translationFromCache = outcome != null && region.regionId in outcome.cachedRegionIds,
                     translatedText = translated,
@@ -875,8 +899,8 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         val renderFrame = withContext(Dispatchers.Default) {
             ensureActive()
             val measurePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
-            MangaInPlaceEngine.buildRenderFrame(
-                frameBitmap = frame.bitmap,
+            MangaInPlaceEngine.buildRenderFrameFromArgb(
+                image = frameArgb,
                 meta = frame.meta,
                 regions = translatedRegions,
                 engineLabel = effectiveEngineLabel,
@@ -927,13 +951,16 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     override fun hideOverlay() {
+        val wasVisible = overlay.isShowingOverlay()
         restoreOverlayAfterCapture = false
         lastRenderFrame = null
         overlay.clearBlocks()
-        val ver = coordinator.currentContentVersion()
-        val fid = coordinator.currentFrameId()
-        val geom = coordinator.currentGeometryVersion()
-        Choreographer.getInstance().postFrameCallback { coordinator.notifyClearRendered(ver, fid, geom) }
+        if (wasVisible) {
+            val ver = coordinator.currentContentVersion()
+            val fid = coordinator.currentFrameId()
+            val geom = coordinator.currentGeometryVersion()
+            Choreographer.getInstance().postFrameCallback { coordinator.notifyClearRendered(ver, fid, geom) }
+        }
         syncFastSampling()
     }
 

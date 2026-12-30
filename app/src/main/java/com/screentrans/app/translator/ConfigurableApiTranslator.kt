@@ -55,6 +55,12 @@ class ConfigurableApiTranslator(
     override suspend fun translateBatch(
         request: TranslationRequest,
         config: TranslatorConfig
+    ): Result<List<String>> = translateBatchWithContext(request, config) {}
+
+    internal suspend fun translateBatchWithContext(
+        request: TranslationRequest,
+        config: TranslatorConfig,
+        onAttempt: (AssembledOpenAiPayload) -> Unit
     ): Result<List<String>> {
         if (!config.enabled) {
             return Result.failure(TranslationException.NotConfigured("在线翻译 API 未启用"))
@@ -70,7 +76,7 @@ class ConfigurableApiTranslator(
 
         return withContext(Dispatchers.IO) {
             try {
-                val attempt = executeWithDetails(sanitized.request, config)
+                val attempt = executeWithDetails(sanitized.request, config, onAttempt)
                 if (attempt.error != null) {
                     throw attempt.error
                 }
@@ -121,11 +127,12 @@ class ConfigurableApiTranslator(
      */
     internal suspend fun executeWithDetails(
         request: TranslationRequest,
-        config: TranslatorConfig
+        config: TranslatorConfig,
+        onAttempt: (AssembledOpenAiPayload) -> Unit = {}
     ): DetailedTranslationAttempt {
         val client = ApiTestClient.createSafeClient(config.timeoutMillis)
         return when (config.protocol) {
-            ApiProtocol.OPENAI_COMPAT -> executeOpenAiCompat(client, request, config)
+            ApiProtocol.OPENAI_COMPAT -> executeOpenAiCompat(client, request, config, onAttempt)
             ApiProtocol.DEEPL -> executeDeepL(client, request, config)
             ApiProtocol.CUSTOM_JSON -> executeCustomJson(client, request, config)
         }
@@ -140,18 +147,15 @@ class ConfigurableApiTranslator(
     ): Result<String> {
         val sampleText = if (targetLang == LangCode.EN) "你好，世界！" else "Hello, world!"
         val sampleSource = if (targetLang == LangCode.EN) LangCode.ZH_CN else LangCode.EN
-        val request = TranslationRequest(
-            texts = listOf(sampleText),
-            sourceLang = sampleSource,
-            targetLang = targetLang
-        )
-        return translateBatch(request, config.copy(enabled = true)).map { it.firstOrNull().orEmpty() }
+        val request = ApiTestClient.sampleRequest(sampleText, sampleSource, targetLang)
+        return translateBatch(request, ApiTestClient.sampleConfig(config)).map { it.firstOrNull().orEmpty() }
     }
 
     private suspend fun executeOpenAiCompat(
         client: OkHttpClient,
         request: TranslationRequest,
-        config: TranslatorConfig
+        config: TranslatorConfig,
+        onAttempt: (AssembledOpenAiPayload) -> Unit
     ): DetailedTranslationAttempt {
         val alignedItems = alignedItemsOrNull(request)
         val visionAllowed = config.visionContextEnabled && !request.visionImageDataUrl.isNullOrBlank()
@@ -165,8 +169,6 @@ class ConfigurableApiTranslator(
         var triedVisionFallback = false
         var triedHistoryDrop = false
         var parseAttemptsUsed = 0
-        @Suppress("UNUSED_VARIABLE")
-        var visionFallbackToText = false
 
         val allowParseRetry = defaultParseRetries > 0 &&
             !(request.items.isEmpty() && request.historyTurns.isEmpty() && request.visionImageDataUrl == null)
@@ -192,9 +194,9 @@ class ConfigurableApiTranslator(
                 payload.put("response_format", assembled.responseFormat)
             }
 
-            val raw = ApiTestClient.awaitRawResponse(
-                client.newCall(buildPostRequest(config, payload.toString(), resolvedUrl))
-            )
+            val call = client.newCall(buildPostRequest(config, payload.toString(), resolvedUrl))
+            onAttempt(assembled)
+            val raw = ApiTestClient.awaitRawResponse(call)
             if (raw.code !in 200..299) {
                 if ((raw.code == 400 || raw.code == 422) &&
                     includeResponseFormat &&
@@ -214,7 +216,6 @@ class ConfigurableApiTranslator(
                 ) {
                     includeVision = false
                     triedVisionFallback = true
-                    visionFallbackToText = true
                     continue
                 }
                 if ((raw.code == 400 || raw.code == 413) &&
@@ -404,7 +405,8 @@ class ConfigurableApiTranslator(
                 }
                 val responseModel = ApiTestClient.extractResponseModel(raw.body)
                 try {
-                    val expectedIds = if (hasItemsPlaceholder || alignedItems != null) {
+                    // 只有 items_json 向服务端提供了区域 ID；旧版 texts_json 仍按请求顺序解析。
+                    val expectedIds = if (hasItemsPlaceholder) {
                         effectiveItems.map { it.regionId }
                     } else {
                         emptyList()
@@ -623,7 +625,7 @@ class ConfigurableApiTranslator(
                     return extractTranslationsFromArray(parsedArray, expected, expectedIds)
                 }
             }
-            if (expected == 1 && cleaned.isNotBlank()) {
+            if (expected == 1 && expectedIds.isEmpty() && cleaned.isNotBlank()) {
                 return listOf(cleaned)
             }
             throw TranslationException.ParseError("模型返回内容不是合法的 $expected 项 JSON 数组")
@@ -651,6 +653,14 @@ class ConfigurableApiTranslator(
             }
 
             val segments = path.trim().split('.').filter { it.isNotBlank() }
+            if (expectedIds.isNotEmpty()) {
+                // 先定位数组中的区域对象，再逐个沿余下路径取译文。直接展开 *.text 会丢失同级 id。
+                val wildcard = segments.indexOfFirst { it.endsWith("[*]") }
+                if (wildcard >= 0) {
+                    val rows = traverse(listOf(root), segments.take(wildcard + 1), 0)
+                    return extractObjectArrayById(JSONArray(rows), expectedIds, segments.drop(wildcard + 1))
+                }
+            }
             val values = traverse(listOf(root), segments, 0)
             if (values.isEmpty()) {
                 throw TranslationException.ParseError("响应 JSON 中未找到配置的译文路径")
@@ -660,11 +670,10 @@ class ConfigurableApiTranslator(
                 if (values.size == 1 && values[0] is JSONArray) {
                     return extractTranslationsFromArray(values[0] as JSONArray, expected, expectedIds)
                 }
-                if (values.all { it is JSONObject }) {
-                    val array = JSONArray()
-                    values.forEach { array.put(it) }
-                    return extractObjectArrayById(array, expectedIds)
+                if (values.size == 1 && values[0] is String) {
+                    return parseOpenAiTranslationList(values[0] as String, expected, expectedIds)
                 }
+                return extractObjectArrayById(JSONArray(values), expectedIds)
             }
 
             val flattened = mutableListOf<String>()
@@ -681,21 +690,8 @@ class ConfigurableApiTranslator(
                         }
                     }
                     is String -> {
-                        if (values.size == 1) {
-                            if (expected > 1) {
-                                return parseOpenAiTranslationList(value, expected, expectedIds)
-                            }
-                            val trimmedValue = value.trim()
-                            if (expected == 1 && expectedIds.isNotEmpty() && trimmedValue.startsWith("[")) {
-                                val parsedArray = try {
-                                    JSONArray(trimmedValue)
-                                } catch (_: JSONException) {
-                                    null
-                                }
-                                if (parsedArray != null) {
-                                    return extractTranslationsFromArray(parsedArray, expected, expectedIds)
-                                }
-                            }
+                        if (values.size == 1 && expected > 1) {
+                            return parseOpenAiTranslationList(value, expected)
                         }
                         flattened.add(value)
                     }
@@ -757,19 +753,22 @@ class ConfigurableApiTranslator(
             if (array.length() == 0) {
                 throw TranslationException.ParseError("预期 $expected 条译文，实际收到 0 条")
             }
-            val first = array.opt(0)
-            if (first is JSONObject && expectedIds.isNotEmpty()) {
+            if (expectedIds.isNotEmpty()) {
                 return extractObjectArrayById(array, expectedIds)
             }
             return extractStringArray(array, expected)
         }
 
-        private fun extractObjectArrayById(array: JSONArray, expectedIds: List<String>): List<String> {
+        private fun extractObjectArrayById(
+            array: JSONArray,
+            expectedIds: List<String>,
+            valuePath: List<String> = emptyList()
+        ): List<String> {
             val expectedIdSet = expectedIds.toHashSet()
             val mapped = HashMap<String, String>(expectedIds.size)
             for (index in 0 until array.length()) {
                 val item = array.opt(index) as? JSONObject
-                    ?: throw TranslationException.ParseError("第 $index 项译文不是合法对象")
+                    ?: throw TranslationException.ParseError("items_json 模式需要包含 id 的译文对象，请检查响应路径")
                 val idValue = item.opt("id")
                 if (idValue !is String || idValue.isBlank()) {
                     throw TranslationException.ParseError("第 $index 项缺少合法字符串 id")
@@ -781,12 +780,13 @@ class ConfigurableApiTranslator(
                     throw TranslationException.ParseError("译文响应包含重复区域 id")
                 }
                 val translatedValue = when {
+                    valuePath.isNotEmpty() -> traverse(listOf(item), valuePath, 0).singleOrNull()
                     item.has("translation") -> item.opt("translation")
                     item.has("text") -> item.opt("text")
                     else -> null
                 }
-                if (translatedValue !is String) {
-                    throw TranslationException.ParseError("第 $index 项缺少字符串类型的译文字段")
+                if (translatedValue !is String || translatedValue.isBlank()) {
+                    throw TranslationException.ParseError("第 $index 项需要唯一、非空的字符串译文")
                 }
                 mapped[idValue] = translatedValue
             }

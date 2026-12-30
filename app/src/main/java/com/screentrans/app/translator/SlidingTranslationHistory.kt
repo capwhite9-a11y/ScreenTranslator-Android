@@ -17,6 +17,10 @@ class SlidingTranslationHistory(
 ) {
     private var activeLangPairKey: String? = null
     private val window = ArrayList<TranslationHistoryTurn>()
+    private var generation = 0L
+
+    @Synchronized
+    internal fun currentGeneration(): Long = generation
 
     @Synchronized
     fun recordPage(
@@ -25,8 +29,11 @@ class SlidingTranslationHistory(
         items: List<TranslationItem>,
         translationsById: Map<String, String>,
         maxPages: Int = defaultMaxPages,
-        tokenBudget: Int = defaultTokenBudget
+        tokenBudget: Int = defaultTokenBudget,
+        expectedGeneration: Long? = null
     ) {
+        // 与 clear 共用同一把锁。旧请求仍可返回结果，但不能恢复已清空的历史。
+        if (expectedGeneration != null && expectedGeneration != generation) return
         val normalizedLang = langPairKey.trim()
         val normalizedSig = pageSignature.trim()
         if (normalizedLang.isEmpty() || normalizedSig.isEmpty() || items.isEmpty()) return
@@ -105,6 +112,7 @@ class SlidingTranslationHistory(
 
     @Synchronized
     fun clear() {
+        generation++
         window.clear()
         activeLangPairKey = null
     }

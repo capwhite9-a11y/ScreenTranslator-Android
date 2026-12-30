@@ -59,7 +59,7 @@
 
     <string name="api_config_title">配置翻译 API</string>
     <string name="api_enable_title">启用在线翻译 API</string>
-    <string name="api_enable_detail">在线 API 仅替换翻译阶段，OCR 仍在本机执行，屏幕截图不会上传。仅在开启开关且配置完整后，屏幕翻译才会向所配置的接口发送识别出的文字与语言代码。关闭或配置不完整时自动使用本机离线机翻。</string>
+    <string name="api_enable_detail">OCR 在本机执行。开启在线 API 并完成配置后，识别出的正文和语言信息会发往所选接口。根据设置，还可能发送历史对话、术语表和裁剪后的阅读区图片。关闭或配置不完整时使用本机离线翻译。</string>
     <string name="api_presets_title">快速填充常用预设（仅需再填 API Key）</string>
     <string name="preset_deepseek">DeepSeek</string>
     <string name="preset_openai">OpenAI</string>
@@ -95,7 +95,7 @@
     <string name="timeout_label">请求超时时间（秒）</string>
     <string name="api_storage_note">密钥保存在本机应用的私有存储中（已禁用云备份），按所选方式发送给接口鉴权，且不会记录在日志中。获取模型与测试翻译均使用当前未保存表单参数，不会保存配置，也不会切换正式翻译引擎。</string>
     <string name="test_panel_title">在线测试（不保存配置）</string>
-    <string name="test_usage_warning">测试会向当前表单接口发送真实在线请求，可能产生 API 用量；绝不会自动发送漫画画面、截图或 OCR 内容。若返回 2xx 但译文为空，同样视为失败，且不会回退离线机翻冒充通过。</string>
+    <string name="test_usage_warning">测试会按当前表单配置向接口发送下方测试文本，可能产生费用。不会附带屏幕图像、历史对话或已导入的术语表。返回空译文或格式错误均视为失败，不会回退离线翻译。</string>
     <string name="test_sample_label">测试文本（可自行编辑）</string>
     <string name="test_api_button">测试翻译</string>
     <string name="cancel_test_button">取消测试</string>
@@ -113,7 +113,8 @@
     <string name="invalid_timeout">请输入 2~120 之间的超时秒数</string>
     <string name="invalid_extra_headers">附加请求头格式错误，每行请按 Key: Value 填写</string>
     <string name="missing_test_sample">请填写要发送的测试文本</string>
-    <string name="test_api_success_title">测试成功（真实在线响应）</string>
+    <string name="test_api_success_title">连接成功，翻译响应格式验证通过</string>
+    <string name="test_api_bad_response_title">连接成功，翻译响应验证未通过</string>
     <string name="test_api_failed_title">测试失败（%1$s）</string>
     <string name="test_api_cancelled_title">测试已取消</string>
     <string name="test_requested_model">请求模型：%1$s</string>
@@ -126,7 +127,7 @@
     <string name="test_value_none">（当前协议不适用）</string>
 
     <string name="enhancement_card_title">在线协议增强（上下文 / 术语表 / 视觉）</string>
-    <string name="enhancement_card_subtitle">仅适用于 OpenAI 兼容接口；测试翻译绝不上传漫画截图。</string>
+    <string name="enhancement_card_subtitle">仅适用于 OpenAI 兼容接口。测试翻译时不附加历史、术语表或图片。</string>
 
     <string name="structured_json_title">结构化 JSON 约束</string>
     <string name="structured_json_detail">强制返回精确区域 ID JSON，减少串区/漏行；不支持的网关会自动降级兼容。</string>
@@ -154,5 +155,5 @@
     <string name="glossary_status_warnings_more">…另有 %1$d 条提示</string>
 
     <string name="vision_context_title">视觉辅助翻译（实验性）</string>
-    <string name="vision_privacy_hint">默认关闭。仅在你主动开启且使用支持视觉的模型时，才会上传已裁剪掉状态栏与地址栏的缩放漫画页图（用于辅助辨识阅读顺序与说话人），会产生额外图片 Token 消耗；测试翻译绝不上传漫画截图。</string>
+    <string name="vision_privacy_hint">默认关闭。开启后，正式在线翻译会尝试发送裁剪并缩放的阅读区图片，可能产生额外费用。会排除系统栏和识别到的地址栏，无法确定裁剪范围时仅发送文字。图片仍可能包含未识别的界面内容，请避免在敏感页面开启。</string>
 </resources>

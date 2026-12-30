@@ -71,6 +71,15 @@ object FullTextReaderKeyPolicy {
     ): Boolean = !isChangingConfigurations && !isFinishing && !explicitCloseHandled
 }
 
+enum class ReaderTranslationSource(val label: String) {
+    FILTERED("已过滤"),
+    CACHE("命中缓存"),
+    ONLINE("在线翻译"),
+    OFFLINE("离线翻译"),
+    REUSED("同页复用"),
+    UNKNOWN("来源未记录")
+}
+
 /**
  * 单张对照卡片的纯数据快照（零 Context / Bitmap 引用，不通过 Intent 传递正文）。
  */
@@ -87,7 +96,7 @@ data class FullTextReaderCard(
     val columns: List<String> = emptyList(),
     val sentToTranslatorText: String = "",
     val rawTranslatedText: String = "",
-    val fromCache: Boolean? = null
+    val source: ReaderTranslationSource = ReaderTranslationSource.UNKNOWN
 )
 
 /**
@@ -129,6 +138,9 @@ interface FullTextReaderCallback {
      * 且返回阅读器时不自动恢复全文面板。
      */
     fun onReaderLeftApp(sessionId: Long, reason: String)
+
+    /** 过期快照不能恢复，但服务仍需重新开启触发模式对应的监听。 */
+    fun onStaleReaderClosed(sessionId: Long) {}
 }
 
 data class FullTextReaderCloseResult(
@@ -291,6 +303,7 @@ open class FullTextReaderController {
             staleByExternalChange = false
         }
         val reusedOverlay = if (stale || callback == null) {
+            callback?.onStaleReaderClosed(sessionId)
             false
         } else {
             callback.onReturnToOverlay(sessionId, snapshot.contentVersion, snapshot.geometryVersion)

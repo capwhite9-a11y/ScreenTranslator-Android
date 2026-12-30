@@ -28,8 +28,11 @@ data class BubbleAnalysis(
     val bgVariance: Float = 0f,
     val boundaryEvidence: String = "",
     val cropReason: String = "",
-    val crossPanelGrouped: Boolean = false
-)
+    // 合并遮罩只用于排版，逐行保留独立的安全区、底色与渐变估计。
+    val panels: List<BubbleAnalysis> = emptyList()
+) {
+    val crossPanelGrouped: Boolean get() = panels.isNotEmpty()
+}
 
 /**
  * 基于受控局部 ROI 的漫画气泡连通域检测器：
@@ -131,6 +134,9 @@ object BubbleMaskDetector {
         val lineBoxes = region.sourceLineBoxesInFrame
             .mapNotNull { it.intersect(roi) }
             .ifEmpty { listOf(sourceBox) }
+        if (lineBoxes.size < region.sourceLineBoxesInFrame.size) {
+            return unsafe(reason = "unreliable_bubble:incomplete_line_coverage")
+        }
 
         // 1. 采样非极值、低梯度背景种子颜色
         val seedInfo = estimateSeedBackground(roiPixels, roiW, roiH, roi, sourceBox)
@@ -792,13 +798,8 @@ object BubbleMaskDetector {
         }
 
         // 若多行对白中存在未覆盖的行（例如跨分镜黑线将气泡切开），补充逐行局部安全检测以保护分镜线
-        if (lineBoxes.size >= 2 && region.role != RegionRole.SFX_OR_DISPLAY) {
-            val hasUncoveredLine = lineBoxes.any { lb ->
-                lineMaskOverlapRatio(erodedMask, lb) < 0.35
-            }
-            if (hasUncoveredLine) {
-                tryDetectCrossPanelSafeRegion(image, region, lineBoxes, effectiveBounds, otherRegionBoxes)?.let { return it }
-            }
+        if (lineBoxes.size >= 2 && lineBoxes.any { lineMaskOverlapRatio(erodedMask, it) < 0.35 }) {
+            return tryCrossPanelFallback() ?: reject("unreliable_bubble:incomplete_line_coverage")
         }
 
         val okReason = when {
@@ -854,9 +855,13 @@ object BubbleMaskDetector {
             )
             // 使用更紧致的局部 ROI，避免跨过分镜线吞入相邻分镜的背景纹理
             val sub = detectSingleLineLocal(image, subRegion, effectiveBounds, otherRegionBoxes + otherLines)
-            if (sub == null || sub.kind == BackgroundKind.COMPLEX_OR_UNSAFE || sub.erodedMask == null || sub.interiorMask == null) {
+            if (sub == null || sub.kind == BackgroundKind.COMPLEX_OR_UNSAFE || sub.erodedMask == null ||
+                sub.interiorMask == null || lineMaskOverlapRatio(sub.erodedMask, lb) < 0.35
+            ) {
                 return null
             }
+            // 整组译文只能使用一种字色。明暗底色冲突时无法保证对比度。
+            if (subResults.isNotEmpty() && sub.isDarkBackground != subResults.first().isDarkBackground) return null
             subResults.add(sub)
         }
         val unionBounds = subResults.mapNotNull { it.interiorMask?.bounds }.reduceOrNull(PixelBox::union) ?: return null
@@ -886,7 +891,7 @@ object BubbleMaskDetector {
             bgVariance = maxVar,
             boundaryEvidence = "type=cross_panel_safe,lines=${subResults.size},panel_divider_preserved=true,samples=$totalSamples",
             cropReason = "cross_panel_per_line_erode",
-            crossPanelGrouped = true
+            panels = subResults
         )
     }
 
@@ -916,7 +921,7 @@ object BubbleMaskDetector {
         return inside.toDouble() / total
     }
 
-    private fun mergeMasksUnion(masks: List<Mask2D>, bounds: PixelBox): Mask2D? {
+    internal fun mergeMasksUnion(masks: List<Mask2D>, bounds: PixelBox): Mask2D? {
         if (masks.isEmpty() || bounds.width <= 0 || bounds.height <= 0) return null
         val alpha = ByteArray(bounds.width * bounds.height)
         for (m in masks) {

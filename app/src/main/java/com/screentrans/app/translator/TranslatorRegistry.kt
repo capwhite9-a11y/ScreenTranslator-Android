@@ -31,7 +31,11 @@ data class RegionTranslationOutcome(
     val rawTranslationsById: Map<String, String> = translationsById,
     val usedVisionContext: Boolean = false,
     val historyPagesUsed: Int = 0,
-    val matchedGlossaryCount: Int = 0
+    val matchedGlossaryCount: Int = 0,
+    val attemptedVisionContext: Boolean = false,
+    val attemptedHistoryPages: Int = 0,
+    val requestedInputsById: Map<String, String> = emptyMap(),
+    val blockedRegionIds: Set<String> = emptySet()
 )
 
 /**
@@ -266,6 +270,7 @@ object TranslatorRegistry {
         visionImageDataUrl: String? = null,
         history: SlidingTranslationHistory = slidingHistory
     ): Result<RegionTranslationOutcome> {
+        val historyGeneration = history.currentGeneration()
         val (engine, config) = withContext(Dispatchers.IO) {
             resolveActiveEngine(context, providerId)
         }
@@ -277,7 +282,7 @@ object TranslatorRegistry {
             memory
         }
         return translateRegionsResolved(
-            items = items,
+            candidates = items,
             sourceLang = sourceLang,
             targetLang = targetLang,
             glossary = glossary,
@@ -289,7 +294,8 @@ object TranslatorRegistry {
             isStillValid = isStillValid,
             pageSignature = pageSignature,
             visionImageDataUrl = visionImageDataUrl,
-            history = history
+            history = history,
+            historyGeneration = historyGeneration
         )
     }
 
@@ -309,9 +315,10 @@ object TranslatorRegistry {
         visionImageDataUrl: String? = null,
         history: SlidingTranslationHistory = slidingHistory
     ): Result<RegionTranslationOutcome> {
+        val historyGeneration = history.currentGeneration()
         val (engine, config) = resolveBuiltInEngine(providerId, onlineConfig, offline, online)
         return translateRegionsResolved(
-            items = items,
+            candidates = items,
             sourceLang = sourceLang,
             targetLang = targetLang,
             glossary = glossary,
@@ -323,7 +330,8 @@ object TranslatorRegistry {
             isStillValid = isStillValid,
             pageSignature = pageSignature,
             visionImageDataUrl = visionImageDataUrl,
-            history = history
+            history = history,
+            historyGeneration = historyGeneration
         )
     }
 
@@ -398,7 +406,7 @@ object TranslatorRegistry {
     }.hashCode().toUInt().toString(16)
 
     private suspend fun translateRegionsResolved(
-        items: List<TranslationItem>,
+        candidates: List<TranslationItem>,
         sourceLang: LangCode,
         targetLang: LangCode,
         glossary: Map<String, String>,
@@ -410,7 +418,8 @@ object TranslatorRegistry {
         isStillValid: () -> Boolean,
         pageSignature: String? = null,
         visionImageDataUrl: String? = null,
-        history: SlidingTranslationHistory = slidingHistory
+        history: SlidingTranslationHistory,
+        historyGeneration: Long
     ): Result<RegionTranslationOutcome> {
         fun checkVersion() {
             if (!isStillValid()) throw CancellationException("stale_translation_version")
@@ -418,12 +427,19 @@ object TranslatorRegistry {
         checkVersion()
         val engineLabel = formatEngineLabel(engine, config)
         val usedOfflineFallback = engine.id == PROVIDER_OFFLINE && providerId != PROVIDER_OFFLINE
+        // 在查缓存和记录历史前过滤。原页包含额外非正文时，不能复用原页签名或其图像。
+        val filtered = if (engine.id == PROVIDER_ONLINE) {
+            TranslationContentFilter.filterOutboundItems(candidates)
+        } else null
+        val items = filtered?.allowedItems ?: candidates
+        val blockedIds = filtered?.blockedItems.orEmpty().mapTo(linkedSetOf()) { it.item.regionId }
         if (items.isEmpty()) {
             return Result.success(
                 RegionTranslationOutcome(
                     translationsById = emptyMap(),
                     engineId = engine.id,
                     engineLabel = engineLabel,
+                    blockedRegionIds = blockedIds,
                     usedOfflineFallback = usedOfflineFallback
                 )
             )
@@ -468,11 +484,12 @@ object TranslatorRegistry {
         val source = sourceLang.code
         val target = targetLang.code
         val langPairKey = "$source->$target"
-        val effectivePageSignature = pageSignature?.trim()?.takeIf { it.isNotEmpty() }
+        val effectivePageSignature = pageSignature?.trim()?.takeIf { it.isNotEmpty() && blockedIds.isEmpty() }
             ?: computeDefaultPageSignature(items)
         // 纵深防御：仅在在线 OpenAI 兼容协议且用户显式开启视觉开关时才允许传递图像 Data URL。
         val allowedVisionDataUrl = if (
             isOnlineOpenAi &&
+            blockedIds.isEmpty() &&
             config.visionContextEnabled &&
             !visionImageDataUrl.isNullOrBlank()
         ) {
@@ -500,6 +517,11 @@ object TranslatorRegistry {
         val missingByNorm = linkedMapOf<String, TranslationItem>()
         val hitRegionIds = LinkedHashSet<String>()
         val bypassTextCache = allowedVisionDataUrl != null
+        var attemptedVision = false
+        var attemptedPages = 0
+        var usedVision = false
+        var usedPages = 0
+        var usedTerms = 0
 
         items.forEachIndexed { index, item ->
             val key = normalizedKeys[index]
@@ -530,14 +552,25 @@ object TranslatorRegistry {
                 glossaryMode = effectiveGlossaryMode,
                 visionImageDataUrl = allowedVisionDataUrl
             )
-            val result = engine.translateBatch(pendingRequest, config)
+            // 只保留每次实际请求的用量，不留存图像或历史正文。成功时最后一次即采用的版本。
+            val result = if (engine is ConfigurableApiTranslator) {
+                engine.translateBatchWithContext(pendingRequest, config) { payload ->
+                    attemptedVision = attemptedVision || payload.usedVision
+                    attemptedPages = maxOf(attemptedPages, payload.includedHistoryPages)
+                    usedVision = payload.usedVision
+                    usedPages = payload.includedHistoryPages
+                    usedTerms = payload.matchedGlossaryCount
+                }
+            } else {
+                engine.translateBatch(pendingRequest, config)
+            }
             checkVersion()
             val error = result.exceptionOrNull()
             if (error is CancellationException) throw error
             if (engine.id == PROVIDER_ONLINE && result.getOrNull()?.size != pendingItems.size) {
                 // 整页重译，避免混用在线缓存与离线结果。
                 val fallback = translateRegionsResolved(
-                    items = items,
+                    candidates = items,
                     sourceLang = sourceLang,
                     targetLang = targetLang,
                     glossary = glossary,
@@ -549,11 +582,18 @@ object TranslatorRegistry {
                     isStillValid = isStillValid,
                     pageSignature = effectivePageSignature,
                     visionImageDataUrl = null,
-                    history = history
+                    history = history,
+                    historyGeneration = historyGeneration
                 )
                 checkVersion()
                 return fallback.map {
-                    it.copy(engineLabel = "$engineLabel 失败，已回退至 ${it.engineLabel}", usedOfflineFallback = true)
+                    it.copy(
+                        engineLabel = "$engineLabel 失败，已回退至 ${it.engineLabel}",
+                        usedOfflineFallback = true,
+                        blockedRegionIds = blockedIds,
+                        attemptedVisionContext = attemptedVision,
+                        attemptedHistoryPages = attemptedPages
+                    )
                 }
             }
             val batch = result.getOrElse { return Result.failure(it) }
@@ -593,7 +633,8 @@ object TranslatorRegistry {
                 items = items,
                 translationsById = translationsById,
                 maxPages = config.historyMaxPages,
-                tokenBudget = config.historyTokenBudget
+                tokenBudget = config.historyTokenBudget,
+                expectedGeneration = historyGeneration
             )
         }
         checkVersion()
@@ -605,9 +646,13 @@ object TranslatorRegistry {
                 usedOfflineFallback = usedOfflineFallback,
                 cachedRegionIds = hitRegionIds,
                 rawTranslationsById = translationsById,
-                usedVisionContext = missingByNorm.isNotEmpty() && allowedVisionDataUrl != null,
-                historyPagesUsed = if (missingByNorm.isNotEmpty()) historyTurns.size else 0,
-                matchedGlossaryCount = selectedGlossaryTerms.size
+                usedVisionContext = usedVision,
+                historyPagesUsed = usedPages,
+                matchedGlossaryCount = usedTerms,
+                attemptedVisionContext = attemptedVision,
+                attemptedHistoryPages = attemptedPages,
+                blockedRegionIds = blockedIds,
+                requestedInputsById = missingByNorm.values.associate { it.regionId to it.text }
             )
         )
     }

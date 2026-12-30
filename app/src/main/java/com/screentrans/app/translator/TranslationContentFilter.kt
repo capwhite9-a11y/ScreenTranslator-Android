@@ -64,12 +64,21 @@ data class ContentFilterResult(
     val translatableRegions: List<TextRegion>,
     val filteredEntries: List<FilteredRegionEntry>,
     val effectiveReadingBoundsInFrame: PixelBox,
-    val allRegionsForDisplay: List<TextRegion>
+    val allRegionsForDisplay: List<TextRegion>,
+    /** 只有这个边界可供视觉请求使用。无法隔离非正文时只发文字。 */
+    val visionReadingBoundsInFrame: PixelBox? = null
 ) {
     val translatableIds: Set<String> get() = translatableRegions.mapTo(LinkedHashSet()) { it.regionId }
     val filteredIds: Set<String> get() = filteredEntries.mapTo(LinkedHashSet()) { it.region.regionId }
     val translatableCount: Int get() = translatableRegions.size
     val filteredCount: Int get() = filteredEntries.size
+
+    fun translationItems(): List<TranslationItem> = translatableRegions.mapNotNull { region ->
+        val text = region.mergedSourceText.ifBlank { region.rawOcrText }.trim()
+        if (text.isEmpty()) return@mapNotNull null
+        val counter = TranslationContentFilter.classifyTextOnly(text).category == ContentFilterCategory.READER_PAGE_NUMBER
+        TranslationItem(region.regionId, text, bubbleCounterText = text.takeIf { counter })
+    }
 
     fun summaryStats(): TranslationFilterStats {
         val counts = LinkedHashMap<ContentFilterCategory, Int>()
@@ -284,7 +293,7 @@ object TranslationContentFilter {
         val displayList = ArrayList<TextRegion>(regions.size)
 
         for (region in regions) {
-            val decision = classifyRegion(
+            val spatialDecision = classifyRegion(
                 region = region,
                 meta = meta,
                 excludedOverlayBoxes = excludedOverlayBoxes,
@@ -292,6 +301,12 @@ object TranslationContentFilter {
                 image = image,
                 allRegions = regions
             )
+            // 保证文字与视觉边界使用同一组非正文判定。只有页码可以由气泡证据推翻。
+            val decision = if (spatialDecision.keepForTranslation && isOnlineTarget) {
+                val text = region.mergedSourceText.ifBlank { region.rawOcrText }
+                val fallback = classifyTextOnly(text)
+                if (fallback.category == ContentFilterCategory.READER_PAGE_NUMBER) spatialDecision else fallback
+            } else spatialDecision
             if (decision.keepForTranslation) {
                 translatable.add(region)
                 displayList.add(region)
@@ -309,6 +324,7 @@ object TranslationContentFilter {
                     sentToTranslatorText = "",
                     rawTranslatedText = "",
                     translationFromCache = false,
+                    translationEngineId = null,
                     bubbleBoundsInFrame = null,
                     bubbleMask = null,
                     glyphMask = null,
@@ -326,8 +342,56 @@ object TranslationContentFilter {
             translatableRegions = translatable,
             filteredEntries = filtered,
             effectiveReadingBoundsInFrame = readingBounds,
-            allRegionsForDisplay = displayList
+            allRegionsForDisplay = displayList,
+            visionReadingBoundsInFrame = if (isOnlineTarget) {
+                visionBounds(meta, translatable, filtered)
+            } else null
         )
+    }
+
+    private fun visionBounds(
+        meta: FrameCaptureMetadata,
+        body: List<TextRegion>,
+        filtered: List<FilteredRegionEntry>
+    ): PixelBox? {
+        val content = meta.contentBoundsInFrame
+        val safe = meta.safeScreenBounds
+        val frame = PixelBox(0, 0, meta.captureWidth, meta.captureHeight)
+        val screen = PixelBox(0, 0, meta.screenWidth, meta.screenHeight)
+        if (body.isEmpty() || frame.intersect(content) != content || screen.intersect(safe) != safe) return null
+
+        // 向内取整，避免把一个缩放后的系统栏边缘像素带入 JPEG。
+        val sx = content.width.toDouble() / screen.width
+        val sy = content.height.toDouble() / screen.height
+        val bounds = PixelBox(
+            content.left + kotlin.math.ceil(safe.left * sx).toInt(),
+            content.top + kotlin.math.ceil(safe.top * sy).toInt(),
+            content.left + kotlin.math.floor(safe.right * sx).toInt(),
+            content.top + kotlin.math.floor(safe.bottom * sy).toInt()
+        )
+        if (bounds.isEmpty) return null
+        val boxes = body.map { it.sourceBoundsInFrame }
+        if (boxes.any { it.intersect(bounds) != it }) return null
+        val first = boxes.minOf { it.top }
+        val last = boxes.maxOf { it.bottom }
+        // 保留正文附近的画面，避免 OCR 漏读工具栏时无条件发送整屏。
+        val margin = (bounds.height * 0.04f).roundToInt()
+        var top = max(bounds.top, first - margin)
+        var bottom = min(bounds.bottom, last + margin)
+        for (entry in filtered) {
+            val box = entry.region.sourceBoundsInFrame
+            if (box.isEmpty) return null
+            if (box.intersect(bounds) == null) continue
+            // OCR 给出的是字框，额外留出上下内边距。中间有遮挡无法用单个矩形排除。
+            val pad = max(1, box.height / 2)
+            when {
+                box.bottom <= first -> top = max(top, box.bottom + pad)
+                box.top >= last -> bottom = min(bottom, box.top - pad)
+                else -> return null
+            }
+        }
+        if (top > first || bottom < last) return null
+        return bounds.copy(top = top, bottom = bottom)
     }
 
     /**
@@ -402,8 +466,8 @@ object TranslationContentFilter {
         }
 
         // 4. 阅读器页码 / 进度指示（优先于网址/疑似截断域名检测，避免 "P.12" 在边缘带被误归为截断网址）
-        val pageDecision = classifyPageCounter(text, inAnyEdgeBand, inCornerOrSideEdge, hasBubbleContext(region, image))
-        if (pageDecision != null) {
+        val pageDecision = classifyPageCounter(text, inAnyEdgeBand, inCornerOrSideEdge)
+        if (pageDecision != null && !hasBubbleContext(region, image)) {
             return pageDecision
         }
 
@@ -480,8 +544,7 @@ object TranslationContentFilter {
         val pageDecision = classifyPageCounter(
             text = normalized,
             inAnyEdgeBand = false,
-            inCornerOrSideEdge = false,
-            insideBubble = false
+            inCornerOrSideEdge = false
         )
         if (pageDecision != null) return pageDecision
         if (WATERMARK_COPYRIGHT_REGEX.matches(normalized)) {
@@ -506,7 +569,9 @@ object TranslationContentFilter {
         val allRegions = if (regionById.isNotEmpty()) regionById.values.toList() else emptyList()
 
         items.forEachIndexed { index, item ->
-            val region = regionById[item.regionId]
+            val region = regionById[item.regionId]?.takeIf {
+                it.mergedSourceText.ifBlank { it.rawOcrText }.trim() == item.text
+            }
             val decision = if (region != null && meta != null) {
                 classifyRegion(
                     region = region,
@@ -517,10 +582,10 @@ object TranslationContentFilter {
                     allRegions = allRegions
                 )
             } else {
-                classifyTextOnly(item.text, isOnlineTarget = isOnlineTarget)
+                classifyOutboundText(item.text, item, isOnlineTarget)
             }
             if (decision.keepForTranslation) {
-                allowed.add(item)
+                allowed.add(if (region != null && meta != null) item.withBubbleEvidence() else item)
             } else {
                 blocked.add(BlockedOutboundItem(index, item, decision))
             }
@@ -548,7 +613,9 @@ object TranslationContentFilter {
 
         request.texts.forEachIndexed { index, text ->
             val item = alignedItems?.get(index)
-            val region = item?.let { regionById[it.regionId] }
+            val region = item?.takeIf { it.text == text }?.let { regionById[it.regionId] }?.takeIf {
+                it.mergedSourceText.ifBlank { it.rawOcrText }.trim() == text
+            }
             val decision = if (region != null && meta != null) {
                 classifyRegion(
                     region = region,
@@ -559,11 +626,13 @@ object TranslationContentFilter {
                     allRegions = allRegions
                 )
             } else {
-                classifyTextOnly(text, isOnlineTarget = true)
+                classifyOutboundText(text, item, isOnlineTarget = true)
             }
             if (decision.keepForTranslation) {
                 keptTexts.add(text)
-                if (item != null && keptItems != null) keptItems.add(item)
+                if (item != null && keptItems != null) {
+                    keptItems.add(if (region != null && meta != null) item.withBubbleEvidence() else item)
+                }
                 keptIndices.add(index)
             } else {
                 blockedByIndex[index] = decision
@@ -572,13 +641,30 @@ object TranslationContentFilter {
 
         val sanitized = request.copy(
             texts = keptTexts,
-            items = keptItems.orEmpty()
+            items = keptItems.orEmpty(),
+            visionImageDataUrl = request.visionImageDataUrl?.takeIf { blockedByIndex.isEmpty() }
         )
         return SanitizedTranslationRequest(
             request = sanitized,
             keptIndices = keptIndices,
             blockedByIndex = blockedByIndex
         )
+    }
+
+    private fun TranslationItem.withBubbleEvidence(): TranslationItem =
+        if (classifyTextOnly(text).category == ContentFilterCategory.READER_PAGE_NUMBER)
+            copy(bubbleCounterText = text) else this
+
+    private fun classifyOutboundText(
+        text: String,
+        item: TranslationItem?,
+        isOnlineTarget: Boolean
+    ): ContentFilterDecision {
+        val decision = classifyTextOnly(text, isOnlineTarget)
+        if (decision.category == ContentFilterCategory.READER_PAGE_NUMBER &&
+            item?.bubbleCounterText == text && item.text == text
+        ) return ContentFilterDecision(ContentFilterCategory.KEEP, "气泡中已确认的正文")
+        return decision
     }
 
     /**
@@ -833,11 +919,8 @@ object TranslationContentFilter {
     private fun classifyPageCounter(
         text: String,
         inAnyEdgeBand: Boolean,
-        inCornerOrSideEdge: Boolean,
-        insideBubble: Boolean
+        inCornerOrSideEdge: Boolean
     ): ContentFilterDecision? {
-        if (insideBubble) return null
-
         if (EXPLICIT_PAGE_LABEL_REGEX.matches(text)) {
             return ContentFilterDecision(ContentFilterCategory.READER_PAGE_NUMBER, "匹配明确阅读器页码标签")
         }
@@ -950,13 +1033,11 @@ object TranslationContentFilter {
             }
         }
         if (rSamples.size < 12) return false
-        rSamples.sort()
-        gSamples.sort()
-        bSamples.sort()
+        // 分别计算中位数，保留采样点的 RGB 对应关系用于后续色差判断。
         val mid = rSamples.size / 2
-        val bgR = rSamples[mid]
-        val bgG = gSamples[mid]
-        val bgB = bSamples[mid]
+        val bgR = rSamples.sorted()[mid]
+        val bgG = gSamples.sorted()[mid]
+        val bgB = bSamples.sorted()[mid]
         val lum = (0.299f * bgR + 0.587f * bgG + 0.114f * bgB)
         val sat = max(bgR, max(bgG, bgB)) - min(bgR, min(bgG, bgB))
 

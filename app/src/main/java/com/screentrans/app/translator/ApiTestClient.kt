@@ -2,7 +2,9 @@ package com.screentrans.app.translator
 
 import com.screentrans.app.model.ApiProtocol
 import com.screentrans.app.model.AuthMode
+import com.screentrans.app.model.GlossaryInjectMode
 import com.screentrans.app.model.LangCode
+import com.screentrans.app.model.TranslationItem
 import com.screentrans.app.model.TranslationRequest
 import com.screentrans.app.model.TranslatorConfig
 import java.io.IOException
@@ -425,6 +427,22 @@ object ApiTestClient {
         }
     }
 
+    /** 试译使用合成区域和正式协议；不把真实词表、历史或截图交给未验证的接口。 */
+    internal fun sampleConfig(config: TranslatorConfig): TranslatorConfig = config.copy(
+        enabled = true,
+        glossaryMode = GlossaryInjectMode.OFF,
+        glossaryRawText = "",
+        historyContextEnabled = false,
+        visionContextEnabled = false
+    )
+
+    internal fun sampleRequest(text: String, source: LangCode, target: LangCode) = TranslationRequest(
+        texts = listOf(text),
+        sourceLang = source,
+        targetLang = target,
+        items = listOf(TranslationItem("item_0", text))
+    )
+
     /**
      * 使用当前未保存草稿走正式 [ConfigurableApiTranslator] 请求与解析链路进行真实在线试译。
      * 绝不保存配置、绝不切换正式引擎、绝不回退离线 ML Kit。
@@ -449,7 +467,7 @@ object ApiTestClient {
             )
         }
 
-        val draft = config.copy(enabled = true)
+        val draft = sampleConfig(config)
         if (!translator.isConfigured(draft)) {
             return@withContext ApiTestResult(
                 success = false,
@@ -461,11 +479,7 @@ object ApiTestClient {
             )
         }
 
-        val request = TranslationRequest(
-            texts = listOf(trimmedSample),
-            sourceLang = sourceLang,
-            targetLang = targetLang
-        )
+        val request = sampleRequest(trimmedSample, sourceLang, targetLang)
 
         val startNanos = System.nanoTime()
         val attempt = try {

@@ -222,8 +222,17 @@ class ApiConfigActivity : AppCompatActivity() {
 
         fetchModelsButton.setOnClickListener { onFetchModelsClicked() }
         testApiButton.setOnClickListener { onTestApiClicked() }
-        clearApiButton.setOnClickListener { clearAndSwitchToOffline() }
+        clearApiButton.setOnClickListener { confirmClearAndSwitchToOffline() }
         saveApiButton.setOnClickListener { saveConfig() }
+    }
+
+    private fun confirmClearAndSwitchToOffline() {
+        MaterialAlertDialogBuilder(this)
+            .setTitle("清空在线 API 配置")
+            .setMessage("将清除已保存的接口地址、API Key、术语表与历史设置，并切回本机离线翻译。确认继续？")
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton("确认清空") { _, _ -> clearAndSwitchToOffline() }
+            .show()
     }
 
     private fun loadSavedConfig() = with(binding) {
@@ -644,6 +653,7 @@ class ApiConfigActivity : AppCompatActivity() {
         testResultTitle.setTextColor(color)
         testResultTitle.text = when {
             result.success -> getString(R.string.test_api_success_title)
+            result.httpStatus != null && result.httpStatus in 200..299 -> getString(R.string.test_api_bad_response_title)
             result.errorCategory == ApiTestErrorCategory.CANCELLED -> getString(R.string.test_api_cancelled_title)
             else -> getString(
                 R.string.test_api_failed_title,

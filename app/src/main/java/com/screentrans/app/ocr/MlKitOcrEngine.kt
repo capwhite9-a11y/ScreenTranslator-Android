@@ -73,6 +73,12 @@ class MlKitOcrEngine : OcrEngine {
         private const val REOCR_MAX_SCALED_SIDE_PX = 1440
         private const val REOCR_BORDER_PAD_PX = 16
 
+        // 韩文模式使用横排页面顺序。复识候选按得分返回，排序时保留已有区域的 ID。
+        internal fun orderKoreanRegions(existing: List<TextRegion>, recovered: List<TextRegion>): List<TextRegion> =
+            (existing + recovered).sortedWith(
+                compareBy<TextRegion> { it.sourceBoundsInFrame.top }.thenBy { it.sourceBoundsInFrame.left }
+            )
+
         /**
          * 判断英语/日文结尾是否存在疑似装饰符号（如 ♡）被误识为孤立 9/6 的信号，
          * 供有界局部复识优先选中；不会匹配 "Room 9"、"at 9"、"3.9"、"02" 等正常数字。
@@ -210,7 +216,8 @@ class MlKitOcrEngine : OcrEngine {
     suspend fun recognizeStructured(
         bitmap: Bitmap,
         meta: FrameCaptureMetadata,
-        script: OcrScript
+        script: OcrScript,
+        preExtractedArgb: ArgbImage? = null
     ): List<TextRegion> = withContext(Dispatchers.Default) {
         require(!bitmap.isRecycled) { "无法识别已回收的位图" }
         bitmap.withReadablePixels { image ->
@@ -224,7 +231,22 @@ class MlKitOcrEngine : OcrEngine {
                 it.text.replace('\n', ' ').trim().take(40)
             }
 
-            val argbImage = ArgbImage.fromAndroidBitmap(image)
+            if (rawBlockCount == 0 && script != OcrScript.KOREAN) {
+                lastFrameStats = LastOcrFrameStats(
+                    frameId = meta.frameId,
+                    script = script,
+                    rawBlockCount = 0,
+                    rawLineCount = 0,
+                    rawPreview = "",
+                    koreanSfxCandidates = 0,
+                    koreanSfxRecovered = 0
+                )
+                return@withReadablePixels emptyList()
+            }
+
+            val argbImage = preExtractedArgb?.takeIf {
+                it.width == image.width && it.height == image.height
+            } ?: ArgbImage.fromAndroidBitmap(image)
             val extractedBlocks = extractStructuredBlocks(visionText, script).toMutableList()
             val lineReOcrCount = if (extractedBlocks.isNotEmpty()) {
                 refineSmallOrLowConfidenceLines(image, extractedBlocks, script)
@@ -274,7 +296,7 @@ class MlKitOcrEngine : OcrEngine {
                 )
                 koreanSfxCandidates = candCount
                 koreanSfxRecovered = sfxRegions.size
-                if (sfxRegions.isEmpty()) refinedGrouped else refinedGrouped + sfxRegions
+                orderKoreanRegions(refinedGrouped, sfxRegions)
             } else {
                 refinedGrouped
             }
@@ -641,48 +663,33 @@ class MlKitOcrEngine : OcrEngine {
         return mutable
     }
 
-    /**
-     * 当气泡级安全裁图复识把同气泡中漏掉的最右/最左竖列单独识别为另一个分组时，
-     * 在保持「从右到左、列内从上到下」严格顺序的前提下合并回该气泡。
-     */
-    private fun selectBestReGroupedCluster(
+    // 保留分组器已检查过的气泡边界。扩展裁图内的其它分组不能按方向重新拼接。
+    @JvmName("selectBestReGroupedCluster")
+    internal fun selectBestReGroupedCluster(
         original: TextRegion,
         reGrouped: List<TextRegion>,
         script: OcrScript
     ): TextRegion? {
-        if (reGrouped.isEmpty()) return null
-        if (reGrouped.size == 1) return reGrouped.single()
-        if (original.orientation == TextOrientation.VERTICAL &&
-            (script == OcrScript.JAPANESE || script == OcrScript.CHINESE)
-        ) {
-            val vertGroups = reGrouped.filter { it.orientation == TextOrientation.VERTICAL }
-            if (vertGroups.size >= 2) {
-                val orderedCols = vertGroups.flatMap { group ->
-                    group.columnBoxesInOrder.mapIndexed { i, colBox ->
-                        colBox to (group.columnTextsInOrder.getOrNull(i) ?: "")
-                    }
-                }.sortedWith(
-                    compareByDescending<Pair<PixelBox, String>> { it.first.centerX }
-                        .thenBy { it.first.top }
-                )
-                val unionBox = orderedCols.map { it.first }.reduce { acc, b -> acc.union(b) }
-                val mergedText = orderedCols.joinToString("") { it.second }
-                val rawText = orderedCols.joinToString("\n") { it.second }
-                val avgConf = averageConfidence(vertGroups.mapNotNull { it.confidence })
-                return vertGroups.first().copy(
-                    rawOcrText = rawText,
-                    mergedSourceText = mergedText,
-                    sourceBoundsInFrame = unionBox,
-                    sourcePolygonInFrame = boxToPolygon(unionBox),
-                    orientation = TextOrientation.VERTICAL,
-                    confidence = avgConf,
-                    sourceLineBoxesInFrame = orderedCols.map { it.first },
-                    columnBoxesInOrder = orderedCols.map { it.first },
-                    columnTextsInOrder = orderedCols.map { it.second }
-                )
+        val target = original.sourceBoundsInFrame
+        val verticalScript = script == OcrScript.JAPANESE || script == OcrScript.CHINESE
+        return reGrouped.filter { candidate ->
+            if ((candidate.role == RegionRole.SMALL_NOTE) != (original.role == RegionRole.SMALL_NOTE)) {
+                return@filter false
             }
-        }
-        return reGrouped.maxByOrNull { clusterQualityScore(it) }
+            val overlap = target.intersect(candidate.sourceBoundsInFrame) ?: return@filter false
+            if (overlap.width.toLong() * overlap.height * 2 < target.width.toLong() * target.height) {
+                return@filter false
+            }
+            // 外接框可能恰好跨过原位置，至少一条实际文字行也应落在原区域内。
+            candidate.sourceLineBoxesInFrame.any { line ->
+                val hit = line.intersect(target) ?: return@any false
+                hit.width * hit.height.toLong() * 3 >= minOf(line.width, target.width).toLong() *
+                    minOf(line.height, target.height)
+            }
+        }.maxWithOrNull(
+            compareBy<TextRegion> { verticalScript && it.orientation == original.orientation }
+                .thenBy { clusterQualityScore(it) }
+        )
     }
 
     /**
@@ -730,9 +737,7 @@ class MlKitOcrEngine : OcrEngine {
                     val visionText = process(variantBitmap, OcrScript.KOREAN).awaitText()
                     currentCoroutineContext().ensureActive()
                     val lines = visionText.textBlocks.flatMap { it.lines }
-                    val candidateText = joinSmartText(
-                        if (lines.isNotEmpty()) lines.map { it.text } else listOf(visionText.text)
-                    ).trim()
+                    val candidateText = joinRecognizedLines(lines, visionText.text)
                     if (candidateText.isEmpty()) continue
                     val candidateConf = averageConfidence(lines.mapNotNull { normalizeConfidence(it.confidence) })
                     val hasHangul = KoreanSfxPreprocessor.containsHangul(candidateText)
@@ -867,7 +872,7 @@ class MlKitOcrEngine : OcrEngine {
 
     private fun clusterQualityScore(region: TextRegion): Double {
         val text = region.mergedSourceText.trim()
-        val cjkCount = text.codePoints().filter { isCjkChar(it) }.count().toDouble()
+        val cjkCount = text.codePoints().filter { TextBlockMerger.isCjk(it) }.count().toDouble()
         val nonWsCount = text.count { !it.isWhitespace() }.toDouble()
         val conf = (region.confidence ?: 0.7f).toDouble()
         return cjkCount * 1.4 + nonWsCount * 0.6 + conf * 4.0
@@ -916,7 +921,8 @@ class MlKitOcrEngine : OcrEngine {
             val interArea = inter.width.toLong() * inter.height.toLong()
             interArea * 100L >= area * 35L
         }
-        val chosen = if (overlapping.isNotEmpty()) overlapping else allLines
+        if (overlapping.isEmpty()) return "" to null
+        val chosen = overlapping
         val ordered = if (verticalTarget && (script == OcrScript.JAPANESE || script == OcrScript.CHINESE)) {
             chosen.sortedWith(
                 compareByDescending<Text.Line> { it.boundingBox?.centerX() ?: 0 }
@@ -928,7 +934,7 @@ class MlKitOcrEngine : OcrEngine {
                     .thenBy { it.boundingBox?.left ?: 0 }
             )
         }
-        val joined = joinSmartText(ordered.map { it.text })
+        val joined = joinRecognizedLines(ordered)
         val conf = averageConfidence(ordered.mapNotNull { normalizeConfidence(it.confidence) })
         return joined to conf
     }
@@ -1005,26 +1011,11 @@ class MlKitOcrEngine : OcrEngine {
     private fun averageConfidence(values: List<Float>): Float? =
         if (values.isEmpty()) null else values.average().toFloat().coerceIn(0f, 1f)
 
-    private fun joinSmartText(parts: List<String>): String = buildString {
-        for (part in parts) {
-            for (raw in part.lineSequence()) {
-                val line = raw.trim()
-                if (line.isEmpty()) continue
-                if (isNotEmpty() && !isCjkChar(codePointBefore(length)) && !isCjkChar(line.codePointAt(0))) {
-                    append(' ')
-                }
-                append(line)
-            }
-        }
-    }
-
-    private fun isCjkChar(codePoint: Int): Boolean = when (UnicodeScript.of(codePoint)) {
-        UnicodeScript.HAN, UnicodeScript.HIRAGANA, UnicodeScript.KATAKANA, UnicodeScript.HANGUL -> true
-        else -> codePoint in 0x3001..0x303F || codePoint == 0x30FC || codePoint == 0xFF70 ||
-            codePoint in 0xFE10..0xFE19 || codePoint in 0xFE30..0xFE4F ||
-            codePoint in 0xFF01..0xFF0F || codePoint in 0xFF1A..0xFF20 ||
-            codePoint in 0xFF3B..0xFF40 || codePoint in 0xFF5B..0xFF65
-    }
+    private fun joinRecognizedLines(lines: List<Text.Line>, fallback: String = ""): String =
+        TextBlockMerger.joinReadingOrderText(
+            lines.map { it.text }.ifEmpty { listOf(fallback) },
+            lines.map { it.boundingBox?.let { box -> PixelBox.fromAndroidRect(box) } }
+        )
 
     // 提交任务与关闭识别器互斥，等待识别结果时不持有锁。
     @Synchronized

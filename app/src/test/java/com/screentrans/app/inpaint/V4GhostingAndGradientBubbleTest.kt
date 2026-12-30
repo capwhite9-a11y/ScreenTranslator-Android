@@ -278,6 +278,101 @@ class V4GhostingAndGradientBubbleTest {
     }
 
     @Test
+    fun crossPanelSolidBackgroundsRestoreEachLineInItsOwnColor() {
+        val white = 0xFFFAFAFA.toInt()
+        val blue = 0xFFBDD7F8.toInt()
+        val ink = 0xFF141418.toInt()
+        val image = blankImage(420, 280, white)
+        image.pixels.fill(blue, 140 * image.width)
+        val top = PixelBox(100, 100, 320, 128)
+        val bottom = PixelBox(110, 152, 310, 180)
+        drawAntiAliasedGlyphBar(image, top, ink) { white }
+        drawAntiAliasedGlyphBar(image, bottom, ink) { blue }
+
+        val region = makeRegion("tint", top.union(bottom), listOf(top, bottom), TextOrientation.HORIZONTAL, "好啊")
+        val item = render(image, region, debug = true)
+        assertEquals(RegionStatus.TYPESET_READY, item.region.status)
+        val patch = requireNotNull(item.patchArgb)
+        val box = requireNotNull(item.patchScreenBox)
+        assertEquals(0, requireNotNull(item.region.glyphMask).alphaAt(105, 147))
+        for (y in 0 until image.height) for (x in 0 until image.width) {
+            val expected = if (y < 140) white else blue
+            assertEquals(expected, compositePixel(image.getPixel(x, y), patch, box, x, y))
+        }
+    }
+
+    @Test
+    fun incompleteSecondLineLeavesEntireGroupUntouched() {
+        val white = 0xFFFAFAFA.toInt()
+        val ink = 0xFF141418.toInt()
+        val top = PixelBox(100, 100, 320, 128)
+        val bottom = PixelBox(110, 152, 310, 180)
+        val region = makeRegion("partial", top.union(bottom), listOf(top, bottom), TextOrientation.HORIZONTAL, "好啊")
+        for (textured in listOf(true, false)) {
+            val image = blankImage(420, 280, white)
+            drawAntiAliasedGlyphBar(image, top, ink) { white }
+            if (textured) {
+                for (y in 148 until image.height) for (x in 0 until image.width) {
+                    image.setPixel(x, y, if ((x + y) % 2 == 0) 0xFF999999.toInt() else 0xFFEEEEEE.toInt())
+                }
+                drawAntiAliasedGlyphBar(image, bottom, ink) { 0xFFEEEEEE.toInt() }
+            }
+            val item = render(image, region, debug = true)
+            assertFalse(item.region.status == RegionStatus.TYPESET_READY)
+            assertNull(item.patchArgb)
+            assertNull(item.patchScreenBox)
+            assertTrue(item.lines.isEmpty())
+            assertEquals("好啊", item.region.translatedText)
+        }
+    }
+
+    @Test
+    fun transparentGapInsidePatchCannotCountAsCoveredGlyphs() {
+        val mask = Mask2D(25, 50, 2, 3, byteArrayOf(-1, -1, 0, 0, -1, -1))
+        val patch = ArgbImage(2, 3, intArrayOf(-1, -1, 0, 0, 0, 0))
+        val result = InpaintPatchResult(mask.bounds, patch, -1)
+        assertFalse(result.coversGlyphs(mask))
+        patch.pixels.fill(-1, 4)
+        assertTrue(result.coversGlyphs(mask))
+    }
+
+    @Test
+    fun detachedRulesSurviveWhileConnectedOutlineIsErased() {
+        val white = 0xFFFAFAFA.toInt()
+        val ink = 0xFF141418.toInt()
+        val image = blankImage(420, 280, 0xFF2A2A2A.toInt())
+        fillRect(image, 40, 76, 380, 206, white)
+        val line = PixelBox(100, 120, 320, 148)
+        drawAntiAliasedGlyphBar(image, line, ink) { white }
+        val rules = listOf(93, 112).flatMap { y -> fillRect(image, 177, y, 223, y + 2, 0xFF333333.toInt()) }
+        val outline = fillRect(image, 103, 116, 108, 123, 0xFF888888.toInt())
+
+        val region = makeRegion("rule", line, listOf(line), TextOrientation.HORIZONTAL, "好啊")
+        val item = render(image, region, debug = true)
+        assertEquals(RegionStatus.TYPESET_READY, item.region.status)
+        val mask = requireNotNull(item.region.glyphMask)
+        val patch = requireNotNull(item.patchArgb)
+        val box = requireNotNull(item.patchScreenBox)
+        for ((x, y) in rules) {
+            assertEquals(0, mask.alphaAt(x, y))
+            assertEquals(image.getPixel(x, y), compositePixel(image.getPixel(x, y), patch, box, x, y))
+        }
+        for ((x, y) in outline) assertEquals(white, compositePixel(image.getPixel(x, y), patch, box, x, y))
+        assertEquals(white, compositePixel(ink, patch, box, 105, 130))
+    }
+
+    @Test
+    fun explicitBreaksDoNotMergeShortParagraphs() {
+        val mask = Mask2D(0, 0, 180, 110, ByteArray(180 * 110) { -1 })
+        for (input in listOf("确定\n吗", "不要去\r\n好", "A\n好", "我\n好", "谢谢\n好吧", "确定\n\n吗")) {
+            val layout = BubbleTypesetter.typeset(input, mask, -1, 1f, { s, size -> s.length * size }, ::lineHeight)
+            assertTrue(input, layout.fit)
+            assertEquals(input.lines(), layout.lines.map { it.text })
+            assertFalse(layout.hasTrailingOrphan)
+        }
+    }
+
+    @Test
     fun genuineComplexTexturedBackgroundRemainsProtected() {
         val w = 360
         val h = 280

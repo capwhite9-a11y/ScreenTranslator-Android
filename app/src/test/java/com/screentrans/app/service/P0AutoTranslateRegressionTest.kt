@@ -5,7 +5,7 @@ import com.screentrans.app.model.PixelBox
 import com.screentrans.app.ocr.FrameDiffEngine
 import com.screentrans.app.ocr.GrayscaleSample
 import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_CLEAN_CAPTURE_START
-import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_CLEAR_RENDERED
+import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_CLEAR_FRAME_CALLBACK
 import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_CLEAR_REQUESTED
 import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_COMMIT_REJECTED
 import com.screentrans.app.service.AutoTranslateCoordinator.Companion.EVT_FAST_CHANGE_DETECTED
@@ -474,7 +474,73 @@ class P0AutoTranslateRegressionTest {
     }
 
     @Test
-    fun clearRenderedLatencyUsesMonotonicClockAndTheTriggerVersion() = runTest {
+    fun firstProbeWithNoVisibleLayerRecordsNoClearLatency() = runTest {
+        val fixture = fixture()
+        val (_, coordinator, diagnostics) = fixture
+        assertTrue(fixture.fastProbe(8L))
+        coordinator.notifyClearRendered(coordinator.currentContentVersion(), 8L)
+        assertEquals(0, diagnostics.countOf(EVT_CLEAR_REQUESTED))
+        assertEquals(0, diagnostics.countOf(EVT_CLEAR_FRAME_CALLBACK))
+        val report = diagnostics.computeClearLatencyReport()
+        assertEquals(0, report.frameToClearCallback.sampleCount)
+        assertEquals(0, report.detectToClearCallback.sampleCount)
+        assertEquals(0, report.internalDetectToRequest.sampleCount)
+        assertEquals(0, report.requestToClearCallback.sampleCount)
+    }
+
+    @Test
+    fun clearCallbackRequiresExactTriggerAndCanOnlyBeConsumedOnce() = runTest {
+        val fixture = fixture()
+        val (host, coordinator, diagnostics) = fixture
+        coordinator.onManualTrigger()
+        host.page = PAGE_2
+        assertTrue(fixture.fastProbe(9L))
+        val version = coordinator.currentContentVersion()
+        val geometry = coordinator.currentGeometryVersion()
+        coordinator.notifyClearRendered(version - 1, 9L, geometry)
+        coordinator.notifyClearRendered(version, 8L, geometry)
+        coordinator.notifyClearRendered(version, 9L, geometry + 1)
+        assertEquals(0, diagnostics.countOf(EVT_CLEAR_FRAME_CALLBACK))
+        repeat(2) { coordinator.notifyClearRendered(version, 9L, geometry) }
+        assertEquals(1, diagnostics.countOf(EVT_CLEAR_FRAME_CALLBACK))
+        assertEquals(1, diagnostics.computeClearLatencyReport().frameToClearCallback.sampleCount)
+    }
+
+    @Test
+    fun invalidatedGeometryDropsOutstandingClearCallback() = runTest {
+        val fixture = fixture()
+        val (host, coordinator, diagnostics) = fixture
+        coordinator.onManualTrigger()
+        host.page = PAGE_2
+        assertTrue(fixture.fastProbe(9L))
+        val version = coordinator.currentContentVersion()
+        val geometry = coordinator.currentGeometryVersion()
+        coordinator.onEnvironmentChanged()
+        coordinator.notifyClearRendered(version, 9L, geometry)
+        assertEquals(0, diagnostics.countOf(EVT_CLEAR_FRAME_CALLBACK))
+        assertEquals(0, diagnostics.computeClearLatencyReport().frameToClearCallback.sampleCount)
+    }
+
+    @Test
+    fun clearReportRejectsHiddenStartsAndMismatchedFrameOrGeometry() {
+        val diagnostics = PipelineDiagnostics(logToLogcat = false)
+        fun event(kind: String, frame: Long, geom: Long, visible: Boolean) {
+            diagnostics.record(kind, contentVersion = 4L, frameId = frame, geometryVersion = geom,
+                overlayVisible = visible)
+        }
+        event(EVT_FRAME_FIRST_CHANGED, 1, 1, false)
+        event(EVT_CLEAR_FRAME_CALLBACK, 1, 1, false)
+        event(EVT_FRAME_FIRST_CHANGED, 2, 1, true)
+        event(EVT_CLEAR_FRAME_CALLBACK, 2, 2, false)
+        event(EVT_CLEAR_FRAME_CALLBACK, 3, 1, false)
+        event(EVT_CLEAR_FRAME_CALLBACK, 2, 1, true)
+        assertEquals(0, diagnostics.computeClearLatencyReport().frameToClearCallback.sampleCount)
+        event(EVT_CLEAR_FRAME_CALLBACK, 2, 1, false)
+        assertEquals(1, diagnostics.computeClearLatencyReport().frameToClearCallback.sampleCount)
+    }
+
+    @Test
+    fun clearCallbackUsesMonotonicClockAndTheTriggerVersion() = runTest {
         var nanos = 100_000_000L
         var wall = 500L
         val diagnostics = PipelineDiagnostics(logToLogcat = false, clockMs = { wall }, nanoClock = { nanos })
@@ -488,20 +554,20 @@ class P0AutoTranslateRegressionTest {
         wall -= 50L
         coordinator.notifyClearRendered(version, 24L)
 
-        val event = diagnostics.snapshot().single { it.kind == EVT_CLEAR_RENDERED }
+        val event = diagnostics.snapshot().single { it.kind == EVT_CLEAR_FRAME_CALLBACK }
         assertEquals(version, event.contentVersion)
         assertEquals(24L, event.frameId)
         assertFalse(event.overlayVisible)
-        val latency = diagnostics.computeStageLatencyMs(EVT_FAST_CHANGE_DETECTED, EVT_CLEAR_RENDERED)
+        val latency = diagnostics.computeStageLatencyMs(EVT_FAST_CHANGE_DETECTED, EVT_CLEAR_FRAME_CALLBACK)
         assertEquals(LatencyStatsMs(1, 16.0, 16.0), latency)
     }
 
     @Test
-    fun clearLatencyReport_separatesE2eFromInternalAndFormatsZeroSamplesExplicitly() = runTest {
+    fun clearLatencyReportNamesFrameCallbackAndFormatsZeroSamplesExplicitly() = runTest {
         var nanos = 200_000_000L
         val diagnostics = PipelineDiagnostics(logToLogcat = false, clockMs = { 1000L }, nanoClock = { nanos })
         val emptyReport = diagnostics.computeClearLatencyReport()
-        assertEquals(0, emptyReport.e2eFrameToInvisible.sampleCount)
+        assertEquals(0, emptyReport.frameToClearCallback.sampleCount)
         assertEquals(0, emptyReport.internalDetectToRequest.sampleCount)
         val emptySummary = emptyReport.formatSummary()
         assertTrue(emptySummary.contains("暂无样本"))
@@ -511,7 +577,7 @@ class P0AutoTranslateRegressionTest {
         val (host, coordinator) = fixture
         coordinator.onManualTrigger()
 
-        // 模拟底图首变时间早于主线程检测时间 5ms，清除提交再晚 16ms
+        // 模拟底图首变时间早于主线程检测时间 5ms，清层帧回调再晚 16ms
         val frameCapturedAt = nanos
         nanos += 5_000_000L
         host.page = PAGE_2
@@ -522,12 +588,13 @@ class P0AutoTranslateRegressionTest {
         coordinator.notifyClearRendered(version, 99L)
 
         val report = diagnostics.computeClearLatencyReport()
-        assertEquals(LatencyStatsMs(1, 21.0, 21.0), report.e2eFrameToInvisible)
-        assertEquals(LatencyStatsMs(1, 16.0, 16.0), report.internalDetectToClearCommit)
+        assertEquals(LatencyStatsMs(1, 21.0, 21.0), report.frameToClearCallback)
+        assertEquals(LatencyStatsMs(1, 16.0, 16.0), report.detectToClearCallback)
         assertEquals(LatencyStatsMs(1, 0.0, 0.0), report.internalDetectToRequest)
-        assertEquals(LatencyStatsMs(1, 16.0, 16.0), report.internalRequestToClear)
+        assertEquals(LatencyStatsMs(1, 16.0, 16.0), report.requestToClearCallback)
         val summary = report.formatSummary()
-        assertTrue(summary.contains("端到端"))
+        assertTrue(summary.contains("清层帧回调"))
+        assertTrue(summary.contains("需真机测量"))
         assertTrue(summary.contains("21.0/21.0 ms (n=1)"))
         assertTrue(summary.contains("内部计时"))
         assertTrue(summary.contains("16.0/16.0 ms (n=1)"))

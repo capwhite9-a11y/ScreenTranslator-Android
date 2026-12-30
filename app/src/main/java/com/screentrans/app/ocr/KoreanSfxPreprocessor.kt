@@ -3,7 +3,6 @@ package com.screentrans.app.ocr
 import com.screentrans.app.model.ArgbImage
 import com.screentrans.app.model.PixelBox
 import java.lang.Character.UnicodeScript
-import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -35,6 +34,7 @@ object KoreanSfxPreprocessor {
     private const val MAX_FOREGROUND_DENSITY = 0.72f
     private const val MAX_DESKEW_DEGREES = 35.0
     private const val MIN_APPLY_DESKEW_DEGREES = 4.0
+    private const val HUE_BINS = 36
 
     data class SfxCandidate(
         val box: PixelBox,
@@ -42,7 +42,8 @@ object KoreanSfxPreprocessor {
         val whiteHaloContactRatio: Float,
         val foregroundDensity: Float,
         val dominantHueDeg: Float,
-        val score: Float
+        val score: Float,
+        val additionalHues: List<Float> = emptyList()
     )
 
     data class SfxVariant(
@@ -121,6 +122,7 @@ object KoreanSfxPreprocessor {
         }
 
         val haloRadius = (10 / step).coerceIn(2, 4)
+        var anyHaloNeighbor = false
         for (gy in 0 until gh) {
             val y0 = (gy - haloRadius).coerceAtLeast(0)
             val y1 = (gy + haloRadius).coerceAtMost(gh - 1)
@@ -140,9 +142,13 @@ object KoreanSfxPreprocessor {
                         }
                     }
                 }
-                hasHaloNeighbor[idx] = found
+                if (found) {
+                    hasHaloNeighbor[idx] = true
+                    anyHaloNeighbor = true
+                }
             }
         }
+        if (!anyHaloNeighbor) return emptyList()
 
         // 仅对带白描边邻域的高饱和笔画做连通域聚类（桥接半径覆盖韩文字母/音节间窄缝）
         val visited = BooleanArray(total)
@@ -153,6 +159,7 @@ object KoreanSfxPreprocessor {
         val uiBottomPx = if (excludeUiMargins) (image.height * UI_BOTTOM_MARGIN_RATIO).toInt() else image.height
 
         val candidates = mutableListOf<SfxCandidate>()
+        val hueWeights = DoubleArray(HUE_BINS)
 
         for (startIdx in 0 until total) {
             if (!hasHaloNeighbor[startIdx] || visited[startIdx]) continue
@@ -167,8 +174,7 @@ object KoreanSfxPreprocessor {
             var maxGy = Int.MIN_VALUE
             var haloSupportedCount = 0
             var vividCount = 0
-            var sumCos = 0.0
-            var sumSin = 0.0
+            hueWeights.fill(0.0)
             var whiteTransitionCount = 0
 
             while (head < tail) {
@@ -184,10 +190,7 @@ object KoreanSfxPreprocessor {
                 if (hasHaloNeighbor[cur]) haloSupportedCount++
 
                 val px = image.getPixel((cx * step).coerceAtMost(image.width - 1), (cy * step).coerceAtMost(image.height - 1))
-                val hueRad = rgbToHueDeg(px) * PI / 180.0
-                val w = rgbChromaWeight(px)
-                sumCos += cos(hueRad) * w
-                sumSin += sin(hueRad) * w
+                recordHue(hueWeights, px)
 
                 if (cx > 0 && isWhiteHalo[cur - 1]) whiteTransitionCount++
                 if (cx + 1 < gw && isWhiteHalo[cur + 1]) whiteTransitionCount++
@@ -242,7 +245,7 @@ object KoreanSfxPreprocessor {
             // 校验白描边是否真实紧贴于笔画四周（区分「红字白描边」与「白底上孤立的实心色块」）
             if (whiteTransitionCount < maxOf(4, vividCount / 5)) continue
 
-            val domHue = ((atan2(sumSin, sumCos) * 180.0 / PI) + 360.0) % 360.0
+            val hues = foregroundHues(hueWeights)
             val score = vividCount * (0.4f + haloContactRatio) * (0.5f + edgeComplexity.coerceAtMost(2.5f))
 
             candidates.add(
@@ -251,8 +254,9 @@ object KoreanSfxPreprocessor {
                     vividPixelCount = vividCount * step * step,
                     whiteHaloContactRatio = haloContactRatio,
                     foregroundDensity = density,
-                    dominantHueDeg = domHue.toFloat(),
-                    score = score
+                    dominantHueDeg = hues.first(),
+                    score = score,
+                    additionalHues = hues.drop(1)
                 )
             )
         }
@@ -299,9 +303,16 @@ object KoreanSfxPreprocessor {
             resizeBilinear(cropped, targetW, targetH)
         }
 
-        val separated = separateChromaToDarkOnWhite(
+        val coreBoxInUpscaled = PixelBox(
+            left = ((b.left - cropBox.left) * scaleX).toInt().coerceIn(0, upscaled.width),
+            top = ((b.top - cropBox.top) * scaleY).toInt().coerceIn(0, upscaled.height),
+            right = ((b.right - cropBox.left) * scaleX).roundToInt().coerceIn(0, upscaled.width),
+            bottom = ((b.bottom - cropBox.top) * scaleY).roundToInt().coerceIn(0, upscaled.height)
+        ).takeUnless { it.isEmpty }
+        val separated = separateChroma(
             image = upscaled,
-            dominantHueDeg = candidate.dominantHueDeg
+            hues = listOf(candidate.dominantHueDeg) + candidate.additionalHues,
+            coreBox = coreBoxInUpscaled
         )
 
         val variants = mutableListOf(
@@ -363,10 +374,27 @@ object KoreanSfxPreprocessor {
         image: ArgbImage,
         dominantHueDeg: Float? = null
     ): ArgbImage {
-        val targetHue = dominantHueDeg ?: estimateDominantHueDeg(image)
+        val hues = if (dominantHueDeg != null) listOf(dominantHueDeg) else {
+            val weights = DoubleArray(HUE_BINS)
+            for (pixel in image.pixels) {
+                if (rgbChromaWeight(pixel) >= 60.0 / 255.0) recordHue(weights, pixel)
+            }
+            foregroundHues(weights)
+        }
+        return separateChroma(image, hues)
+    }
+
+    private fun separateChroma(
+        image: ArgbImage,
+        hues: List<Float>,
+        coreBox: PixelBox? = null
+    ): ArgbImage {
         val out = IntArray(image.pixels.size)
         val scores = FloatArray(image.pixels.size)
         var maxScore = 0f
+        var vividCount = 0
+        var retainedCount = 0
+        val w = image.width
 
         for (i in image.pixels.indices) {
             val argb = image.pixels[i]
@@ -378,18 +406,48 @@ object KoreanSfxPreprocessor {
             val chroma = (maxC - minC) / 255f
             val sat = if (maxC == 0) 0f else (maxC - minC).toFloat() / maxC.toFloat()
 
-            val hueDiff = circularHueDiffDeg(rgbToHueDeg(argb), targetHue)
-            // 主色相容差 ±38°（兼顾红橙/粉红过渡抗锯齿像素）
+            val hue = rgbToHueDeg(argb)
+            var hueDiff = 180f
+            for (index in hues.indices) hueDiff = minOf(hueDiff, circularHueDiffDeg(hue, hues[index]))
+            // 离最近的前景色相超过 22° 时衰减，48° 以外忽略。
             val hueFactor = when {
                 hueDiff <= 22f -> 1f
                 hueDiff <= 48f -> 1f - (hueDiff - 22f) / 26f
                 else -> 0f
             }
             val score = (chroma * 0.65f + sat * 0.35f) * hueFactor
+            val inCore = if (coreBox == null) {
+                true
+            } else {
+                val x = i % w
+                val y = i / w
+                x in coreBox.left until coreBox.right && y in coreBox.top until coreBox.bottom
+            }
+            if (inCore && maxC >= 80 && maxC - minC >= 75 && sat >= 0.42f) {
+                vividCount++
+                if (score >= 0.30f) retainedCount++
+            }
             scores[i] = score
             if (score > maxScore) maxScore = score
         }
 
+        // 仅在候选核心区内采样色相与放大图严重偏离时，恢复核心区高饱和像素（防止外圈彩色背景误触发兜底将背景全涂黑）。
+        if (vividCount > 0 && retainedCount * 10 < vividCount) {
+            for (i in scores.indices) {
+                if (coreBox != null) {
+                    val x = i % w
+                    val y = i / w
+                    if (x !in coreBox.left until coreBox.right || y !in coreBox.top until coreBox.bottom) continue
+                }
+                val pixel = image.pixels[i]
+                val peak = maxOf((pixel ushr 16) and 255, (pixel ushr 8) and 255, pixel and 255)
+                val chroma = rgbChromaWeight(pixel).toFloat()
+                if (peak >= 80 && chroma >= 75f / 255f && chroma * 255f >= peak * 0.42f) {
+                    scores[i] = chroma
+                    maxScore = maxOf(maxScore, chroma)
+                }
+            }
+        }
         val effectiveMax = maxScore.coerceAtLeast(0.45f)
         val lowCut = (effectiveMax * 0.30f).coerceAtLeast(0.16f)
         val highCut = (effectiveMax * 0.68f).coerceAtLeast(lowCut + 0.14f)
@@ -600,26 +658,22 @@ object KoreanSfxPreprocessor {
         return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
     }
 
-    private fun estimateDominantHueDeg(image: ArgbImage): Float {
-        var sumCos = 0.0
-        var sumSin = 0.0
-        var count = 0
-        for (argb in image.pixels) {
-            val r = (argb ushr 16) and 0xFF
-            val g = (argb ushr 8) and 0xFF
-            val b = argb and 0xFF
-            val maxC = maxOf(r, g, b)
-            val minC = minOf(r, g, b)
-            if (maxC >= 70 && maxC - minC >= 60) {
-                val hueRad = rgbToHueDeg(argb) * PI / 180.0
-                val wt = rgbChromaWeight(argb)
-                sumCos += cos(hueRad) * wt
-                sumSin += sin(hueRad) * wt
-                count++
-            }
+    private fun recordHue(weights: DoubleArray, pixel: Int) {
+        val bin = (rgbToHueDeg(pixel) * HUE_BINS / 360f).roundToInt() % HUE_BINS
+        weights[bin] += rgbChromaWeight(pixel)
+    }
+
+    // 从白描边关联的笔画中取实测峰值，避免红蓝等双色的平均色相落在两个峰之间。
+    private fun foregroundHues(weights: DoubleArray): List<Float> {
+        val strongest = weights.maxOrNull() ?: 0.0
+        if (strongest == 0.0) return listOf(0f)
+        val result = mutableListOf<Float>()
+        for (bin in weights.indices.sortedByDescending { weights[it] }) {
+            if (weights[bin] < strongest * 0.12 || result.size == 3) break
+            val hue = bin * 360f / HUE_BINS
+            if (result.none { circularHueDiffDeg(it, hue) <= 30f }) result.add(hue)
         }
-        if (count == 0) return 0f
-        return (((atan2(sumSin, sumCos) * 180.0 / PI) + 360.0) % 360.0).toFloat()
+        return result
     }
 
     internal fun rgbToHueDeg(argb: Int): Float {

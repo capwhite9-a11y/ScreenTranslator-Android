@@ -315,7 +315,9 @@ data class TextRegion(
     val estimatedTextColor: Int = 0xFF181818.toInt(),
     val status: RegionStatus = RegionStatus.FALLBACK_UNRELIABLE_BUBBLE,
     val fallbackReason: String? = null,
-    val diagnostics: RegionDiagnostics? = null
+    val diagnostics: RegionDiagnostics? = null,
+    /** 产生本区域译文的引擎，使用路由后的实际 ID，不能从界面文字推断。 */
+    val translationEngineId: String? = null
 )
 
 /**

@@ -236,7 +236,7 @@ class OnlineApiVerificationTest {
         reply = Reply(200, openAiReply(listOf("你好，世界！")))
 
         assertEquals("你好，世界！", online.testConnection(config().copy(enabled = false)).getOrThrow())
-        assertEquals(listOf("Hello, world!"), openAiInput(requests.single().body))
+        assertEquals(listOf(TranslationItem("item_0", "Hello, world!")), openAiInputItems(requests.single().body))
     }
 
     @Test
@@ -994,7 +994,7 @@ class OnlineApiVerificationTest {
         val sent = requests.single()
         assertEquals("POST", sent.method)
         assertEquals("/v1/chat/completions", sent.path)
-        assertEquals(listOf("The library opens at nine."), openAiInput(sent.body))
+        assertEquals(listOf(TranslationItem("item_0", "The library opens at nine.")), openAiInputItems(sent.body))
     }
 
     @Test

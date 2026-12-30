@@ -377,6 +377,15 @@ class MainActivity : AppCompatActivity() {
                 val labels = downloaded.sorted().joinToString("、") { MlKitOfflineTranslator.labelForCode(it) }
                 binding.offlineModelStatusText.text = getString(R.string.offline_models_ready, labels)
             }
+            if (!downloadingOffline) {
+                val targetReady = session.targetLang.code in downloaded
+                val sourceReady = session.sourceLang == LangCode.AUTO || session.sourceLang.code in downloaded
+                if (targetReady && sourceReady) {
+                    binding.downloadOfflineButton.text = "校验 / 管理当前离线包"
+                } else {
+                    binding.downloadOfflineButton.setText(R.string.download_offline_button)
+                }
+            }
         }
     }
 

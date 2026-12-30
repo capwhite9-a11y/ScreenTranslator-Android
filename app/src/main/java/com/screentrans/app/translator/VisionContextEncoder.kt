@@ -19,7 +19,7 @@ data class VisionCropPlan(
  * 隐私优先的视觉辅助上下文编码器。
  *
  * - 几何计算 [computeCropAndScale] 为纯 Kotlin，零 Android 依赖，供 JVM 单测直接验证；
- * - [encodeReadingAreaToDataUrl] 严格按 `effectiveReadingBoundsInFrame` 物理裁剪图像，
+ * - [encodeReadingAreaToDataUrl] 严格按 `visionReadingBoundsInFrame` 物理裁剪图像，
  *   将系统状态栏、导航栏与浏览器地址栏在离开设备前直接截掉，并等比缩放至最长边不超过 [maxLongSide]；
  * - 绝不记录 Base64 内容或像素信息，并在 `finally` 中安全回收中间创建的 Bitmap。
  */
@@ -37,14 +37,8 @@ object VisionContextEncoder {
             return VisionCropPlan(PixelBox(0, 0, 0, 0), 0, 0)
         }
         val frameBox = PixelBox(0, 0, frameWidth, frameHeight)
-        val cropBox = if (readingBounds == null) {
-            frameBox
-        } else {
-            // 严格裁剪到阅读区与帧边界的交集；若交集为空则拒绝输出，避免泄露安全区外画面。
-            readingBounds.intersect(frameBox)
-                ?: return VisionCropPlan(PixelBox(0, 0, 0, 0), 0, 0)
-        }
-        if (cropBox.isEmpty) {
+        val cropBox = readingBounds?.intersect(frameBox)
+        if (cropBox == null) {
             return VisionCropPlan(PixelBox(0, 0, 0, 0), 0, 0)
         }
 

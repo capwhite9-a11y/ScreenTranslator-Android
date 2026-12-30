@@ -14,7 +14,17 @@ data class InpaintPatchResult(
     val patchBoundsInFrame: PixelBox,
     val patchImage: ArgbImage,
     val restoredBgColor: Int
-)
+) {
+    // 字形提取阶段已对每一行检查过笔画。提交前再确认所有实心字形像素均有不透明补丁。
+    internal fun coversGlyphs(mask: Mask2D): Boolean {
+        if (patchBoundsInFrame != mask.bounds || patchImage.width != mask.width || patchImage.height != mask.height) {
+            return false
+        }
+        return mask.alpha.indices.all { i ->
+            (mask.alpha[i].toInt() and 0xFF) < 128 || argbAlpha(patchImage.pixels[i]) == 255
+        }
+    }
+}
 
 /**
  * 仅针对字形遮罩紧凑 ROI 生成透明底背景恢复补丁：
@@ -34,6 +44,7 @@ object LocalBackgroundInpainter {
         if (bubble.kind == BackgroundKind.COMPLEX_OR_UNSAFE) return null
         val erodedMask = bubble.erodedMask ?: return null
         if (glyphMask.width <= 0 || glyphMask.height <= 0) return null
+        if (bubble.crossPanelGrouped) return inpaintPanels(image, bubble, glyphMask)
 
         val imageBounds = PixelBox(0, 0, image.width, image.height)
         val safeErodedBounds = erodedMask.bounds.intersect(imageBounds) ?: return null
@@ -60,6 +71,39 @@ object LocalBackgroundInpainter {
         bubble: BubbleAnalysis,
         glyphMask: Mask2D
     ): ArgbImage? = inpaint(image, bubble, glyphMask)?.patchImage
+
+    // 跨分镜时各块即使都是纯色，也不能共用一个中位数。只在各自安全区内取样和修复。
+    private fun inpaintPanels(
+        image: ArgbImage,
+        bubble: BubbleAnalysis,
+        glyphMask: Mask2D
+    ): InpaintPatchResult? {
+        val bounds = glyphMask.bounds
+        val pixels = IntArray(glyphMask.alpha.size)
+        for (panel in bubble.panels) {
+            val safe = panel.erodedMask ?: return null
+            val box = safe.bounds.intersect(bounds) ?: return null
+            val alpha = ByteArray(box.width * box.height)
+            for (y in box.top until box.bottom) for (x in box.left until box.right) {
+                if (safe.isInside(x, y)) {
+                    alpha[(y - box.top) * box.width + x - box.left] = glyphMask.alphaAt(x, y).toByte()
+                }
+            }
+            val mask = Mask2D(box.left, box.top, box.width, box.height, alpha)
+            val patch = inpaint(image, panel, mask)?.patchImage ?: return null
+            for (y in box.top until box.bottom) for (x in box.left until box.right) {
+                val color = patch.getPixel(x - box.left, y - box.top)
+                if (argbAlpha(color) == 0) continue
+                val index = (y - bounds.top) * bounds.width + x - bounds.left
+                val existing = pixels[index]
+                if (existing != 0 && maxChannelDiff(existing, color) > 4) return null
+                if (existing == 0 || argbAlpha(color) >= argbAlpha(existing)) {
+                    pixels[index] = color
+                }
+            }
+        }
+        return InpaintPatchResult(bounds, ArgbImage(bounds.width, bounds.height, pixels), bubble.bgColor)
+    }
 
     // Exclude a configurable moat (default 3px) around glyphMask to block AA halos and JPEG ringing.
     private fun samplingExclusion(mask: Mask2D, moatRadius: Int = 3): Mask2D {

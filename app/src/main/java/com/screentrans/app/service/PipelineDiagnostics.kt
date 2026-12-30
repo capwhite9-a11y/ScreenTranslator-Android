@@ -40,20 +40,20 @@ data class LatencyStatsMs(
 }
 
 /**
- * 端到端清层耗时与内部阶段耗时分离报告。
+ * 仅测量应用内时序。下一帧回调不代表合成器已将清除结果显示到屏幕。
  */
 data class ClearLatencyReport(
-    val e2eFrameToInvisible: LatencyStatsMs,
+    val frameToClearCallback: LatencyStatsMs,
     val internalDetectToRequest: LatencyStatsMs,
-    val internalRequestToClear: LatencyStatsMs,
-    val internalDetectToClearCommit: LatencyStatsMs
+    val requestToClearCallback: LatencyStatsMs,
+    val detectToClearCallback: LatencyStatsMs
 ) {
     fun formatSummary(): String {
-        val e2e = e2eFrameToInvisible.format("端到端（底图首变→旧层不可见）")
+        val frame = frameToClearCallback.format("首个变化帧→清层帧回调")
         val detect = internalDetectToRequest.format("检测→请求")
-        val request = internalRequestToClear.format("请求→清除提交")
-        val internalTotal = internalDetectToClearCommit.format("检测→清除提交")
-        return "清层耗时（中位/最大）：$e2e\n内部计时：$detect · $request · $internalTotal"
+        val request = requestToClearCallback.format("请求→帧回调")
+        val internalTotal = detectToClearCallback.format("检测→帧回调")
+        return "清层耗时（中位/最大）：$frame\n内部计时：$detect · $request · $internalTotal\n屏幕实际消失时间需真机测量"
     }
 }
 
@@ -113,47 +113,46 @@ class PipelineDiagnostics(
 
     @Synchronized
     fun computeStageLatencyMs(startKind: String, endKind: String): LatencyStatsMs =
-        computeStageLatencyInternal(startKind, endKind, requireEndOverlayHidden = false)
+        computeStageLatencyInternal(startKind, endKind)
 
     @Synchronized
     fun computeClearLatencyReport(): ClearLatencyReport = ClearLatencyReport(
-        e2eFrameToInvisible = computeStageLatencyInternal(
+        frameToClearCallback = computeStageLatencyInternal(
             startKind = AutoTranslateCoordinator.EVT_FRAME_FIRST_CHANGED,
-            endKind = AutoTranslateCoordinator.EVT_CLEAR_RENDERED,
-            requireEndOverlayHidden = true
+            endKind = AutoTranslateCoordinator.EVT_CLEAR_FRAME_CALLBACK
         ),
         internalDetectToRequest = computeStageLatencyInternal(
             startKind = AutoTranslateCoordinator.EVT_FAST_CHANGE_DETECTED,
-            endKind = AutoTranslateCoordinator.EVT_CLEAR_REQUESTED,
-            requireEndOverlayHidden = false
+            endKind = AutoTranslateCoordinator.EVT_CLEAR_REQUESTED
         ),
-        internalRequestToClear = computeStageLatencyInternal(
+        requestToClearCallback = computeStageLatencyInternal(
             startKind = AutoTranslateCoordinator.EVT_CLEAR_REQUESTED,
-            endKind = AutoTranslateCoordinator.EVT_CLEAR_RENDERED,
-            requireEndOverlayHidden = true
+            endKind = AutoTranslateCoordinator.EVT_CLEAR_FRAME_CALLBACK
         ),
-        internalDetectToClearCommit = computeStageLatencyInternal(
+        detectToClearCallback = computeStageLatencyInternal(
             startKind = AutoTranslateCoordinator.EVT_FAST_CHANGE_DETECTED,
-            endKind = AutoTranslateCoordinator.EVT_CLEAR_RENDERED,
-            requireEndOverlayHidden = true
+            endKind = AutoTranslateCoordinator.EVT_CLEAR_FRAME_CALLBACK
         )
     )
 
     private fun computeStageLatencyInternal(
         startKind: String,
-        endKind: String,
-        requireEndOverlayHidden: Boolean
+        endKind: String
     ): LatencyStatsMs {
-        val startsByVersion = HashMap<Long, Long>()
+        val clearCallback = endKind == AutoTranslateCoordinator.EVT_CLEAR_FRAME_CALLBACK
+        val requireVisibleStart = clearCallback || endKind == AutoTranslateCoordinator.EVT_CLEAR_REQUESTED
+        val startsByVersion = HashMap<Triple<Long, Long, Long>, Long>()
         val samples = mutableListOf<Double>()
         for (event in buffer) {
+            if (event.kind != startKind && event.kind != endKind) continue
+            val key = Triple(event.contentVersion, event.geometryVersion, event.frameId)
             when (event.kind) {
-                startKind -> if (event.monotonicNanos > 0L) {
-                    startsByVersion.putIfAbsent(event.contentVersion, event.monotonicNanos)
+                startKind -> if (event.monotonicNanos > 0L && (!requireVisibleStart || event.overlayVisible)) {
+                    startsByVersion.putIfAbsent(key, event.monotonicNanos)
                 }
                 endKind -> {
-                    if (requireEndOverlayHidden && event.overlayVisible) continue
-                    val startNs = startsByVersion.remove(event.contentVersion)
+                    if (clearCallback && event.overlayVisible) continue
+                    val startNs = startsByVersion.remove(key)
                     if (startNs != null && event.monotonicNanos >= startNs) {
                         samples.add((event.monotonicNanos - startNs) / 1_000_000.0)
                     }

@@ -38,7 +38,8 @@ data class BubbleTypesetResult(
     val lines: List<FrameTypesetLine>,
     val reason: String,
     val perLineAvailableWidthsPx: List<Int> = emptyList(),
-    val minFontSizePx: Float = 0f
+    val minFontSizePx: Float = 0f,
+    val hasTrailingOrphan: Boolean = false
 )
 
 /**
@@ -220,19 +221,19 @@ object BubbleTypesetter {
                 var low = minFontPx
                 var high = maxFontPx
                 val largest = tryFit(units, high, spacing)
-                if (largest != null && !largest.hasOrphan()) return largest
+                if (largest != null && !largest.hasTrailingOrphan) return largest
                 if (orphanFit == null) orphanFit = largest ?: floorFit
                 repeat(7) {
                     val mid = (low + high) / 2f
                     val fit = tryFit(units, mid, spacing)
-                    if (fit != null && (!fit.hasOrphan() || best.hasOrphan())) {
+                    if (fit != null && (!fit.hasTrailingOrphan || best.hasTrailingOrphan)) {
                         best = fit
                         low = mid
                     } else {
                         high = mid
                     }
                 }
-                if (!best.hasOrphan()) return best
+                if (!best.hasTrailingOrphan) return best
                 if (best.fontSizePx > orphanFit.fontSizePx) orphanFit = best
             }
             return orphanFit
@@ -284,8 +285,6 @@ object BubbleTypesetter {
         }
         return out
     }
-
-    private fun BubbleTypesetResult.hasOrphan() = lines.size > 1 && isOrphan(lines.last().text)
 
     internal fun wrapIntoWidths(
         text: String,
@@ -390,7 +389,10 @@ object BubbleTypesetter {
 
                 // 防孤字合并（DeepTranslate 启发）：若末行仅含 <= 2 个汉字，
                 // 且并入上一行后不超过 1.08 倍可用宽度并严格处于安全气泡轮廓内（rawWidth - 2px），则合并消除孤字行。
-                val mergedOrphan = tryMergeTrailingOrphan(wrapped, spans, ::measure, scaleX)
+                // 显式换行开始新段。只有末段自身自动折行时，才可尝试合并末行。
+                val mergedOrphan = if (wrap.lastParagraphRows > 1) {
+                    tryMergeTrailingOrphan(wrapped, spans, ::measure, scaleX)
+                } else null
                 if (mergedOrphan != null) {
                     wrapped = mergedOrphan
                     usedLines = wrapped.size
@@ -432,7 +434,8 @@ object BubbleTypesetter {
                     fillVar += d * d
                 }
                 val balancePenalty = fillVar / usedLines
-                val orphan = usedLines > 1 && isOrphan(wrapped.last())
+                val lastParagraphRows = wrap.lastParagraphRows - (wrap.lines.size - usedLines)
+                val orphan = lastParagraphRows > 1 && isOrphan(wrapped.last())
                 if (!orphan && wrap.wordSplits == 0) firstBalanced = minOf(firstBalanced, targetLines)
                 val score = centerPenalty * 2.0 + balancePenalty * 2.0 + (1 - meanFill) * 0.35 +
                     usedLines * 0.10 + wrap.wordSplits * WORD_SPLIT_PENALTY +
@@ -452,6 +455,7 @@ object BubbleTypesetter {
                         spacingFactor = spacingFactor,
                         scaleX = scaleX,
                         textColor = textColor,
+                        hasTrailingOrphan = orphan,
                         minFontSizePx = maxOf(MIN_READABLE_DP * density, MIN_READABLE_DP)
                     )
                 }
@@ -475,6 +479,7 @@ object BubbleTypesetter {
         spacingFactor: Float,
         scaleX: Float,
         textColor: Int,
+        hasTrailingOrphan: Boolean,
         minFontSizePx: Float
     ): BubbleTypesetResult {
         val outLines = ArrayList<FrameTypesetLine>(linesText.size)
@@ -530,6 +535,7 @@ object BubbleTypesetter {
             lines = outLines,
             reason = "ok",
             perLineAvailableWidthsPx = availList,
+            hasTrailingOrphan = hasTrailingOrphan,
             minFontSizePx = minFontSizePx
         )
     }
@@ -816,7 +822,12 @@ object BubbleTypesetter {
             }
         }
 
-    private data class WrapResult(val lines: List<String>, val cost: Double, val wordSplits: Int = 0)
+    private data class WrapResult(
+        val lines: List<String>,
+        val cost: Double,
+        val wordSplits: Int = 0,
+        val lastParagraphRows: Int = 0
+    )
     private data class WrapPosition(val paragraph: Int, val offset: Int, val row: Int)
 
     private fun wrapParagraphsIntoWidths(
@@ -862,13 +873,18 @@ object BubbleTypesetter {
                 } ?: continue
 
                 val split = next < units.size && units[next].splitBefore
-                val orphan = row > 0 && tail.lines.isEmpty() && isOrphan(text)
+                val orphan = offset > 0 && tail.lines.isEmpty() && isOrphan(text)
                 val unused = 1.0 - (measured / limit.coerceAtLeast(1f)).coerceIn(0f, 1f)
                 val cost = tail.cost + unused * unused + 0.2 +
                     (if (split) WORD_SPLIT_PENALTY else 0.0) +
                     (if (orphan) ORPHAN_PENALTY else 0.0)
                 if (best == null || cost < best.cost) {
-                    best = WrapResult(listOf(text) + tail.lines, cost, tail.wordSplits + if (split) 1 else 0)
+                    best = WrapResult(
+                        listOf(text) + tail.lines,
+                        cost,
+                        tail.wordSplits + if (split) 1 else 0,
+                        tail.lastParagraphRows + if (paragraphIndex == paragraphs.lastIndex) 1 else 0
+                    )
                 }
             }
             memo[position] = best

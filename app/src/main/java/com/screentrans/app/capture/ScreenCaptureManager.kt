@@ -123,6 +123,8 @@ class ScreenCaptureManager(
     private var readerGeometry: Geometry? = null
     private var reportedContent: Pair<Geometry, Size>? = null
     private var latestImage: Image? = null
+    private var latestImageSeq = 0L
+    private var lastCleanConsumedSeq = 0L
     private var pending: PendingCapture? = null
     private var pendingTimeout: Runnable? = null
 
@@ -163,7 +165,16 @@ class ScreenCaptureManager(
     }
 
     fun setCleanCapturePaused(paused: Boolean) {
-        cleanCapturePaused.set(paused)
+        val wasPaused = cleanCapturePaused.getAndSet(paused)
+        if (wasPaused && !paused) {
+            handler.post {
+                if (!released.get() && !cleanCapturePaused.get() &&
+                    latestImage != null && latestImageSeq > lastCleanConsumedSeq
+                ) {
+                    dispatchFastSample(ignoreThrottle = true)
+                }
+            }
+        }
     }
 
     fun warmUpReader() {
@@ -317,15 +328,16 @@ class ScreenCaptureManager(
         val image = source.acquireLatestImage() ?: return false
         clearLatest()
         latestImage = image
+        latestImageSeq++
         return true
     }
 
-    private fun dispatchFastSample() {
+    private fun dispatchFastSample(ignoreThrottle: Boolean = false) {
         val subscription = fastSubscription ?: return
         if (cleanCapturePaused.get()) return
         val capturedNanos = System.nanoTime()
         val last = subscription.lastSampleNanos
-        if (last != null && capturedNanos - last < subscription.intervalNanos) return
+        if (!ignoreThrottle && last != null && capturedNanos - last < subscription.intervalNanos) return
         val image = latestImage ?: return
         val geometry = readerGeometry ?: return
         val plane = image.planes.firstOrNull() ?: return
@@ -351,6 +363,9 @@ class ScreenCaptureManager(
         val frame = if (current != null && current.continuation.isActive && !released.get()) {
             latestImage?.let { image ->
                 val bitmap = copyPixels(image)
+                if (current.waitForFreshFrame) {
+                    lastCleanConsumedSeq = latestImageSeq
+                }
                 try {
                     buildCapturedFrame(bitmap, current)
                 } catch (error: RuntimeException) {

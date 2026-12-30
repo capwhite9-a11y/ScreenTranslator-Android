@@ -162,12 +162,10 @@ object TextBlockMerger {
             val sanitizedParts = orderedParts.map { part ->
                 sanitizeTrailingDecorativeMisread(part, image)
             }
-            val rawOcrText = orderedParts
-                .sortedBy { it.inputOrder }
-                .map { it.rawText.trim() }
-                .filter { it.isNotEmpty() }
-                .joinToString("\n")
-            val mergedSourceText = joinReadingOrderText(sanitizedParts.map { it.text })
+            val rawOcrText = originalRecognizerText(orderedParts)
+            val mergedSourceText = joinReadingOrderText(
+                sanitizedParts.map { it.text }, orderedParts.flatMap { it.lineBoxes }
+            )
             val sanitizedColumnTexts = if (group.columnTextsInOrder.size == sanitizedParts.size) {
                 sanitizedParts.map { it.text.trim() }.filter { it.isNotEmpty() }
             } else {
@@ -426,16 +424,7 @@ object TextBlockMerger {
         lineCount: Int,
         orientation: TextOrientation
     ): MergedTextGroup {
-        val text = buildString {
-            for (item in parts) {
-                for (raw in item.text.lineSequence()) {
-                    val line = raw.trim()
-                    if (line.isEmpty()) continue
-                    if (isNotEmpty() && !isCjk(codePointBefore(length)) && !isCjk(line.codePointAt(0))) append(' ')
-                    append(line)
-                }
-            }
-        }
+        val text = joinReadingOrderText(parts.map { it.text }, parts.map { it.box })
         return MergedTextGroup(parts.first().id, text, bounds, lineCount, orientation, parts.map { it.id })
     }
 
@@ -465,6 +454,9 @@ object TextBlockMerger {
 
     private fun verticalGap(a: PixelBox, b: PixelBox): Int = (-verticalOverlap(a, b)).coerceAtLeast(0)
 
+    // 同一识别行拆出的列共享该对象。相同文字的不同输入行仍各自保留。
+    private class SplitLine(val text: String, val columnCount: Int)
+
     private data class StructuredUnit(
         val inputOrder: Int,
         val id: Int,
@@ -474,8 +466,23 @@ object TextBlockMerger {
         val lineCount: Int,
         val lineBoxes: List<PixelBox>,
         val confidence: Float?,
-        val elements: List<OcrElementInfo> = emptyList()
+        val elements: List<OcrElementInfo> = emptyList(),
+        val splitLine: SplitLine? = null
     )
+
+    private fun originalRecognizerText(parts: List<StructuredUnit>): String {
+        val splitCounts = parts.mapNotNull { it.splitLine }.groupingBy { it }.eachCount()
+        val emitted = mutableSetOf<SplitLine>()
+        return parts.sortedBy { it.inputOrder }.mapNotNull { part ->
+            val line = part.splitLine
+            when {
+                // 不同气泡各自保留本组的片段，避免另一气泡的文字出现在原文里。
+                line == null || splitCounts[line] != line.columnCount -> part.rawText
+                emitted.add(line) -> line.text
+                else -> null
+            }
+        }.joinToString("\n")
+    }
 
     private data class StructuredGroup(
         val firstId: Int,
@@ -633,14 +640,31 @@ object TextBlockMerger {
         if (clusters.size < 2) return null
 
         val clusterBoxes = clusters.map { c -> c.map { it.box }.reduce { acc, b -> acc.union(b) } }
-        val verticalClusters = clusterBoxes.count { hasVerticalAspect(it.width, it.height) }
-        val hasStackedVertical = clusters.any { it.size >= 2 && hasVerticalAspect(it.map { e -> e.box }.reduce(PixelBox::union).width, it.map { e -> e.box }.reduce(PixelBox::union).height) }
-        if (verticalClusters < 2 && !(hasStackedVertical && verticalClusters >= 1)) return null
+        // 单字字框也可能偏窄。沿同一基线的单字缺乏分列证据，保留识别器的原始行序。
+        val verticalClusters = clusterBoxes.indices.filter { i ->
+            hasVerticalAspect(clusterBoxes[i].width, clusterBoxes[i].height)
+        }
+        val hasStackedVertical = verticalClusters.any { i ->
+            val col = clusters[i]
+            col.maxOf { it.box.centerY } - col.minOf { it.box.centerY } >= 0.4 * clusterBoxes[i].height
+        }
+        if (!hasStackedVertical) {
+            if (verticalClusters.size < 2) return null
+            val multiCharColumns = verticalClusters.count { i ->
+                clusters[i].any { it.text.codePointCount(0, it.text.length) >= 2 }
+            }
+            val centerSpread = clusterBoxes.maxOf { it.centerY } - clusterBoxes.minOf { it.centerY }
+            val sameBaseline = centerSpread <= 0.30 * clippedLineBox.height ||
+                clusterBoxes.maxOf { it.bottom } - clusterBoxes.minOf { it.bottom } <= 0.20 * clippedLineBox.height
+            if (multiCharColumns == 0 || (sameBaseline && multiCharColumns < 2 &&
+                    clippedLineBox.width >= clippedLineBox.height)) return null
+        }
         // 避免误拆普通横排短词行（横排词行通常整体宽远大于高且各词高度与行高一致、不呈多列竖排）
         val maxClusterHeight = clusterBoxes.maxOf { it.height }
         val maxClusterWidth = clusterBoxes.maxOf { it.width }
         if (clippedLineBox.width > clippedLineBox.height * 2.6 && maxClusterHeight < maxClusterWidth * 1.4) return null
 
+        val splitLine = SplitLine(line.text.trim(), clusters.size)
         return clusters.map { cluster ->
             val ordered = cluster.sortedWith(compareBy<com.screentrans.app.model.OcrElementInfo> { it.box.top }.thenBy { it.box.left })
             val unionBox = ordered.map { it.box }.reduce { acc, b -> acc.union(b) }
@@ -654,7 +678,8 @@ object TextBlockMerger {
                 polygon = boxToPolygon(unionBox),
                 lineCount = 1,
                 lineBoxes = listOf(unionBox),
-                confidence = conf
+                confidence = conf,
+                splitLine = splitLine
             )
         }
     }
@@ -1281,14 +1306,25 @@ object TextBlockMerger {
 
             val gap = horizontalGap(adjacent, next)
             val glyphWidth = averageWidth(adjacent, next)
-            val maxGap = minOf(maxOf(1.35 * glyphWidth, 0.03 * screenWidth), 1.55 * glyphWidth)
-            if (gap > maxGap) return null
+            val baseMaxGap = minOf(maxOf(1.35 * glyphWidth, 0.03 * screenWidth), 1.55 * glyphWidth)
+            val wideGapAllowed = gap > baseMaxGap &&
+                image != null &&
+                gap <= 2.35 * glyphWidth &&
+                verticalOverlap(adjacent, next) >= 0.45 * minOf(adjacent.height, next.height) &&
+                !hasVerticalBarrier(image, adjacent, next) &&
+                hasUniformSameBubbleGap(image, adjacent, next)
+            if (gap > baseMaxGap && !wideGapAllowed) return null
 
             val meanColumnWidth = (totalColumnWidth + next.width) / (columns.size + 1)
-            if (box.union(next).width > minOf(0.42 * screenWidth, 13.0 * meanColumnWidth)) return null
+            val maxGroupWidth = if (wideGapAllowed) {
+                minOf(0.50 * screenWidth, 16.0 * meanColumnWidth)
+            } else {
+                minOf(0.42 * screenWidth, 13.0 * meanColumnWidth)
+            }
+            if (box.union(next).width > maxGroupWidth) return null
 
             // 像素级气泡边框防串译：两列中间缝隙存在贯穿轮廓线则拒绝跨泡合并。
-            if (image != null && hasVerticalBarrier(image, adjacent, next)) return null
+            if (image != null && !wideGapAllowed && hasVerticalBarrier(image, adjacent, next)) return null
 
             val offset = minOf(abs(adjacent.top - next.top), abs(adjacent.centerY - next.centerY))
             return (gap + 0.5 * offset) / glyphWidth
@@ -1335,16 +1371,20 @@ object TextBlockMerger {
         }
         if (cjkCols.isEmpty()) return columns
         val medianCjkHeight = cjkCols.map { it.box.height }.sorted()[cjkCols.size / 2]
-        return columns.filter { col ->
+        return columns.filterIndexed { index, col ->
+            if (index != 0 && index != columns.lastIndex) return@filterIndexed true
             val text = joinReadingOrderText(col.parts.map { it.rawText }).trim()
-            if (text.length != 1) return@filter true
+            if (text.length != 1) return@filterIndexed true
             val ch = text[0]
             val isStrayAsciiOrQuote = ch in 'A'..'Z' || ch in 'a'..'z' || ch in "'\"`|"
-            if (!isStrayAsciiOrQuote) return@filter true
+            if (!isStrayAsciiOrQuote) return@filterIndexed true
             val avgConf = averageConfidence(col.parts.mapNotNull { it.confidence })
+            val isAsciiLetter = ch in 'A'..'Z' || ch in 'a'..'z'
+            // ML Kit 部分脚本/模型会返回 null 置信度：无显式低置信度证据时保留合法单字母列，仅过滤明确低置信度或孤立标点噪声。
+            if (isAsciiLetter && (avgConf == null || avgConf >= 0.62f)) return@filterIndexed true
+            if (avgConf != null && avgConf >= 0.62f) return@filterIndexed true
             val tinyRelativeToBubble = col.box.height <= (medianCjkHeight * 0.42).toInt()
-            val lowConf = avgConf != null && avgConf < 0.62f
-            !(tinyRelativeToBubble && (lowConf || col.parts.size == 1))
+            !(tinyRelativeToBubble && col.parts.size == 1)
         }
     }
 
@@ -1597,6 +1637,88 @@ object TextBlockMerger {
         val runRatio = maxRun.toDouble() / spanWidth
         val colRatio = activeCols.toDouble() / spanWidth
         return runRatio >= 0.55 || (colRatio >= 0.72 && maxRun >= (0.30 * spanWidth).toInt().coerceAtLeast(6))
+    }
+
+    /**
+     * 宽列距同泡强证据校验（仅用于 1.55×~2.35× 字宽之间的宽松竖排气泡）：
+     * 要求两列两侧局部底色高度一致，且两列之间缝隙带内 >= 88% 的采样像素属于同一均匀底色，
+     * 任何气泡黑边、异色漫画底图或密集网点都会直接拒绝，避免跨气泡误合并。
+     */
+    private fun hasUniformSameBubbleGap(image: ArgbImage, boxA: PixelBox, boxB: PixelBox): Boolean {
+        val (leftBox, rightBox) = if (boxA.centerX <= boxB.centerX) boxA to boxB else boxB to boxA
+        val gapLeft = (leftBox.right + 1).coerceIn(0, image.width)
+        val gapRight = (rightBox.left - 1).coerceIn(0, image.width)
+        val gapWidth = gapRight - gapLeft
+        if (gapWidth < 4) return false
+
+        val spanTop = maxOf(leftBox.top, rightBox.top).coerceIn(0, image.height)
+        val spanBottom = minOf(leftBox.bottom, rightBox.bottom).coerceIn(0, image.height)
+        val spanHeight = spanBottom - spanTop
+        if (spanHeight < 12) return false
+
+        val bgLeft = estimateLocalBgRgb(image, leftBox)
+        val bgRight = estimateLocalBgRgb(image, rightBox)
+        if (maxChannelDelta(bgLeft, bgRight) > 22) return false
+
+        val refR = ((bgLeft ushr 16 and 0xFF) + (bgRight ushr 16 and 0xFF)) / 2
+        val refG = ((bgLeft ushr 8 and 0xFF) + (bgRight ushr 8 and 0xFF)) / 2
+        val refB = ((bgLeft and 0xFF) + (bgRight and 0xFF)) / 2
+
+        val stepX = (gapWidth / 16).coerceAtLeast(1)
+        val stepY = (spanHeight / 20).coerceAtLeast(1)
+        var total = 0
+        var matching = 0
+        var y = spanTop
+        while (y < spanBottom) {
+            var x = gapLeft
+            while (x < gapRight) {
+                val p = image.getPixel(x, y)
+                val dr = abs((p ushr 16 and 0xFF) - refR)
+                val dg = abs((p ushr 8 and 0xFF) - refG)
+                val db = abs((p and 0xFF) - refB)
+                total++
+                if (maxOf(dr, dg, db) <= 24) matching++
+                x += stepX
+            }
+            y += stepY
+        }
+        return total >= 24 && matching.toDouble() / total >= 0.88
+    }
+
+    private fun estimateLocalBgRgb(image: ArgbImage, box: PixelBox): Int {
+        val clipped = box.intersect(PixelBox(0, 0, image.width, image.height)) ?: return 0xFFFFFFFF.toInt()
+        val ring = clipped.expand(4, 4).intersect(PixelBox(0, 0, image.width, image.height)) ?: clipped
+        val samples = IntArray(64)
+        var count = 0
+        val stepX = (ring.width / 8).coerceAtLeast(1)
+        val stepY = (ring.height / 8).coerceAtLeast(1)
+        var x = ring.left
+        while (x < ring.right && count < samples.size) {
+            samples[count++] = image.getPixel(x, ring.top)
+            if (count < samples.size) samples[count++] = image.getPixel(x, (ring.bottom - 1).coerceAtLeast(ring.top))
+            x += stepX
+        }
+        var y = ring.top
+        while (y < ring.bottom && count < samples.size) {
+            samples[count++] = image.getPixel(ring.left, y)
+            if (count < samples.size) samples[count++] = image.getPixel((ring.right - 1).coerceAtLeast(ring.left), y)
+            y += stepY
+        }
+        if (count == 0) return 0xFFFFFFFF.toInt()
+        // 取高亮度/低梯度中位像素（过滤少量边界笔画）
+        val lumas = IntArray(count) { pixelLuma(samples[it]) }
+        val sortedIdx = (0 until count).sortedBy { lumas[it] }
+        val medianLuma = lumas[sortedIdx[count / 2]]
+        // 亮底取 75% 分位避开黑字，暗底取 25% 分位避开白字
+        val pickIdx = if (medianLuma >= 120) sortedIdx[(count * 3) / 4] else sortedIdx[count / 4]
+        return samples[pickIdx]
+    }
+
+    private fun maxChannelDelta(argbA: Int, argbB: Int): Int {
+        val dr = abs((argbA ushr 16 and 0xFF) - (argbB ushr 16 and 0xFF))
+        val dg = abs((argbA ushr 8 and 0xFF) - (argbB ushr 8 and 0xFF))
+        val db = abs((argbA and 0xFF) - (argbB and 0xFF))
+        return maxOf(dr, dg, db)
     }
 
     /**
@@ -1870,12 +1992,45 @@ object TextBlockMerger {
         return if (maxX > minX && maxY > minY) clamped else boxToPolygon(fallbackBox)
     }
 
-    private fun joinReadingOrderText(parts: List<String>): String = buildString {
-        for (part in parts) {
-            for (raw in part.lineSequence()) {
-                val line = raw.trim()
-                if (line.isEmpty()) continue
-                if (isNotEmpty() && !isCjk(codePointBefore(length)) && !isCjk(line.codePointAt(0))) append(' ')
+    // 韩文行间通常有词界。只在紧邻行出现断词迹象时连写，避免把整段对白粘成一个词。
+    private val koreanSuffixes = setOf(
+        "은", "는", "이", "가", "을", "를", "의", "에", "에서", "에게", "으로", "로",
+        "도", "만", "다", "요", "세요", "니다", "습니다", "입니다", "합니다", "하세요"
+    )
+
+    private fun continuesKoreanWord(previous: String, next: String, a: PixelBox?, b: PixelBox?): Boolean {
+        if (a != null && b != null && b.top - a.bottom > 0.30 * minOf(a.height, b.height)) return false
+        val tail = previous.takeLastWhile { it in '가'..'힣' }
+        val head = next.takeWhile { it in '가'..'힣' }
+        if (tail.isEmpty() || head.isEmpty()) return false
+        if (head in koreanSuffixes) return true
+        // 单音节残片紧随满行，例如 학 / 교에 간다。独立代词仍与下一词分开。
+        if (a == null || b == null || tail.length != 1 || tail[0] in "나너저그이내네왜또더잘안못") return false
+        return previous.length > 1 || head.length == 1 || head.last() in "은는이가을를에의"
+    }
+
+    internal fun joinReadingOrderText(parts: List<String>, boxes: List<PixelBox?> = emptyList()): String {
+        val lines = parts.flatMap { it.lines() }.map { it.trim() }.filter { it.isNotEmpty() }
+        val aligned = boxes.size == lines.size
+        return buildString {
+            for ((index, line) in lines.withIndex()) {
+                if (isNotEmpty()) {
+                    val before = codePointBefore(length)
+                    val after = line.codePointAt(0)
+                    val korean = UnicodeScript.of(before) == UnicodeScript.HANGUL ||
+                        UnicodeScript.of(after) == UnicodeScript.HANGUL
+                    val insertSpace = when {
+                        korean && Character.isLetterOrDigit(before) && Character.isLetterOrDigit(after) ->
+                            !continuesKoreanWord(
+                                lines[index - 1], line,
+                                if (aligned) boxes[index - 1] else null,
+                                if (aligned) boxes[index] else null
+                            )
+                        KoreanSfxPreprocessor.containsHangul(line) && last() in ".!?," -> true
+                        else -> !isCjk(before) && !isCjk(after)
+                    }
+                    if (insertSpace) append(' ')
+                }
                 append(line)
             }
         }
@@ -1886,7 +2041,7 @@ object TextBlockMerger {
         return if (valid.isEmpty()) null else valid.average().toFloat()
     }
 
-    private fun isCjk(codePoint: Int): Boolean = when (UnicodeScript.of(codePoint)) {
+    internal fun isCjk(codePoint: Int): Boolean = when (UnicodeScript.of(codePoint)) {
         UnicodeScript.HAN, UnicodeScript.HIRAGANA, UnicodeScript.KATAKANA, UnicodeScript.HANGUL -> true
         else -> codePoint in 0x3001..0x303F || codePoint == 0x30FC || codePoint == 0xFF70 ||
             codePoint in 0xFE10..0xFE19 || codePoint in 0xFE30..0xFE4F ||

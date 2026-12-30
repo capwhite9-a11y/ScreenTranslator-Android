@@ -180,8 +180,21 @@ object TranslationGlossary {
                 return@forEachIndexed
             }
 
+            val tabIndex = rawLine.indexOf('\t')
+            val arrowIndex = trimmed.indexOf("->")
+            val fourSpaceMatch = FOUR_OR_MORE_SPACES.find(trimmed)
+            val isSakuraWithTabComment = tabIndex >= 0 && arrowIndex > 0 && run {
+                val firstCol = rawLine.substring(0, tabIndex).trim()
+                val secondCol = rawLine.substring(tabIndex + 1).trimStart()
+                firstCol.contains("->") && (secondCol.startsWith("#") || firstCol.contains(" #"))
+            }
+            val isFourSpaceTsvBeforeArrow = tabIndex < 0 && fourSpaceMatch != null &&
+                (arrowIndex < 0 || fourSpaceMatch.range.first < arrowIndex)
+
             when {
-                trimmed.contains("->") -> {
+                // 优先区分 TSV（制表符或 4 空格列分隔出现在箭头之前），避免备注含 `->` 被误判为 Sakura；
+                // 同时兼容 Sakura 行在 `#` 注释前/内含制表符的情况。
+                (tabIndex < 0 && !isFourSpaceTsvBeforeArrow && arrowIndex >= 0) || isSakuraWithTabComment -> {
                     sawSakura = true
                     val parts = trimmed.split("->", limit = 2)
                     val src = parts[0].trim()
@@ -209,9 +222,9 @@ object TranslationGlossary {
                     )
                 }
 
-                trimmed.contains('\t') -> {
+                tabIndex >= 0 -> {
                     sawTsv = true
-                    val parts = trimmed.split('\t', limit = 3)
+                    val parts = rawLine.split('\t', limit = 3)
                     val src = parts.getOrNull(0)?.trim().orEmpty()
                     val dst = parts.getOrNull(1)?.trim().orEmpty()
                     val note = parts.getOrNull(2)?.trim().orEmpty()

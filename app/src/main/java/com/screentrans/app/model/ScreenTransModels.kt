@@ -93,7 +93,9 @@ data class TranslatedOverlayBlock(
  */
 data class TranslationItem(
     val regionId: String,
-    val text: String
+    val text: String,
+    /** 仅允许经几何及气泡分析确认的正文通过页码判定，其他过滤条件保持生效。 */
+    val bubbleCounterText: String? = null
 )
 
 /**

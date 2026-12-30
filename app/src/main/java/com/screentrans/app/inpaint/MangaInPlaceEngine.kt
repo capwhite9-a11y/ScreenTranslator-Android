@@ -54,20 +54,8 @@ object MangaInPlaceEngine {
                 compatBlocks = emptyList()
             )
         }
-        val image = if (frameBitmap.config == Bitmap.Config.HARDWARE) {
-            val software = checkNotNull(frameBitmap.copy(Bitmap.Config.ARGB_8888, false)) {
-                "无法复制硬件位图用于像素分析"
-            }
-            try {
-                ArgbImage.fromAndroidBitmap(software)
-            } finally {
-                software.recycle()
-            }
-        } else {
-            ArgbImage.fromAndroidBitmap(frameBitmap)
-        }
         return buildRenderFrameFromArgb(
-            image = image,
+            image = readFramePixels(frameBitmap),
             meta = meta,
             regions = regions,
             engineLabel = engineLabel,
@@ -77,6 +65,18 @@ object MangaInPlaceEngine {
             measureWidth = measureWidth,
             lineHeight = lineHeight
         )
+    }
+
+    internal fun readFramePixels(frameBitmap: Bitmap): ArgbImage {
+        if (frameBitmap.config != Bitmap.Config.HARDWARE) return ArgbImage.fromAndroidBitmap(frameBitmap)
+        val software = checkNotNull(frameBitmap.copy(Bitmap.Config.ARGB_8888, false)) {
+            "无法复制硬件位图用于像素分析"
+        }
+        return try {
+            ArgbImage.fromAndroidBitmap(software)
+        } finally {
+            software.recycle()
+        }
     }
 
     fun buildRenderFrameFromArgb(
@@ -297,13 +297,16 @@ object MangaInPlaceEngine {
         }
 
         val screenBubbleBounds = bubble.bubbleBounds?.let(mapper::rawFrameBoxToScreen)
-        val measuredUnrecognizedInk = BubbleMaskDetector.computeUnrecognizedInkRatio(
-            image = image,
-            erodedMask = bubble.erodedMask,
-            recognizedBoxes = region.sourceLineBoxesInFrame.ifEmpty { listOf(region.sourceBoundsInFrame) },
-            bgColor = bubble.bgColor,
-            isDarkBackground = bubble.isDarkBackground
-        )
+        val recognizedBoxes = region.sourceLineBoxesInFrame.ifEmpty { listOf(region.sourceBoundsInFrame) }
+        val measuredUnrecognizedInk = bubble.panels.ifEmpty { listOf(bubble) }.maxOf { panel ->
+            BubbleMaskDetector.computeUnrecognizedInkRatio(
+                image = image,
+                erodedMask = requireNotNull(panel.erodedMask),
+                recognizedBoxes = recognizedBoxes,
+                bgColor = panel.bgColor,
+                isDarkBackground = panel.isDarkBackground
+            )
+        }
         val effectiveUnrecognizedInk = maxOf(region.unrecognizedInkRatio, measuredUnrecognizedInk)
 
         // 1.5 文本与译文质量保护：仅拦截明确的低可信残缺、整列漏识或未译假名直出，绝不误伤正常短句/人名/罗马字
@@ -357,17 +360,17 @@ object MangaInPlaceEngine {
                 estimatedBgColor = bubble.bgColor,
                 estimatedTextColor = initialTextColor,
                 status = RegionStatus.FALLBACK_UNRELIABLE_BUBBLE,
-                fallbackReason = "气泡边界不可靠（未提取到有效字形遮罩）",
+                fallbackReason = "气泡边界不可靠（未能为每行提取有效字形）",
                 diagnostics = RegionDiagnostics(
                     validBgSampleCount = bubble.validBgSampleCount,
                     dominantColorRatio = bubble.dominantColorRatio,
                     bgLuminance = bubble.bgLuminance,
                     bgVariance = bubble.bgVariance,
-                    protectionReason = "glyph_mask_empty",
+                    protectionReason = "glyph_mask_incomplete",
                     typesetAreaBounds = bubble.erodedMask.bounds,
                     minFontSizePx = minFontPx,
                     finalFontSizePx = 0f,
-                    outcomeDetail = "跳过：气泡安全区内未提取到有效字形遮罩",
+                    outcomeDetail = "跳过：安全区内至少一行没有有效字形",
                     boundaryEvidence = bubble.boundaryEvidence,
                     cropReason = bubble.cropReason
                 )
@@ -394,9 +397,9 @@ object MangaInPlaceEngine {
             scaleX = scaleX,
             scaleY = scaleY
         )
-        if (typeset == null || !typeset.fit || typeset.lines.none { it.text.isNotBlank() }) {
-            val diagWidths = typeset?.perLineAvailableWidthsPx ?: emptyList()
-            val detailReason = typeset?.reason ?: "typeset_null"
+        if (!typeset.fit || typeset.lines.none { it.text.isNotBlank() }) {
+            val diagWidths = typeset.perLineAvailableWidthsPx
+            val detailReason = typeset.reason
             val srcBottom = region.sourceBoundsInFrame.bottom
             val maskBottom = bubble.erodedMask.bounds.bottom
             val bottomDiffNote = if (maskBottom != srcBottom) {
@@ -421,7 +424,7 @@ object MangaInPlaceEngine {
                     glyphMaskBounds = glyphMask.bounds,
                     glyphMaskPixelCount = glyphPixelCount,
                     typesetAreaBounds = bubble.erodedMask.bounds,
-                    minFontSizePx = typeset?.minFontSizePx?.takeIf { it > 0f } ?: minFontPx,
+                    minFontSizePx = typeset.minFontSizePx.takeIf { it > 0f } ?: minFontPx,
                     finalFontSizePx = 0f,
                     outcomeDetail = "保留原文：排版放不下（安全区 ${bubble.erodedMask.width}x${bubble.erodedMask.height}px，最小字号=${"%.1f".format(minFontPx)}px，逐行可用宽=${diagWidths}px$bottomDiffNote）",
                     boundaryEvidence = bubble.boundaryEvidence,
@@ -440,7 +443,7 @@ object MangaInPlaceEngine {
 
         // 4. 仅在确认中文完全放得进气泡内部后，才调用 LocalBackgroundInpainter 生成局部擦除补丁
         val patchResult = LocalBackgroundInpainter.inpaint(image, bubble, glyphMask)
-        if (patchResult == null) {
+        if (patchResult == null || !patchResult.coversGlyphs(glyphMask)) {
             val updated = region.copy(
                 bubbleBoundsInFrame = bubble.bubbleBounds,
                 bubbleMask = bubble.erodedMask,
@@ -456,7 +459,7 @@ object MangaInPlaceEngine {
                     dominantColorRatio = bubble.dominantColorRatio,
                     bgLuminance = bubble.bgLuminance,
                     bgVariance = bubble.bgVariance,
-                    protectionReason = "inpaint_returned_null",
+                    protectionReason = if (patchResult == null) "inpaint_returned_null" else "inpaint_incomplete",
                     glyphMaskBounds = glyphMask.bounds,
                     glyphMaskPixelCount = glyphPixelCount,
                     typesetAreaBounds = bubble.erodedMask.bounds,
@@ -475,13 +478,35 @@ object MangaInPlaceEngine {
         }
 
         val finalTextColor = BubbleTypesetter.selectHighContrastTextColor(patchResult.restoredBgColor)
-        val (strokeColor, strokeWidthPx) = BubbleTypesetter.selectInverseStroke(
-            textColor = finalTextColor,
-            bgColor = patchResult.restoredBgColor,
-            backgroundKind = bubble.kind,
-            bgVariance = bubble.bgVariance,
-            fontSizePx = typeset.fontSizePx
-        )
+        val (strokeColor, strokeWidthPx) = if (bubble.crossPanelGrouped && bubble.panels.isNotEmpty()) {
+            var worstStroke: Pair<Int?, Float> = null to 0f
+            for (panel in bubble.panels) {
+                val candidate = BubbleTypesetter.selectInverseStroke(
+                    textColor = finalTextColor,
+                    bgColor = panel.bgColor,
+                    backgroundKind = if (panel.kind == BackgroundKind.SOLID_BUBBLE) {
+                        // 跨分镜中即使单个子区为纯色，若其底色与全局字色对比度偏低仍应启用描边保护
+                        BackgroundKind.LIGHT_GRADIENT
+                    } else {
+                        panel.kind
+                    },
+                    bgVariance = maxOf(bubble.bgVariance, panel.bgVariance),
+                    fontSizePx = typeset.fontSizePx
+                )
+                if (candidate.first != null && candidate.second > worstStroke.second) {
+                    worstStroke = candidate
+                }
+            }
+            worstStroke
+        } else {
+            BubbleTypesetter.selectInverseStroke(
+                textColor = finalTextColor,
+                bgColor = patchResult.restoredBgColor,
+                backgroundKind = bubble.kind,
+                bgVariance = bubble.bgVariance,
+                fontSizePx = typeset.fontSizePx
+            )
+        }
         val screenTypesetBox = typeset.typesetBoundsInFrame?.let(mapper::rawFrameBoxToScreen)
         val patchScreenBox = mapper.rawFrameBoxToScreen(patchResult.patchBoundsInFrame)
         val screenLines = typeset.lines.map { line ->
@@ -639,6 +664,7 @@ object MangaInPlaceEngine {
         "complex_bg:sfx_requires_closed_solid_bubble" -> "复杂背景：拟声词/艺术字背景保护"
         "complex_bg:non_uniform_background" -> "复杂背景：非均匀渐变或复杂底图"
         "unreliable_bubble:coverage_too_low" -> "边界不可靠：气泡连通域覆盖文本不足"
+        "unreliable_bubble:incomplete_line_coverage" -> "边界不可靠：未能为每行确定安全擦字区域"
         "unreliable_bubble:eroded_mask_too_small" -> "边界不可靠：保护边线腐蚀后安全内区过小"
         "unreliable_bubble:too_few_background_pixels" -> "采样不足：有效背景采样像素不足"
         "unreliable_bubble:no_bfs_seed" -> "采样不足：文本框内无可用低梯度底色种子"
