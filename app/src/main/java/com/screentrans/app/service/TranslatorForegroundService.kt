@@ -45,9 +45,17 @@ import com.screentrans.app.model.RegionStatus
 import com.screentrans.app.model.SmartIdleDelay
 import com.screentrans.app.model.TranslationTriggerMode
 import com.screentrans.app.model.TranslatorSessionConfig
+import com.screentrans.app.ocr.B2DiagnosticsFormatter
+import com.screentrans.app.ocr.B2OcrPreferences
 import com.screentrans.app.ocr.FrameChangeDetector
 import com.screentrans.app.ocr.GrayscaleSample
-import com.screentrans.app.ocr.MlKitOcrEngine
+import com.screentrans.app.ocr.MlKitBackendAdapter
+import com.screentrans.app.ocr.OcrBackend
+import com.screentrans.app.ocr.OcrBackendSelector
+import com.screentrans.app.ocr.comic.AndroidThermalMonitor
+import com.screentrans.app.ocr.comic.ComicRuntimeFactory
+import com.screentrans.app.ocr.comic.OrtRuntimeProbe
+import com.screentrans.app.ocr.model.ModelPackManager
 import com.screentrans.app.overlay.FloatingBallView
 import com.screentrans.app.overlay.FullTextReaderActivity
 import com.screentrans.app.overlay.FullTextReaderBridge
@@ -118,7 +126,19 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     private val detector = FrameChangeDetector()
     private val diagnostics = PipelineDiagnostics()
     private val coordinator = AutoTranslateCoordinator(this, diagnostics = diagnostics)
-    private val ocr = MlKitOcrEngine()
+    private val ocrLazy = lazy {
+        val packs = ModelPackManager(applicationContext)
+        val thermal = AndroidThermalMonitor(applicationContext)
+        val runtimeAvailable = OrtRuntimeProbe.inspect().available
+        OcrBackendSelector(
+            packs = packs,
+            comic = ComicRuntimeFactory.createEngine(packs, thermal),
+            fallback = MlKitBackendAdapter(),
+            enabledProvider = { B2OcrPreferences.isEnabled(applicationContext) },
+            runtimeAvailableProvider = { runtimeAvailable }
+        )
+    }
+    private val ocr: OcrBackend by ocrLazy
     private lateinit var displayContext: Context
     private lateinit var capture: ScreenCaptureManager
     private lateinit var windows: WindowManager
@@ -489,9 +509,17 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         diagnostics.computeClearLatencyReport().formatSummary()
 
     private fun rawOcrDiagnosticsSummary(): String {
+        if (!ocrLazy.isInitialized()) return ""
         val stats = ocr.lastFrameStats ?: return ""
         return buildString {
             append("识别器原始输出（过滤前）：${stats.rawBlockCount} 块 / ${stats.rawLineCount} 行")
+            val telemetry = stats.telemetry
+            if (telemetry != null) {
+                append(" · ")
+                append(B2DiagnosticsFormatter.formatFrameTelemetry(telemetry))
+            } else if (stats.backendName.isNotBlank()) {
+                append(" · 引擎=${stats.backendName}")
+            }
             if (stats.koreanSfxCandidates > 0) {
                 append(" · 韩文效果字候选 ${stats.koreanSfxCandidates} / 检出 ${stats.koreanSfxRecovered}")
             }
@@ -776,7 +804,13 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         }
         if (!coordinator.isTaskValid(generation, startGeometryVersion)) return null
         val recognizedRegions = try {
-            ocr.recognizeStructured(frame.bitmap, frame.meta, config.ocrScript, preExtractedArgb = frameArgb)
+            ocr.recognizeStructured(
+                frame.bitmap,
+                frame.meta,
+                config.ocrScript,
+                preExtractedArgb = frameArgb,
+                isStillValid = { coordinator.isTaskValid(generation, startGeometryVersion) }
+            )
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -996,7 +1030,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         scope.cancel()
         lastRenderFrame = null
         if (::capture.isInitialized) capture.release()
-        runCatching { ocr.close() }
+        if (ocrLazy.isInitialized()) runCatching { ocr.close() }
         runCatching { TranslatorRegistry.clearTranslationHistory() }
         runCatching { TranslatorRegistry.closeOfflineTranslators() }
         if (::ball.isInitialized) runCatching {

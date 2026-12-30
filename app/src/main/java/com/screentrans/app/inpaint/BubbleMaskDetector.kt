@@ -2,6 +2,7 @@ package com.screentrans.app.inpaint
 
 import com.screentrans.app.model.ArgbImage
 import com.screentrans.app.model.BackgroundKind
+import com.screentrans.app.model.DETECTOR_STRONG_ALPHA
 import com.screentrans.app.model.Mask2D
 import com.screentrans.app.model.PixelBox
 import com.screentrans.app.model.RegionRole
@@ -139,7 +140,16 @@ object BubbleMaskDetector {
         }
 
         // 1. 采样非极值、低梯度背景种子颜色
-        val seedInfo = estimateSeedBackground(roiPixels, roiW, roiH, roi, sourceBox)
+        val foreground = region.detectorGlyphMask?.let { mask ->
+            BooleanArray(roiSize).also { excluded ->
+                mask.bounds.intersect(roi)?.let { clip ->
+                    for (y in clip.top until clip.bottom) for (x in clip.left until clip.right) {
+                        excluded[(y - roi.top) * roiW + x - roi.left] = mask.isInside(x, y, DETECTOR_STRONG_ALPHA)
+                    }
+                }
+            }
+        }
+        val seedInfo = estimateSeedBackground(roiPixels, roiW, roiH, roi, sourceBox, foreground)
             ?: return unsafe(
                 bgColor = 0xFFFFFFFF.toInt(),
                 isDark = false,
@@ -169,7 +179,7 @@ object BubbleMaskDetector {
         // 2. 从文本框内核心区域多点启动 4 连通 BFS，避免四角溢出误吞外部留白
         val compId = IntArray(roiSize)
         val queue = IntArray(roiSize)
-        val seedIndices = collectCoreSeedIndices(roiPixels, roiW, roiH, roi, sourceBox, lineBoxes, seedColor)
+        val seedIndices = collectCoreSeedIndices(roiPixels, roiW, roiH, roi, sourceBox, lineBoxes, seedColor, foreground)
         if (seedIndices.isEmpty()) {
             return unsafe(
                 bgColor = seedColor,
@@ -365,7 +375,8 @@ object BubbleMaskDetector {
         val avgLineDim = lineBoxes.map { minOf(it.width, it.height) }.average().takeIf { !it.isNaN() }
             ?: minOf(sourceBox.width, sourceBox.height).toDouble()
         val textPad = maxOf(6, (avgLineDim * 0.24).roundToInt()).coerceAtMost(18)
-        val textZone = BooleanArray(roiSize)
+        // 统计相邻像素差时也排除检测前景，不扩大控制开口气泡线稿保护的 ownTextZone。
+        val textZone = foreground?.copyOf() ?: BooleanArray(roiSize)
         val ownTextZone = BooleanArray(roiSize)
         for (lb in lineBoxes) {
             val ex = lb.expand(textPad, textPad).intersect(roi) ?: continue
@@ -517,7 +528,7 @@ object BubbleMaskDetector {
             val row = ly * roiW
             for (lx in 0 until roiW) {
                 val idx = row + lx
-                if (!effectiveInterior[idx]) continue
+                if (!effectiveInterior[idx] || foreground?.get(idx) == true) continue
                 val c = roiPixels[idx]
                 val l = roiLuma[idx]
                 val safeStat = interiorSafeForStats[idx]
@@ -1006,13 +1017,14 @@ object BubbleMaskDetector {
         roiH: Int,
         roi: PixelBox,
         sourceBox: PixelBox,
+        foreground: BooleanArray?,
         excludeInner: PixelBox? = null
     ): SeedEstimate? {
         val pad = if (excludeInner == null) 2 else 10
         val sampleBox = sourceBox.expand(pad, pad).intersect(roi) ?: sourceBox
-        fun inRing(x: Int, y: Int) = excludeInner == null ||
-            roi.left + x !in excludeInner.left until excludeInner.right ||
-            roi.top + y !in excludeInner.top until excludeInner.bottom
+        fun inRing(x: Int, y: Int) = foreground?.get(y * roiW + x) != true &&
+            (excludeInner == null || roi.left + x !in excludeInner.left until excludeInner.right ||
+                roi.top + y !in excludeInner.top until excludeInner.bottom)
         val sx0 = sampleBox.left - roi.left
         val sy0 = sampleBox.top - roi.top
         val sx1 = sampleBox.right - roi.left
@@ -1055,7 +1067,7 @@ object BubbleMaskDetector {
 
         if (sampledCount == 0) return null
         if (excludeInner == null && lowGradCount.toDouble() / sampledCount < 0.12) {
-            val ring = estimateSeedBackground(roiPixels, roiW, roiH, roi, sourceBox, sampleBox)
+            val ring = estimateSeedBackground(roiPixels, roiW, roiH, roi, sourceBox, foreground, sampleBox)
             if (ring != null && ring.lowGradRatio >= 0.12) return ring
         }
         val useLowGrad = lowGradCount >= maxOf(8, sampledCount / 15)
@@ -1146,7 +1158,8 @@ object BubbleMaskDetector {
         roi: PixelBox,
         sourceBox: PixelBox,
         lineBoxes: List<PixelBox>,
-        seedColor: Int
+        seedColor: Int,
+        foreground: BooleanArray?
     ): IntArray {
         val result = ArrayList<Int>(64)
         val added = HashSet<Int>()
@@ -1174,7 +1187,7 @@ object BubbleMaskDetector {
                         if (dx * dx + dy2 <= 1.0) {
                             val idx = row + lx
                             val c = roiPixels[idx]
-                            if (maxChannelDiff(c, seedColor) <= maxDiff &&
+                            if (foreground?.get(idx) != true && maxChannelDiff(c, seedColor) <= maxDiff &&
                                 rgbL1(c, seedColor) <= maxL1 &&
                                 (maxGrad < 0 || maxNeighborDiff4(roiPixels, roiW, roiH, lx, ly) <= maxGrad) &&
                                 added.add(idx)
@@ -1208,7 +1221,9 @@ object BubbleMaskDetector {
                 for (lx in x0 until x1) {
                     val idx = row + lx
                     val c = roiPixels[idx]
-                    if (maxChannelDiff(c, seedColor) <= 34 && rgbL1(c, seedColor) <= 80 && added.add(idx)) {
+                    if (foreground?.get(idx) != true && maxChannelDiff(c, seedColor) <= 34 &&
+                        rgbL1(c, seedColor) <= 80 && added.add(idx)
+                    ) {
                         result.add(idx)
                     }
                 }

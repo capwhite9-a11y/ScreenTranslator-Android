@@ -1,6 +1,11 @@
 package com.screentrans.app.ocr
 
 import com.screentrans.app.model.ArgbImage
+import com.screentrans.app.model.ComicDetectorHints
+import com.screentrans.app.model.DETECTOR_WEAK_ALPHA
+import com.screentrans.app.model.DetectorBubbleHint
+import com.screentrans.app.model.DetectorLineHint
+import com.screentrans.app.model.Mask2D
 import com.screentrans.app.model.OcrBlockInfo
 import com.screentrans.app.model.OcrElementInfo
 import com.screentrans.app.model.OcrScript
@@ -104,7 +109,8 @@ object TextBlockMerger {
         screenHeight: Int,
         script: OcrScript = OcrScript.JAPANESE,
         image: ArgbImage? = null,
-        rawRecognizerLineCount: Int = 0
+        rawRecognizerLineCount: Int = 0,
+        detectorHints: ComicDetectorHints? = null
     ): List<TextRegion> {
         if (screenWidth <= 0 || screenHeight <= 0 || blocks.isEmpty()) return emptyList()
         val screen = PixelBox(0, 0, screenWidth, screenHeight)
@@ -117,7 +123,8 @@ object TextBlockMerger {
         if (expandedUnits.isEmpty()) return emptyList()
 
         // 1) 合并前先对高重叠/高相似度重复 OCR 框去重（如同一行被重复识别出 seating / sweating）
-        val (units, dedupNotes) = deduplicateOverlappingUnits(expandedUnits)
+        val (unique, dedupNotes) = deduplicateOverlappingUnits(expandedUnits)
+        val units = if (detectorHints == null) unique else unique.map { it.withHints(detectorHints) }
         if (units.isEmpty()) return emptyList()
 
         // 2) 先按气泡、空间邻近度与一致方向分组，避免倾斜/彩色多行对白在分组前被拆成独立 SFX
@@ -213,6 +220,7 @@ object TextBlockMerger {
                 sourceLineBoxesInFrame = lineBoxes,
                 columnBoxesInOrder = group.columnBoxesInOrder.ifEmpty { lineBoxes },
                 columnTextsInOrder = sanitizedColumnTexts,
+                detectorGlyphMask = if (detectorHints == null) null else mergeDetectorMasks(orderedParts, screen),
                 diagnostics = RegionDiagnostics(
                     rawRecognizerLineCount = inputLineCount,
                     mergeDecisionNote = mergeDecisionNote
@@ -467,8 +475,62 @@ object TextBlockMerger {
         val lineBoxes: List<PixelBox>,
         val confidence: Float?,
         val elements: List<OcrElementInfo> = emptyList(),
-        val splitLine: SplitLine? = null
+        val splitLine: SplitLine? = null,
+        val bubbleHint: DetectorBubbleHint? = null,
+        val lineHints: List<DetectorLineHint> = emptyList()
     )
+
+    private const val MIN_HINT_CONFIDENCE = 0.75f
+
+    // 用 OCR 框的覆盖率匹配，避免大气泡内的小列因 IoU 过小而失配。
+    private fun PixelBox.coverageBy(bounds: PixelBox): Double {
+        val overlap = intersect(bounds) ?: return 0.0
+        return overlap.width.toDouble() * overlap.height / (width.toDouble() * height)
+    }
+
+    private fun StructuredUnit.withHints(hints: ComicDetectorHints): StructuredUnit {
+        val bubble = hints.bubbles.asSequence()
+            .filter { it.confidence in MIN_HINT_CONFIDENCE..1f && box.coverageBy(it.bounds) >= 0.6 }
+            .maxWithOrNull(compareBy<DetectorBubbleHint> { box.coverageBy(it.bounds) }
+                .thenByDescending { it.bounds.width.toLong() * it.bounds.height }
+                .thenBy { it.confidence })
+        val lines = hints.lines.filter { line ->
+            if (bubble != null && line.bubbleId != null && line.bubbleId != bubble.bubbleId) return@filter false
+            lineBoxes.any { ocr ->
+                val overlap = ocr.intersect(line.bounds) ?: return@any false
+                (line.confidence in MIN_HINT_CONFIDENCE..1f && ocr.coverageBy(line.bounds) >= 0.5) ||
+                    line.glyphMask?.supports(overlap) == true
+            }
+        }
+        return copy(bubbleHint = bubble, lineHints = lines)
+    }
+
+    private fun Mask2D.supports(box: PixelBox): Boolean {
+        val clip = bounds.intersect(box) ?: return false
+        for (y in clip.top until clip.bottom) for (x in clip.left until clip.right) {
+            if (alphaAt(x, y) >= DETECTOR_WEAK_ALPHA) return true
+        }
+        return false
+    }
+
+    // 行掩膜可能共用整帧缓冲，只合成匹配行的局部区域，重叠处保留较高概率。
+    private fun mergeDetectorMasks(parts: List<StructuredUnit>, screen: PixelBox): Mask2D? {
+        val clips = parts.flatMap { it.lineHints }.distinct().mapNotNull { line ->
+            val mask = line.glyphMask ?: return@mapNotNull null
+            val clip = mask.bounds.intersect(line.bounds)?.intersect(screen) ?: return@mapNotNull null
+            mask to clip
+        }
+        val bounds = clips.map { it.second }.reduceOrNull(PixelBox::union) ?: return null
+        val alpha = ByteArray(bounds.width * bounds.height)
+        for ((mask, clip) in clips) {
+            for (y in clip.top until clip.bottom) for (x in clip.left until clip.right) {
+                val i = (y - bounds.top) * bounds.width + x - bounds.left
+                val a = mask.alphaAt(x, y)
+                if (a > (alpha[i].toInt() and 255)) alpha[i] = a.toByte()
+            }
+        }
+        return Mask2D(bounds.left, bounds.top, bounds.width, bounds.height, alpha)
+    }
 
     private fun originalRecognizerText(parts: List<StructuredUnit>): String {
         val splitCounts = parts.mapNotNull { it.splitLine }.groupingBy { it }.eachCount()
@@ -1187,7 +1249,7 @@ object TextBlockMerger {
         val groups = mutableListOf<StructuredGroup>()
         val columns = mutableListOf<StructuredVerticalColumn>()
         for (unit in verticalCandidates) {
-            val column = bestMatch(columns) { it.matchCost(unit.box, image) }
+            val column = bestMatch(columns) { it.matchCost(unit, image) }
             if (column == null) columns.add(StructuredVerticalColumn(unit)) else column.append(unit)
         }
         for (column in columns) {
@@ -1262,13 +1324,13 @@ object TextBlockMerger {
     ): List<StructuredGroup> {
         val columns = mutableListOf<StructuredVerticalColumn>()
         for (unit in units) {
-            val column = bestMatch(columns) { it.matchCost(unit.box, image) }
+            val column = bestMatch(columns) { it.matchCost(unit, image) }
             if (column == null) columns.add(StructuredVerticalColumn(unit)) else column.append(unit)
         }
 
         val bubbles = mutableListOf<StructuredVerticalBubble>()
         for (column in columns.sortedWith(structuredColumnOrder)) {
-            val bubble = bestMatch(bubbles) { it.matchCost(column.box, screenWidth, image) }
+            val bubble = bestMatch(bubbles) { it.matchCost(column, screenWidth, image) }
             if (bubble == null) bubbles.add(StructuredVerticalBubble(column)) else bubble.append(column)
         }
         return bubbles.map { it.toGroup() }
@@ -1279,7 +1341,10 @@ object TextBlockMerger {
         var box = first.box
             private set
 
-        fun matchCost(next: PixelBox, image: ArgbImage?): Double? {
+        fun matchCost(unit: StructuredUnit, image: ArgbImage?): Double? {
+            val next = unit.box
+            val hint = unit.bubbleHint
+            if (hint != null && parts.any { it.bubbleHint != null && it.bubbleHint != hint }) return null
             if (!sameColumnWidth(parts.first().box, next)) return null
             val cost = continuationCost(parts.last().box, next) ?: return null
             if (image != null && hasHorizontalBarrier(image, parts.last().box, next)) return null
@@ -1297,7 +1362,8 @@ object TextBlockMerger {
         private var box = first.box
         private var totalColumnWidth = first.box.width.toDouble()
 
-        fun matchCost(next: PixelBox, screenWidth: Int, image: ArgbImage?): Double? {
+        fun matchCost(column: StructuredVerticalColumn, screenWidth: Int, image: ArgbImage?): Double? {
+            val next = column.box
             val adjacent = columns.last().box
             val anchor = columns.first().box
             if (!similarWidth(adjacent, next, 2.2) || !similarWidth(anchor, next, 2.2)) return null
@@ -1306,14 +1372,20 @@ object TextBlockMerger {
 
             val gap = horizontalGap(adjacent, next)
             val glyphWidth = averageWidth(adjacent, next)
+            val hint = column.parts.firstNotNullOfOrNull { it.bubbleHint }
+            if (hint != null && columns.any { col ->
+                    col.parts.any { it.bubbleHint != null && it.bubbleHint != hint }
+                }) return null
+            val sameBubble = hint != null && column.parts.all { it.bubbleHint == hint } &&
+                columns.all { col -> col.parts.all { it.bubbleHint == hint } }
             val baseMaxGap = minOf(maxOf(1.35 * glyphWidth, 0.03 * screenWidth), 1.55 * glyphWidth)
-            val wideGapAllowed = gap > baseMaxGap &&
+            val wideGapAllowed = !sameBubble && gap > baseMaxGap &&
                 image != null &&
                 gap <= 2.35 * glyphWidth &&
                 verticalOverlap(adjacent, next) >= 0.45 * minOf(adjacent.height, next.height) &&
                 !hasVerticalBarrier(image, adjacent, next) &&
                 hasUniformSameBubbleGap(image, adjacent, next)
-            if (gap > baseMaxGap && !wideGapAllowed) return null
+            if (!sameBubble && gap > baseMaxGap && !wideGapAllowed) return null
 
             val meanColumnWidth = (totalColumnWidth + next.width) / (columns.size + 1)
             val maxGroupWidth = if (wideGapAllowed) {
@@ -1321,7 +1393,7 @@ object TextBlockMerger {
             } else {
                 minOf(0.42 * screenWidth, 13.0 * meanColumnWidth)
             }
-            if (box.union(next).width > maxGroupWidth) return null
+            if (!sameBubble && box.union(next).width > maxGroupWidth) return null
 
             // 像素级气泡边框防串译：两列中间缝隙存在贯穿轮廓线则拒绝跨泡合并。
             if (image != null && !wideGapAllowed && hasVerticalBarrier(image, adjacent, next)) return null
@@ -1373,6 +1445,7 @@ object TextBlockMerger {
         val medianCjkHeight = cjkCols.map { it.box.height }.sorted()[cjkCols.size / 2]
         return columns.filterIndexed { index, col ->
             if (index != 0 && index != columns.lastIndex) return@filterIndexed true
+            if (col.parts.any { it.lineHints.isNotEmpty() }) return@filterIndexed true
             val text = joinReadingOrderText(col.parts.map { it.rawText }).trim()
             if (text.length != 1) return@filterIndexed true
             val ch = text[0]
@@ -1408,6 +1481,8 @@ object TextBlockMerger {
         private var lineCount = first.lineCount
 
         fun matchCost(next: StructuredUnit, screenWidth: Int, image: ArgbImage?): Double? {
+            val hint = next.bubbleHint
+            if (hint != null && parts.any { it.bubbleHint != null && it.bubbleHint != hint }) return null
             val last = parts.last()
             val a = last.box
             val b = next.box

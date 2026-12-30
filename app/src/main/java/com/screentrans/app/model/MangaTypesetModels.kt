@@ -317,7 +317,9 @@ data class TextRegion(
     val fallbackReason: String? = null,
     val diagnostics: RegionDiagnostics? = null,
     /** 产生本区域译文的引擎，使用路由后的实际 ID，不能从界面文字推断。 */
-    val translationEngineId: String? = null
+    val translationEngineId: String? = null,
+    /** 检测器的帧坐标字形概率图，与最终擦除遮罩分开保存。 */
+    val detectorGlyphMask: Mask2D? = null
 )
 
 /**
@@ -379,3 +381,24 @@ fun boxToPolygon(box: PixelBox): List<Point2i> = listOf(
     Point2i(box.right, box.bottom),
     Point2i(box.left, box.bottom)
 )
+
+data class DetectorBubbleHint(
+    val bubbleId: Int,
+    val bounds: PixelBox,
+    val confidence: Float = 1f
+)
+
+data class DetectorLineHint(
+    val bounds: PixelBox,
+    val bubbleId: Int? = null,
+    val confidence: Float = 1f,
+    val glyphMask: Mask2D? = null
+)
+
+data class ComicDetectorHints(
+    val bubbles: List<DetectorBubbleHint> = emptyList(),
+    val lines: List<DetectorLineHint> = emptyList()
+)
+
+internal const val DETECTOR_STRONG_ALPHA = 153
+internal const val DETECTOR_WEAK_ALPHA = 64

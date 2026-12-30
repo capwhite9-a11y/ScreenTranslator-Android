@@ -2,6 +2,8 @@ package com.screentrans.app.inpaint
 
 import com.screentrans.app.model.ArgbImage
 import com.screentrans.app.model.BackgroundKind
+import com.screentrans.app.model.DETECTOR_STRONG_ALPHA
+import com.screentrans.app.model.DETECTOR_WEAK_ALPHA
 import com.screentrans.app.model.Mask2D
 import com.screentrans.app.model.PixelBox
 import com.screentrans.app.model.TextRegion
@@ -13,6 +15,10 @@ import kotlin.math.sqrt
 
 /** Seed inside padded OCR boxes, but check connectivity across the whole safe interior. */
 object GlyphMaskExtractor {
+    private const val STRONG: Byte = 1
+    private const val CANDIDATE: Byte = 2
+    private const val CONNECTED: Byte = 3
+
     fun extract(
         image: ArgbImage,
         region: TextRegion,
@@ -84,6 +90,11 @@ object GlyphMaskExtractor {
         var inkCandidateCount = 0
         val pixelContrast = IntArray(roiSize)
         val pixelColorDiff = IntArray(roiSize)
+        val detector = region.detectorGlyphMask
+        val detectorState = detector?.let { ByteArray(roiSize) }
+        val queue = IntArray(roiSize)
+        var detectorTail = 0
+        var hasDetectorSeed = false
 
         for (ly in 0 until roiH) {
             val gy = roi.top + ly
@@ -111,6 +122,16 @@ object GlyphMaskExtractor {
                 ).coerceIn(0, 255)
                 pixelContrast[idx] = score
                 pixelColorDiff[idx] = colorDiff
+                if (detector != null && detectorState != null) {
+                    val alpha = detector.alphaAt(roi.left + lx, gy)
+                    if (alpha >= DETECTOR_STRONG_ALPHA) {
+                        detectorState[idx] = STRONG
+                        queue[detectorTail++] = idx
+                        if (seedMask[idx]) hasDetectorSeed = true
+                    } else if (alpha >= DETECTOR_WEAK_ALPHA) {
+                        detectorState[idx] = CANDIDATE
+                    }
+                }
 
                 if (seedMask[idx] && (score >= 10 || colorDiff >= 12 || euclidDiff >= 16)) {
                     inkContrastHist[score]++
@@ -119,7 +140,7 @@ object GlyphMaskExtractor {
             }
         }
 
-        if (inkCandidateCount == 0) return null
+        if (inkCandidateCount == 0 && !hasDetectorSeed) return null
         val inkPeak = histogramPercentile(inkContrastHist, inkCandidateCount, 0.85)
         val coreThreshold = if (solid) {
             (inkPeak * 0.09f).coerceIn(9f, 22f).roundToInt()
@@ -131,12 +152,33 @@ object GlyphMaskExtractor {
         } else {
             (inkPeak * 0.045f).coerceIn(5f, 12f).roundToInt()
         }
+        // 复用连通域队列，从安全区内的强种子追踪带局部 RGB 色差的中概率描边。
+        if (detectorState != null) {
+            var head = 0
+            while (head < detectorTail) {
+                val i = queue[head++]
+                val x = i % roiW
+                val y = i / roiW
+                for (ny in maxOf(0, y - 1)..minOf(roiH - 1, y + 1)) {
+                    for (nx in maxOf(0, x - 1)..minOf(roiW - 1, x + 1)) {
+                        val n = ny * roiW + nx
+                        if (detectorState[n] == CANDIDATE && pixelColorDiff[n] >= 3) {
+                            detectorState[n] = CONNECTED
+                            queue[detectorTail++] = n
+                        }
+                    }
+                }
+            }
+        }
         val weak = BooleanArray(roiSize) { i ->
-            insideEroded[i] && (pixelContrast[i] >= edgeThreshold || pixelColorDiff[i] >= edgeThreshold + 1)
+            insideEroded[i] && when (detectorState?.get(i)) {
+                STRONG, CONNECTED -> true
+                CANDIDATE -> false
+                else -> pixelContrast[i] >= edgeThreshold || pixelColorDiff[i] >= edgeThreshold + 1
+            }
         }
         val visited = BooleanArray(roiSize)
         val keptGlyph = BooleanArray(roiSize)
-        val queue = IntArray(roiSize)
         for (start in seedMask.indices) {
             if (!seedMask[start] || !weak[start] || visited[start]) continue
             var head = 0
@@ -145,6 +187,7 @@ object GlyphMaskExtractor {
             var outsideSeedCount = 0
             var insideSeedCount = 0
             var hasCore = false
+            var hasStrong = false
             var touchesText = false
             var left = roiW
             var top = roiH
@@ -164,6 +207,7 @@ object GlyphMaskExtractor {
                     touchesText = isInsideAnyBox(roi.left + x, roi.top + y, rawLineBoxes)
                 }
                 if (!seedMask[i]) outsideSeedCount++ else insideSeedCount++
+                if (detectorState?.get(i) == STRONG) hasStrong = true
                 if (pixelContrast[i] >= coreThreshold || pixelColorDiff[i] >= coreThreshold + 2) {
                     hasCore = true
                 }
@@ -200,7 +244,9 @@ object GlyphMaskExtractor {
             val detachedMark = longSide <= estimatedGlyphSize && tail >= 2 && (
                 longSide <= shortSide * 6 || (tightNearLine && longSide <= shortSide * 12)
             )
-            if (!isExternalBorderLine && (touchesText || detachedMark) && (solid || hasCore || tail > 1)) {
+            if (!isExternalBorderLine && (touchesText || detachedMark) &&
+                (solid || hasCore || hasStrong || tail > 1)
+            ) {
                 for (j in 0 until tail) {
                     val px = queue[j]
                     if (insideEroded[px]) keptGlyph[px] = true
@@ -216,7 +262,8 @@ object GlyphMaskExtractor {
                 val row = (y - roi.top) * roiW
                 for (x in clipped.left until clipped.right) {
                     val i = row + x - roi.left
-                    if (keptGlyph[i] && pixelContrast[i] >= coreThreshold && ++ink >= 4) break@scan
+                    val core = pixelContrast[i] >= coreThreshold || detectorState?.get(i) == STRONG
+                    if (keptGlyph[i] && core && ++ink >= 4) break@scan
                 }
             }
             if (ink < 4) return null
@@ -300,6 +347,8 @@ object GlyphMaskExtractor {
             for (wx in 0 until workW) {
                 val idx = row + wx
                 if (!workEroded[idx]) continue
+                // 膨胀与羽化也不能把未连通的有色候选重新纳入擦除区。
+                if (detectorState?.get(idx) == CANDIDATE && pixelColorDiff[idx] >= 3) continue
                 val a = when {
                     dilatedCore[idx] -> 255
                     gradient && ring1[idx] -> featherRing1

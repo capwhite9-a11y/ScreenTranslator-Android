@@ -217,12 +217,14 @@ class MlKitOcrEngine : OcrEngine {
         bitmap: Bitmap,
         meta: FrameCaptureMetadata,
         script: OcrScript,
-        preExtractedArgb: ArgbImage? = null
+        preExtractedArgb: ArgbImage? = null,
+        isStillValid: () -> Boolean = { true }
     ): List<TextRegion> = withContext(Dispatchers.Default) {
         require(!bitmap.isRecycled) { "无法识别已回收的位图" }
+        checkOcrFrame(isStillValid)
         bitmap.withReadablePixels { image ->
             val visionText = process(image, script).awaitText()
-            ensureActive()
+            checkOcrFrame(isStillValid)
 
             // 在任何过滤、去重、分组之前采集原始识别器输出统计
             val rawBlockCount = visionText.textBlocks.size
@@ -249,11 +251,11 @@ class MlKitOcrEngine : OcrEngine {
             } ?: ArgbImage.fromAndroidBitmap(image)
             val extractedBlocks = extractStructuredBlocks(visionText, script).toMutableList()
             val lineReOcrCount = if (extractedBlocks.isNotEmpty()) {
-                refineSmallOrLowConfidenceLines(image, extractedBlocks, script)
+                refineSmallOrLowConfidenceLines(image, extractedBlocks, script, isStillValid)
             } else {
                 0
             }
-            ensureActive()
+            checkOcrFrame(isStillValid)
 
             val initialGrouped = if (extractedBlocks.isNotEmpty()) {
                 TextBlockMerger.groupStructuredBlocks(
@@ -278,11 +280,13 @@ class MlKitOcrEngine : OcrEngine {
                     meta = meta,
                     script = script,
                     budget = remainingBudget,
-                    rawLineCount = rawLineCount
+                    rawLineCount = rawLineCount,
+                    isStillValid = isStillValid
                 )
             } else {
                 initialGrouped
             }
+            checkOcrFrame(isStillValid)
 
             // 韩语（含英文）模式下，仅对少量未被覆盖的「高饱和彩色前景 + 白描边」疑似效果字候选做局部色度分离与倾斜校正复识
             var koreanSfxCandidates = 0
@@ -292,7 +296,8 @@ class MlKitOcrEngine : OcrEngine {
                     argbImage = argbImage,
                     existingRegions = refinedGrouped,
                     meta = meta,
-                    rawLineCount = rawLineCount
+                    rawLineCount = rawLineCount,
+                    isStillValid = isStillValid
                 )
                 koreanSfxCandidates = candCount
                 koreanSfxRecovered = sfxRegions.size
@@ -300,6 +305,7 @@ class MlKitOcrEngine : OcrEngine {
             } else {
                 refinedGrouped
             }
+            checkOcrFrame(isStillValid)
 
             lastFrameStats = LastOcrFrameStats(
                 frameId = meta.frameId,
@@ -429,7 +435,8 @@ class MlKitOcrEngine : OcrEngine {
     private suspend fun refineSmallOrLowConfidenceLines(
         image: Bitmap,
         blocks: MutableList<OcrBlockInfo>,
-        script: OcrScript
+        script: OcrScript,
+        isStillValid: () -> Boolean
     ): Int {
         val candidates = mutableListOf<ReOcrCandidate>()
         for (blockIndex in blocks.indices) {
@@ -454,7 +461,7 @@ class MlKitOcrEngine : OcrEngine {
 
         var executed = 0
         for (candidate in selected) {
-            currentCoroutineContext().ensureActive()
+            checkOcrFrame(isStillValid)
             executed++
             val cropLeft = (candidate.box.left - REOCR_PADDING_PX).coerceAtLeast(0)
             val cropTop = (candidate.box.top - REOCR_PADDING_PX).coerceAtLeast(0)
@@ -522,7 +529,8 @@ class MlKitOcrEngine : OcrEngine {
         meta: FrameCaptureMetadata,
         script: OcrScript,
         budget: Int,
-        rawLineCount: Int
+        rawLineCount: Int,
+        isStillValid: () -> Boolean
     ): List<TextRegion> {
         val candidates = regions.indices.filter { idx ->
             withinClusterLimits(regions[idx].sourceBoundsInFrame)
@@ -535,7 +543,7 @@ class MlKitOcrEngine : OcrEngine {
         val mutable = regions.toMutableList()
         var remaining = budget
         for (idx in candidates) {
-            currentCoroutineContext().ensureActive()
+            checkOcrFrame(isStillValid)
             val original = mutable[idx]
             val box = original.sourceBoundsInFrame
             val neighbors = mutable.filterIndexed { i, _ -> i != idx }.map { it.sourceBoundsInFrame }
@@ -703,7 +711,8 @@ class MlKitOcrEngine : OcrEngine {
         argbImage: ArgbImage,
         existingRegions: List<TextRegion>,
         meta: FrameCaptureMetadata,
-        rawLineCount: Int
+        rawLineCount: Int,
+        isStillValid: () -> Boolean
     ): Pair<List<TextRegion>, Int> {
         val existingBoxes = existingRegions.map { it.sourceBoundsInFrame }
         val candidates = KoreanSfxPreprocessor.detectCandidates(
@@ -718,7 +727,7 @@ class MlKitOcrEngine : OcrEngine {
         var nextIndex = existingRegions.size
 
         for (candidate in candidates) {
-            currentCoroutineContext().ensureActive()
+            checkOcrFrame(isStillValid)
             val variants = KoreanSfxPreprocessor.buildPreprocessedVariants(
                 image = argbImage,
                 candidate = candidate,
@@ -730,7 +739,7 @@ class MlKitOcrEngine : OcrEngine {
             var bestAngleDeg = 0.0
 
             for (variant in variants) {
-                currentCoroutineContext().ensureActive()
+                checkOcrFrame(isStillValid)
                 var variantBitmap: Bitmap? = null
                 try {
                     variantBitmap = variant.image.toAndroidBitmap()

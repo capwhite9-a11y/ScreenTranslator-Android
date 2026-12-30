@@ -30,6 +30,10 @@ import com.screentrans.app.model.OcrScript
 import com.screentrans.app.model.SmartIdleDelay
 import com.screentrans.app.model.TranslationTriggerMode
 import com.screentrans.app.model.TranslatorSessionConfig
+import com.screentrans.app.ocr.B2DiagnosticsFormatter
+import com.screentrans.app.ocr.B2ModelManagerDialog
+import com.screentrans.app.ocr.comic.ComicRuntimeFactory
+import com.screentrans.app.ocr.model.ModelPackManager
 import com.screentrans.app.service.TranslatorForegroundService
 import com.screentrans.app.translator.MlKitOfflineTranslator
 import com.screentrans.app.translator.TranslatorRegistry
@@ -89,6 +93,33 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val b2LocalZipLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@registerForActivityResult
+        Toast.makeText(this, "正在校验并导入 B2 模型包…", Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch {
+            val result = B2ModelManagerDialog.importLocalZipUri(this@MainActivity, uri, session.ocrScript)
+            result.fold(
+                onSuccess = { entry ->
+                    Toast.makeText(
+                        this@MainActivity,
+                        "已导入 ${entry.id}（${B2DiagnosticsFormatter.formatByteSize(entry.sizeBytes)}）",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    renderB2Status()
+                },
+                onFailure = { err ->
+                    Toast.makeText(
+                        this@MainActivity,
+                        err.message ?: "导入 B2 模型包失败",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            )
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -104,6 +135,7 @@ class MainActivity : AppCompatActivity() {
         binding.notificationsButton.setOnClickListener { requestNotifications() }
         binding.configureApiButton.setOnClickListener { openApiConfig() }
         binding.downloadOfflineButton.setOnClickListener { downloadCurrentOfflineModels() }
+        binding.manageB2Button.setOnClickListener { openB2Manager() }
         binding.serviceButton.setOnClickListener {
             if (running) {
                 sendCommand(TranslatorForegroundService.ACTION_STOP, R.string.stop_failed)
@@ -114,6 +146,7 @@ class MainActivity : AppCompatActivity() {
 
         renderServiceState()
         renderEngineStatus()
+        renderB2Status()
         refreshOfflineModelStatus()
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -165,7 +198,34 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         refreshPermissions()
         renderEngineStatus()
+        renderB2Status()
         refreshOfflineModelStatus()
+    }
+
+    private fun openB2Manager() {
+        B2ModelManagerDialog.show(
+            context = this,
+            scope = lifecycleScope,
+            currentScript = session.ocrScript,
+            onRequestLocalZipImport = {
+                try {
+                    b2LocalZipLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+                } catch (_: RuntimeException) {
+                    Toast.makeText(this, "无法打开系统文件选择器", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onStateChanged = { renderB2Status() }
+        )
+    }
+
+    private fun renderB2Status() = with(binding) {
+        val overview = ComicRuntimeFactory.inspectOverview(
+            context = this@MainActivity,
+            packs = ModelPackManager(applicationContext),
+            currentScript = session.ocrScript
+        )
+        b2StatusText.text = B2DiagnosticsFormatter.formatStatusBadge(overview)
+        b2SummaryText.text = B2DiagnosticsFormatter.formatStatusSummary(overview)
     }
 
     private fun openApiConfig() {
@@ -271,6 +331,7 @@ class MainActivity : AppCompatActivity() {
             putBoolean(TranslatorForegroundService.EXTRA_DEBUG_OVERLAY, next.debugOverlayEnabled)
         }
         renderTriggerModeUi()
+        renderB2Status()
         if (notifyService && running) {
             sendCommand(TranslatorForegroundService.ACTION_UPDATE_CONFIG, R.string.update_failed)
         }

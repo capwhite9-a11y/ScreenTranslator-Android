@@ -31,6 +31,8 @@
     <string name="display_mode_label">译文显示模式</string>
     <string name="debug_overlay_label">同帧坐标调试对照</string>
     <string name="debug_overlay_detail">叠加显示 OCR 框、气泡区域与字形遮罩，用于排查坐标偏移与气泡遮罩</string>
+    <string name="b2_ocr_title">漫画专用离线 OCR（B2）</string>
+    <string name="b2_ocr_manage_button">管理 B2 模型包与开关</string>
 
     <string name="engine_card_title">翻译引擎</string>
     <string name="engine_badge_offline">离线机翻</string>
