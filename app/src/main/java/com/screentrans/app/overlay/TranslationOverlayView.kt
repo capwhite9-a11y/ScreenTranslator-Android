@@ -585,7 +585,7 @@ class TranslationOverlayView(
             val frame = currentFrame
             if (frame != null && frame.displayMode == DisplayMode.MANGA_INPLACE) {
                 for (item in frame.items) {
-                    if (item.region.status == RegionStatus.TYPESET_READY) {
+                    if (item.region.status == RegionStatus.TYPESET_READY || item.region.status == RegionStatus.SFX_CAPTION) {
                         val rendered = listOfNotNull(item.patchScreenBox, item.screenTypesetBox)
                             .filterNot { it.isEmpty }
                             .reduceOrNull(PixelBox::union)
@@ -605,6 +605,9 @@ class TranslationOverlayView(
                 }
             } else {
                 planned.forEach { add(it.box) }
+                frame?.items?.forEach { item ->
+                    if (item.region.status == RegionStatus.SFX_CAPTION) item.screenTypesetBox?.let(::add)
+                }
                 if (frame?.debugEnabled == true) {
                     for (item in frame.items) {
                         listOfNotNull(
@@ -665,6 +668,7 @@ class TranslationOverlayView(
                     DisplayMode.COMPAT_CARD -> {
                         ensureCompatLayout()
                         drawCompatCards(canvas)
+                        frame.items.forEach { if (it.region.status == RegionStatus.SFX_CAPTION) drawSingleInPlaceText(canvas, it) }
                     }
                 }
                 if (frame.debugEnabled) {
@@ -837,13 +841,16 @@ class TranslationOverlayView(
     }
 
     private fun drawSingleInPlaceText(canvas: Canvas, item: InPlaceRenderItem) {
-        if (item.region.status != RegionStatus.TYPESET_READY || item.lines.isEmpty()) return
+        if (item.lines.isEmpty() || (item.region.status != RegionStatus.TYPESET_READY &&
+                item.region.status != RegionStatus.SFX_CAPTION)) return
         inPlaceTextPaint.clearShadowLayer()
         inPlaceTextPaint.textAlign = Paint.Align.LEFT
         inPlaceTextPaint.textSize = item.fontSizePx
         val strokeColor = item.textStrokeColor
         val strokeWidth = item.textStrokeWidthPx
-        val clipBox = item.screenBubbleBounds?.takeUnless { it.isEmpty }
+        val clipBox = (if (item.region.status == RegionStatus.SFX_CAPTION) {
+            item.screenTypesetBox
+        } else item.screenBubbleBounds)?.takeUnless { it.isEmpty }
         if (clipBox != null) {
             canvas.save()
             canvas.clipRect(
@@ -883,10 +890,12 @@ class TranslationOverlayView(
     private fun buildTightSliceSpecs(): List<SliceRenderSpec> {
         val screen = fullScreenBounds()
         val frame = currentFrame
-        if (frame != null && frame.displayMode == DisplayMode.MANGA_INPLACE) {
-            val specs = mutableListOf<SliceRenderSpec>()
+        val specs = mutableListOf<SliceRenderSpec>()
+        if (frame != null) {
             frame.items.forEachIndexed { index, item ->
-                if (item.region.status != RegionStatus.TYPESET_READY) return@forEachIndexed
+                if (item.region.status != RegionStatus.SFX_CAPTION &&
+                    (frame.displayMode != DisplayMode.MANGA_INPLACE || item.region.status != RegionStatus.TYPESET_READY)
+                ) return@forEachIndexed
                 val patch = activePatchesByItemIndex[index]
                 if (patch == null && item.lines.isEmpty()) return@forEachIndexed
                 val strokePad = if (item.textStrokeWidthPx > 0f) {
@@ -903,16 +912,15 @@ class TranslationOverlayView(
                     specs.add(SliceRenderSpec.InPlaceItem(windowBox, item, patch))
                 }
             }
-            return specs
         }
         if (needsCompatLayout()) {
             ensureCompatLayout()
-            return planned.mapNotNull { layout ->
+            return specs + planned.mapNotNull { layout ->
                 val windowBox = layout.box.expand(2, 2).intersect(screen) ?: return@mapNotNull null
                 if (windowBox.isEmpty) null else SliceRenderSpec.CompatCard(windowBox, layout)
             }
         }
-        return emptyList()
+        return specs
     }
 
     private fun syncTightSliceWindows(): Boolean {
@@ -1267,6 +1275,7 @@ class TranslationOverlayView(
     }
 
     private fun debugStatusCode(status: RegionStatus): String = when (status) {
+        RegionStatus.SFX_CAPTION -> "SFX"
         RegionStatus.TYPESET_READY -> "OK"
         RegionStatus.FALLBACK_UNRELIABLE_BUBBLE -> "BBL"
         RegionStatus.FALLBACK_UNRELIABLE_TEXT -> "TXT"
@@ -1318,7 +1327,10 @@ class TranslationOverlayView(
         val frame = currentFrame
         if (frame != null) {
             if (frame.compatBlocks.isNotEmpty()) {
-                return frame.compatBlocks.filter { it.translatedText.isNotBlank() }.map { block ->
+                return frame.compatBlocks.filter {
+                    it.translatedText.isNotBlank() &&
+                        frame.items.getOrNull(it.id - 1)?.region?.status != RegionStatus.SFX_CAPTION
+                }.map { block ->
                     LayoutBlockInput(
                         id = block.id,
                         originalText = block.originalText,
@@ -1331,7 +1343,7 @@ class TranslationOverlayView(
             }
             return frame.items.mapIndexedNotNull { index, item ->
                 val text = item.region.translatedText
-                if (text.isBlank()) return@mapIndexedNotNull null
+                if (text.isBlank() || item.region.status == RegionStatus.SFX_CAPTION) return@mapIndexedNotNull null
                 LayoutBlockInput(
                     id = index,
                     originalText = item.region.mergedSourceText.ifBlank { item.region.rawOcrText },
@@ -1403,7 +1415,28 @@ class TranslationOverlayView(
     private fun updateToolbarPosition(syncLayout: Boolean) {
         val safe = safeScreenBounds(fullScreenBounds())
         val nextY = safe.top + dp(6)
-        if (toolbarParams.y == nextY) return
+        // In landscape the centered toolbar may obscure the source effect itself.
+        val frame = currentFrame
+        val affected = frame?.items.orEmpty().filter {
+            it.region.status == RegionStatus.SFX_CAPTION && it.screenSourceBox.top < nextY + dp(42)
+        }
+        var nextX = 0
+        if (affected.isNotEmpty() && safe.width > safe.height) {
+            val unspecified = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+            toolbarWindow.measure(unspecified, unspecified)
+            val half = (toolbarWindow.measuredWidth + 1) / 2
+            val center = fullScreenBounds().centerX
+            val positions = listOf(center, safe.left + half + dp(6), safe.right - half - dp(6))
+            val chosen = positions.firstOrNull { cx ->
+                val box = PixelBox(cx - half, nextY, cx + half, nextY + toolbarWindow.measuredHeight)
+                box.intersect(safe) == box && frame?.items.orEmpty().none {
+                    it.screenSourceBox.intersect(box) != null || it.screenTypesetBox?.intersect(box) != null
+                }
+            }
+            if (chosen != null) nextX = chosen - center
+        }
+        if (toolbarParams.y == nextY && toolbarParams.x == nextX) return
+        toolbarParams.x = nextX
         toolbarParams.y = nextY
         if (syncLayout && toolbarAttached && toolbarWindow.isAttachedToWindow) {
             windowManager?.let { wm ->
@@ -1506,6 +1539,7 @@ class TranslationOverlayView(
         val translatedCount = TranslationContentFilter.countTranslatedSuccess(frame.items.map { it.region })
         val typesetCount = frame.items.count { it.region.status == RegionStatus.TYPESET_READY }
         val keptOriginalCount = (totalCandidates - filteredCount - typesetCount).coerceAtLeast(0)
+        val captionCount = frame.items.count { it.region.status == RegionStatus.SFX_CAPTION }
         val bgProtectedCount = frame.items.count { it.region.status == RegionStatus.FALLBACK_COMPLEX_BG }
         val unreliableCount = frame.items.count { it.region.status == RegionStatus.FALLBACK_UNRELIABLE_BUBBLE }
         val unreliableTextCount = frame.items.count { it.region.status == RegionStatus.FALLBACK_UNRELIABLE_TEXT }
@@ -1515,7 +1549,7 @@ class TranslationOverlayView(
         return buildString {
             append("翻译引擎：$engineName\n")
             append("全页统计：检测候选 $totalCandidates · OCR 有结果 $recognizedCount · 过滤未送译 $filteredCount · 已翻译 $translatedCount · 已提交嵌字 $typesetCount · 保留原文 $keptOriginalCount\n")
-            append("保留细分：背景保护 $bgProtectedCount · 边界不可靠 $unreliableCount · 文本质量 $unreliableTextCount · 空间不足 $overflowCount · 翻译失败 $failedCount")
+            append("保留细分：旁注 $captionCount · 背景保护 $bgProtectedCount · 边界不可靠 $unreliableCount · 文本质量 $unreliableTextCount · 空间不足 $overflowCount · 翻译失败 $failedCount")
             if (rawSummary != null) {
                 append("\n$rawSummary")
             }
@@ -1671,7 +1705,7 @@ class TranslationOverlayView(
     }
 
     private fun statusBadgeBgColor(status: RegionStatus): Int = when (status) {
-        RegionStatus.TYPESET_READY -> 0xFF064E3B.toInt()
+        RegionStatus.SFX_CAPTION, RegionStatus.TYPESET_READY -> 0xFF064E3B.toInt()
         RegionStatus.FALLBACK_TRANSLATION_FAILED -> 0xFF7F1D1D.toInt()
         RegionStatus.FILTERED_NON_BODY -> 0xFF334155.toInt()
         RegionStatus.FALLBACK_UNRELIABLE_BUBBLE,
@@ -1681,7 +1715,7 @@ class TranslationOverlayView(
     }
 
     private fun statusBadgeTextColor(status: RegionStatus): Int = when (status) {
-        RegionStatus.TYPESET_READY -> 0xFFA7F3D0.toInt()
+        RegionStatus.SFX_CAPTION, RegionStatus.TYPESET_READY -> 0xFFA7F3D0.toInt()
         RegionStatus.FALLBACK_TRANSLATION_FAILED -> 0xFFFECACA.toInt()
         RegionStatus.FILTERED_NON_BODY -> 0xFFCBD5E1.toInt()
         RegionStatus.FALLBACK_UNRELIABLE_BUBBLE,

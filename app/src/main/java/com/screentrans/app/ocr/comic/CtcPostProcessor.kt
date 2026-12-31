@@ -32,8 +32,19 @@ object CtcPostProcessor {
         insertKoreanBlankSpaces: Boolean = false,
         isProbabilities: Boolean = false
     ): CtcDecodeResult {
-        require(blankIndex in 0 until vocabSize)
         require(timeSteps.toLong() * vocabSize == logits.size.toLong())
+        return decodeBatchItem(logits, 0, timeSteps, vocabSize, alphabet, blankIndex,
+            insertKoreanBlankSpaces, isProbabilities)
+    }
+
+    // Read one [T,V] region in the shared [B,T,V] result without copying its logits.
+    internal fun decodeBatchItem(
+        logits: FloatArray, startOffset: Int, timeSteps: Int, vocabSize: Int,
+        alphabet: List<String>, blankIndex: Int, insertKoreanBlankSpaces: Boolean, isProbabilities: Boolean
+    ): CtcDecodeResult {
+        require(blankIndex in 0 until vocabSize)
+        require(startOffset >= 0 && timeSteps >= 0 &&
+            startOffset + timeSteps.toLong() * vocabSize <= logits.size)
         require(alphabet.size == vocabSize || alphabet.size == vocabSize - 1)
 
         val glyphs = mutableListOf<CtcGlyph>()
@@ -53,7 +64,7 @@ object CtcPostProcessor {
         }
 
         for (step in 0 until timeSteps) {
-            val offset = step * vocabSize
+            val offset = startOffset + step * vocabSize
             var winner = 0
             var best = Float.NEGATIVE_INFINITY
             var second = Float.NEGATIVE_INFINITY

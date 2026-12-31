@@ -26,6 +26,12 @@ class FloatArrayPool(
     private var retained = 0
 
     @Synchronized
+    fun clear() {
+        idle.clear()
+        retained = 0
+    }
+
+    @Synchronized
     fun acquire(size: Int): FloatArray {
         val index = idle.indexOfLast { it.size == size }
         if (index < 0) return FloatArray(size)

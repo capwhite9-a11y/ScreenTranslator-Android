@@ -132,14 +132,28 @@ object TextBlockMerger {
         val mainUnits = units.filter { it !in smallNoteSet }.sortedWith(structuredUnitOrder)
 
         val rawMainGroups = groupMainStructuredUnits(mainUnits, screenWidth, script, image)
+        // The expanded bounds of a recovered cross-panel effect can touch another
+        // effect by just a few pixels. It is not evidence for a row of body text.
+        val glowBoxes = detectorHints?.lines.orEmpty().filter {
+            it.glowBounds == it.bounds && it.bubbleId == null
+        }.mapTo(HashSet()) { it.bounds }
+        fun isGlowEffect(group: StructuredGroup): Boolean {
+            if (group.lineCount != 1 || group.partsInOrder.size != 1 || group.box !in glowBoxes) return false
+            val text = group.partsInOrder.single().rawText.trim()
+            return text.length in 2..6 && text.count { it in '가'..'힣' } >= 2 &&
+                text.all { it in '가'..'힣' || it in "!?…~ " }
+        }
+        val bodyGroups = if (glowBoxes.isEmpty()) rawMainGroups else rawMainGroups.filterNot(::isGlowEffect)
         val mainGroups = rawMainGroups.map { group ->
+            val glow = isGlowEffect(group)
             val role = when {
-                isSfxOrDisplayGroup(group, rawMainGroups, screenWidth, screenHeight) -> RegionRole.SFX_OR_DISPLAY
+                glow || isSfxOrDisplayGroup(group, bodyGroups, screenWidth, screenHeight) -> RegionRole.SFX_OR_DISPLAY
                 image != null && detectRectangularNarrationBox(image, group.box) -> RegionRole.NARRATION
                 else -> RegionRole.DIALOGUE
             }
             val roleReason = when (role) {
-                RegionRole.SFX_OR_DISPLAY -> "role=SFX_OR_DISPLAY(isolated_oversized_or_tilted_onomatopoeia)"
+                RegionRole.SFX_OR_DISPLAY -> if (glow) "role=SFX_OR_DISPLAY(recovered_glow)"
+                    else "role=SFX_OR_DISPLAY(isolated_oversized_or_tilted_onomatopoeia)"
                 RegionRole.NARRATION -> "role=NARRATION(rect_border)"
                 RegionRole.DIALOGUE -> {
                     val maxTilt = group.partsInOrder.maxOfOrNull { polygonTiltDegrees(it.polygon) } ?: 0.0
@@ -1090,7 +1104,20 @@ object TextBlockMerger {
         val medianDim = dims[dims.size / 2]
         val dim = groupGlyphDim(group)
 
-        if (dim >= absOversizedThreshold && !hasCloseSameSizeGroupPeer(group, allMainGroups)) {
+        val sameSizePagePeers = allMainGroups.count { other ->
+            if (other === group) return@count false
+            val otherDim = groupGlyphDim(other)
+            maxOf(dim, otherDim) <= 1.35 * minOf(dim, otherDim)
+        }
+        val matchesPageBodyFont = allMainGroups.size >= 3 &&
+            sameSizePagePeers >= 2 &&
+            dim <= 1.35 * medianDim &&
+            dim < 0.11 * minScreen
+
+        if (dim >= absOversizedThreshold &&
+            !matchesPageBodyFont &&
+            !hasCloseSameSizeGroupPeer(group, allMainGroups)
+        ) {
             return true
         }
         if (allMainGroups.size >= 2 &&

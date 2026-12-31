@@ -12,6 +12,7 @@ import com.screentrans.app.model.PixelBox
 import com.screentrans.app.model.Point2i
 import com.screentrans.app.model.RegionDiagnostics
 import com.screentrans.app.model.RegionStatus
+import com.screentrans.app.model.RegionRole
 import com.screentrans.app.model.TextRegion
 import com.screentrans.app.model.TranslatedOverlayBlock
 import com.screentrans.app.model.TypesetLine
@@ -160,6 +161,22 @@ object MangaInPlaceEngine {
                     )
                 )
             }
+        }
+
+        // Place captions last so later bubble repairs can never cover them.
+        // Mode changes reuse this frame, so prepare the same protected captions in either mode.
+        val occupied = renderItems.flatMap {
+            listOfNotNull(it.screenSourceBox, it.screenTypesetBox, it.patchScreenBox, it.screenBubbleBounds)
+        }.toMutableList()
+        for ((index, item) in renderItems.withIndex()) {
+            val r = item.region
+            if (r.role != RegionRole.SFX_OR_DISPLAY ||
+                (r.status != RegionStatus.FALLBACK_COMPLEX_BG && r.status != RegionStatus.FALLBACK_UNRELIABLE_BUBBLE) ||
+                evaluateTextQualityGuard(r, r.backgroundKind, r.unrecognizedInkRatio) != null) continue
+            val caption = SfxCaption.place(item, image, contentBounds, meta, occupied, density, measureWidth, lineHeight)
+                ?: continue
+            renderItems[index] = caption
+            occupied.add(requireNotNull(caption.screenTypesetBox))
         }
 
         return InPlaceRenderFrame(

@@ -39,6 +39,7 @@ import com.screentrans.app.model.DisplayMode
 import com.screentrans.app.model.FrameCaptureMetadata
 import com.screentrans.app.model.InPlaceRenderFrame
 import com.screentrans.app.model.LangCode
+import com.screentrans.app.translator.OfflineSfxGlossary
 import com.screentrans.app.model.OcrScript
 import com.screentrans.app.model.PixelBox
 import com.screentrans.app.model.RegionDiagnostics
@@ -1116,8 +1117,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
             isOnlineTarget -> "在线 API（本帧已全部过滤）"
             else -> "本机离线（本帧已全部过滤）"
         }
-        _lastActiveEngineLabel.value = effectiveEngineLabel
-
+        var effectTerms = 0
         val sentById = outcome?.requestedInputsById.orEmpty()
         val translatedRegions = b3Plan.allRegionsForDisplay.map { region ->
             if (region.status == RegionStatus.FILTERED_NON_BODY) {
@@ -1134,7 +1134,11 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
                     )
                 )
             } else {
-                val translated = outcome?.translationsById?.get(region.regionId)?.trim().orEmpty()
+                val raw = outcome?.translationsById?.get(region.regionId)?.trim().orEmpty()
+                val term = if (raw.isEmpty() || isOnlineTarget) null
+                    else offlineSfxGlossary.lookup(region, config.targetLang, outcome?.engineId)
+                if (term != null) effectTerms++
+                val translated = term ?: raw
                 region.copy(
                     sentToTranslatorText = sentById[region.regionId].orEmpty(),
                     translationEngineId = outcome?.engineId,
@@ -1147,6 +1151,8 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
             }
         }
 
+        val displayLabel = if (effectTerms > 0) "$effectiveEngineLabel · 效果词 $effectTerms 处" else effectiveEngineLabel
+        _lastActiveEngineLabel.value = displayLabel
         val density = (if (::displayContext.isInitialized) displayContext else this)
             .resources.displayMetrics.density
         val latestConfig = session
@@ -1157,7 +1163,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
                 image = frameArgb,
                 meta = frame.meta,
                 regions = translatedRegions,
-                engineLabel = effectiveEngineLabel,
+                engineLabel = displayLabel,
                 displayMode = latestConfig.displayMode,
                 debugEnabled = latestConfig.debugOverlayEnabled,
                 density = density,
@@ -1189,7 +1195,15 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
                 add(item.region.translatedText.trim())
             }
         })
-        return OverlayRenderPayload(listOf(renderFrame), signature, effectiveEngineLabel)
+        return OverlayRenderPayload(listOf(renderFrame), signature, displayLabel)
+    }
+
+    private val offlineSfxGlossary = OfflineSfxGlossary {
+        try {
+            assets.open("ko_sfx_zh_cn.tsv").bufferedReader().use { it.readText() }
+        } catch (_: java.io.IOException) {
+            ""
+        }
     }
 
     override fun showOverlay(payload: OverlayRenderPayload<InPlaceRenderFrame>) {

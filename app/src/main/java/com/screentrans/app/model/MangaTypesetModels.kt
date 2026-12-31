@@ -48,6 +48,7 @@ enum class RegionRole {
 enum class RegionStatus(val label: String) {
     /** 已提交补丁与中文绘制（不代表擦除质量已外部目视验净） */
     TYPESET_READY("已提交原位嵌字"),
+    SFX_CAPTION("效果字旁注（保留原画）"),
     FALLBACK_UNRELIABLE_BUBBLE("保留原文（气泡边界不可靠）"),
     FALLBACK_COMPLEX_BG("保留原文（复杂背景/线稿保护）"),
     FALLBACK_TEXT_OVERFLOW("保留原文（气泡空间不足，见全文）"),
@@ -392,7 +393,14 @@ data class DetectorLineHint(
     val bounds: PixelBox,
     val bubbleId: Int? = null,
     val confidence: Float = 1f,
-    val glyphMask: Mask2D? = null
+    val glyphMask: Mask2D? = null,
+    /** Optional Korean recognition input only. Never project this into a repair mask. */
+    val glowInput: ArgbImage? = null,
+    val glowBounds: PixelBox? = null,
+    val doubleVowelArm: Boolean = false,
+    val joinedFragments: Boolean = false,
+    /** No detector evidence. Only the Korean recognizer may accept this prepared input. */
+    val supplementalGlow: Boolean = false
 )
 
 data class ComicDetectorHints(

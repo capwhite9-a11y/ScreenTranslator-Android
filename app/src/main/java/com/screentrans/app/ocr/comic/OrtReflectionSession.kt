@@ -51,6 +51,66 @@ internal class DirectFloatBufferPool(private val maxCapFloats: Int = 8 * 1024 * 
     }
 }
 
+// XNNPACK has its own pool. Keep ORT workers available for CPU ops without spinning.
+private fun xnnpackOrtThreads(options: AutoCloseable, threads: Int): Int {
+    val configured = runCatching {
+        options.javaClass.getMethod("addConfigEntry", String::class.java, String::class.java)
+            .invoke(options, "session.intra_op.allow_spinning", "0")
+    }.isSuccess
+    return if (!configured && threads > 1) 1 else threads
+}
+
+internal fun <O : AutoCloseable, T : Any> withOrtSessionOptions(
+    type: Class<O>,
+    intraOpThreads: Int,
+    useNnapi: Boolean,
+    useXnnpack: Boolean,
+    create: (String, O) -> T
+): T {
+    // Providers can fail at session creation. Give each attempt fresh options.
+    fun attempt(provider: String, register: (O) -> Unit): T {
+        val options = type.getConstructor().newInstance()
+        try {
+            val threads = if (provider == "xnnpack") xnnpackOrtThreads(options, intraOpThreads) else intraOpThreads
+            type.getMethod("setIntraOpNumThreads", Integer.TYPE).invoke(options, threads)
+            runCatching {
+                val level = Class.forName(type.name + "\$OptLevel")
+                type.getMethod("setOptimizationLevel", level)
+                    .invoke(options, level.getField("ALL_OPT").get(null))
+            }
+            register(options)
+            return create(provider, options)
+        } catch (failure: Throwable) {
+            runCatching { options.close() }.exceptionOrNull()?.let(failure::addSuppressed)
+            throw failure
+        }
+    }
+
+    if (useNnapi) runCatching {
+        attempt("nnapi") { type.getMethod("addNnapi").invoke(it) }
+    }.getOrNull()?.let { return it }
+    if (useXnnpack) {
+        runCatching {
+            val add = type.getMethod("addXnnpack", Map::class.java)
+            val config = mapOf("intra_op_num_threads" to intraOpThreads.toString())
+            attempt("xnnpack") { add.invoke(it, config) }
+        }.recoverCatching {
+            val add = type.getMethod("addXnnpack")
+            attempt("xnnpack") { add.invoke(it) }
+        }.getOrNull()?.let { return it }
+    }
+    return attempt("cpu") {}
+}
+
+// OnnxTensor.getFloatBuffer() returns a detached copy in ORT 1.20. Reuse its
+// complete heap array. Partial views and direct buffers still need an exact copy.
+internal fun detachedOutputData(buffer: FloatBuffer): FloatArray {
+    if (buffer.hasArray() && buffer.position() == 0 && buffer.arrayOffset() == 0 &&
+        buffer.remaining() == buffer.array().size
+    ) return buffer.array()
+    return FloatArray(buffer.remaining()).also { buffer.duplicate().get(it) }
+}
+
 class OrtReflectionSession private constructor(
     private val env: Any,
     private val options: AutoCloseable,
@@ -76,41 +136,12 @@ class OrtReflectionSession private constructor(
                 val env = environment()
                 check(modelFile.isFile) { "Missing ORT model: $modelFile" }
                 val type = Class.forName("ai.onnxruntime.OrtSession\$SessionOptions")
+                    .asSubclass(AutoCloseable::class.java)
                 val create = env.javaClass.getMethod("createSession", String::class.java, type)
-                // Some builds reject a registered provider only at session creation.
-                // Give each attempt fresh options so CPU fallback is independent.
-                fun attempt(provider: String, register: (AutoCloseable) -> Unit): OrtReflectionSession {
-                    val options = type.getConstructor().newInstance() as AutoCloseable
-                    try {
-                        type.getMethod("setIntraOpNumThreads", Integer.TYPE).invoke(options, intraOpThreads)
-                        runCatching {
-                            val level = Class.forName(type.name + "\$OptLevel")
-                            type.getMethod("setOptimizationLevel", level)
-                                .invoke(options, level.getField("ALL_OPT").get(null))
-                        }
-                        register(options)
-                        val session = create.invoke(env, modelFile.absolutePath, options) as AutoCloseable
-                        return OrtReflectionSession(env, options, session, provider)
-                    } catch (failure: Throwable) {
-                        runCatching { options.close() }.exceptionOrNull()?.let(failure::addSuppressed)
-                        throw failure
-                    }
+                return withOrtSessionOptions(type, intraOpThreads, useNnapi, useXnnpack) { provider, options ->
+                    val session = create.invoke(env, modelFile.absolutePath, options) as AutoCloseable
+                    OrtReflectionSession(env, options, session, provider)
                 }
-
-                if (useNnapi) runCatching {
-                    attempt("nnapi") { type.getMethod("addNnapi").invoke(it) }
-                }.getOrNull()?.let { return it }
-                if (useXnnpack) {
-                    runCatching {
-                        val add = type.getMethod("addXnnpack", Map::class.java)
-                        val config = mapOf("intra_op_num_threads" to intraOpThreads.toString())
-                        attempt("xnnpack") { add.invoke(it, config) }
-                    }.recoverCatching {
-                        val add = type.getMethod("addXnnpack")
-                        attempt("xnnpack") { add.invoke(it) }
-                    }.getOrNull()?.let { return it }
-                }
-                return attempt("cpu") {}
             } catch (e: LinkageError) {
                 throw IllegalStateException("ORT native runtime unavailable", e)
             } catch (e: ReflectiveOperationException) {
@@ -156,9 +187,7 @@ class OrtReflectionSession private constructor(
         val shape = info.javaClass.getMethod("getShape").invoke(info) as LongArray
         val buffer = output.javaClass.getMethod("getFloatBuffer").invoke(output) as? FloatBuffer
             ?: error("Expected a floating-point tensor")
-        val data = FloatArray(buffer.remaining())
-        buffer.get(data)
-        return OrtFloatTensorResult(data, shape.copyOf())
+        return OrtFloatTensorResult(detachedOutputData(buffer), shape.copyOf())
     }
 
     @Synchronized

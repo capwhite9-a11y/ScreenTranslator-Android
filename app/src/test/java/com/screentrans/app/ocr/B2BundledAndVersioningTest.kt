@@ -1,6 +1,7 @@
 package com.screentrans.app.ocr
 
 import com.screentrans.app.model.OcrScript
+import com.screentrans.app.ocr.comic.ComicRuntimeFactory
 import com.screentrans.app.ocr.model.BundledAssetSource
 import com.screentrans.app.ocr.model.BundledModelRepository
 import com.screentrans.app.ocr.model.ModelDownloadError
@@ -406,6 +407,100 @@ class B2BundledAndVersioningTest {
             assertEquals(1, assets.count("ko/recognizer.ort"))
         } finally {
             pool.shutdownNow()
+        }
+    }
+
+    private fun localZip(text: String) = createZip(
+        mapOf("detector.ort" to "det", "recognizer.ort" to text, "vocab.txt" to text, "config.json" to "{}")
+    )
+
+    private fun localEntry(zip: File, script: OcrScript = OcrScript.JAPANESE) = packEntry(
+        zip, id = "local-${script.name.lowercase()}", version = "local-${sha256(zip.readBytes()).take(8)}",
+        scripts = setOf(script), source = ModelSource.IMPORTED
+    ).copy(fileName = "comic-${script.name.lowercase()}.zip", downloadUrl = "https://local.invalid/import")
+
+    @Test
+    fun safImportOverridesOnlyMatchingScriptsAndSurvivesManagerRestart() {
+        val repo = BundledModelRepository(modelsRoot, buildFullFakeAssets())
+        val writer = ModelPackManager(modelsRoot, bundledRepo = repo)
+        val zip = localZip("漫画")
+        val local = localEntry(zip)
+        writer.importLocalPack(local, zip).getOrThrow()
+
+        val reader = ModelPackManager(modelsRoot, bundledRepo = repo)
+        assertTrue(ModelVersionPolicy.compareSemVer(local.version, "5.0.1") < 0)
+        val selected = reader.selectedPackFor(OcrScript.JAPANESE) as ModelPackManager.SelectedPack.External
+        assertEquals(local, selected.item.entry)
+        assertEquals("5.0.1", selected.releaseVersion)
+        assertEquals("ext:${local.sha256}", reader.detectorFingerprintFor(OcrScript.JAPANESE))
+        requireNotNull(reader.acquire(OcrScript.JAPANESE)).use {
+            assertEquals(ModelSource.IMPORTED, it.source)
+            assertEquals("漫画", reader.acquireUnpackedBundle(it).recognizerModel.readText())
+            assertFalse(writer.uninstallPack(local.id))
+        }
+        for (script in listOf(OcrScript.CHINESE, OcrScript.KOREAN)) {
+            requireNotNull(reader.acquire(script)).use { assertEquals(ModelSource.BUNDLED, it.source) }
+        }
+        assertTrue(writer.uninstallPack(local.id))
+        requireNotNull(reader.acquire(OcrScript.JAPANESE)).use { assertEquals(ModelSource.BUNDLED, it.source) }
+    }
+
+    @Test
+    fun latestImportWinsRegardlessOfHashAndReimportReselectsCachedZip() {
+        val repo = BundledModelRepository(modelsRoot, buildFullFakeAssets())
+        val writer = ModelPackManager(modelsRoot, bundledRepo = repo)
+        val reader = ModelPackManager(modelsRoot, bundledRepo = repo)
+        val cache = ComicRuntimeFactory.BundleConfigCache(reader)
+        val (a, b) = listOf(localZip("甲") to "甲", localZip("乙") to "乙")
+            .sortedByDescending { localEntry(it.first).version }
+        for ((zip, text) in listOf(a, b, a)) {
+            val local = localEntry(zip)
+            writer.importLocalPack(local, zip).getOrThrow()
+            requireNotNull(reader.acquire(OcrScript.JAPANESE)).use {
+                assertEquals(local, it.entry)
+                assertEquals(text, cache.resolveBundle(it).recognizerModel.readText())
+                assertEquals(listOf(text), cache.resolveConfig(it).alphabet)
+            }
+        }
+        assertEquals(2, reader.listInstalledPacks().size)
+        assertTrue(reader.restoreBundledForScript(OcrScript.JAPANESE))
+        requireNotNull(writer.acquire(OcrScript.JAPANESE)).use { assertEquals(ModelSource.BUNDLED, it.source) }
+    }
+
+    @Test
+    fun malformedReplacementKeepsWorkingImportAndQuarantineFallsBackToBundled() {
+        val repo = BundledModelRepository(modelsRoot, buildFullFakeAssets())
+        val manager = ModelPackManager(modelsRoot, bundledRepo = repo)
+        val zip = localZip("韓")
+        val local = localEntry(zip, OcrScript.KOREAN)
+        manager.importLocalPack(local, zip).getOrThrow()
+        val invalid = createZip(mapOf("detector.ort" to "incomplete"))
+        assertTrue(manager.importLocalPack(localEntry(invalid, OcrScript.KOREAN), invalid).isFailure)
+        assertEquals(local, manager.listInstalledPacks().single().entry)
+        requireNotNull(manager.acquire(OcrScript.KOREAN)).use { assertEquals(local, it.entry) }
+        repeat(ModelHealthTracker.QUARANTINE_THRESHOLD) {
+            ModelHealthTracker.recordRuntimeFailure(local.id, local.version)
+        }
+        requireNotNull(manager.acquire(OcrScript.KOREAN)).use { assertEquals(ModelSource.BUNDLED, it.source) }
+    }
+
+    @Test
+    fun releaseUpdatesCompareNumericVersionsAndLeaveOtherScriptsAlone() {
+        val repo = BundledModelRepository(modelsRoot, buildFullFakeAssets())
+        val manager = ModelPackManager(modelsRoot, bundledRepo = repo)
+        val zip = localZip("中")
+        val local = localEntry(zip, OcrScript.CHINESE)
+        manager.importLocalPack(packEntry(zip, version = "5.0.2"), zip).getOrThrow()
+        manager.importLocalPack(local, zip).getOrThrow()
+        assertEquals("5.0.2", manager.selectedPackFor(OcrScript.CHINESE)?.releaseVersion)
+        requireNotNull(manager.acquire(OcrScript.CHINESE)).use { assertEquals(local, it.entry) }
+        requireNotNull(manager.acquire(OcrScript.JAPANESE)).use { assertEquals("5.0.2", it.entry.version) }
+
+        manager.importLocalPack(packEntry(zip, version = "5.0.10"), zip).getOrThrow()
+        requireNotNull(manager.acquire(OcrScript.CHINESE)).use { assertEquals("5.0.10", it.entry.version) }
+        val upgraded = BundledModelRepository(modelsRoot, buildFullFakeAssets(jpVersion = "5.1.0"))
+        requireNotNull(ModelPackManager(modelsRoot, bundledRepo = upgraded).acquire(OcrScript.CHINESE)).use {
+            assertEquals(ModelSource.BUNDLED, it.source)
         }
     }
 

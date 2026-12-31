@@ -29,13 +29,12 @@ import com.screentrans.app.model.OcrScript
 import com.screentrans.app.ocr.b3.LanguagePreferenceMigration
 import com.screentrans.app.ocr.b3.SourceScriptChoice
 import com.screentrans.app.ocr.comic.ComicRuntimeFactory
-import com.screentrans.app.ocr.model.BundledPackSpec
-import com.screentrans.app.ocr.model.InstalledPackInfo
 import com.screentrans.app.ocr.model.ModelHealthTracker
 import com.screentrans.app.ocr.model.ModelManifest
 import com.screentrans.app.ocr.model.ModelPackBundleExtractor
 import com.screentrans.app.ocr.model.ModelPackEntry
 import com.screentrans.app.ocr.model.ModelPackManager
+import com.screentrans.app.ocr.model.ModelPackManager.SelectedPack
 import com.screentrans.app.ocr.model.ModelSource
 import com.screentrans.app.ocr.model.ModelVersionPolicy
 import com.screentrans.app.ocr.model.classifyDownloadError
@@ -65,16 +64,6 @@ object B2ModelManagerDialog {
     private sealed class UpdateOutcome {
         data class UpToDate(val version: String) : UpdateOutcome()
         data class Installed(val entry: ModelPackEntry) : UpdateOutcome()
-    }
-
-    private data class ResolvedCardModel(
-        val activeExternal: InstalledPackInfo?,
-        val activeBundled: BundledPackSpec?
-    ) {
-        val isExternalActive: Boolean get() = activeExternal != null
-        val isBundledActive: Boolean get() = activeExternal == null && activeBundled != null
-        val isInstalledOrBundled: Boolean get() = activeExternal != null || activeBundled != null
-        val activeVersion: String? get() = activeExternal?.entry?.version ?: activeBundled?.version
     }
 
     private class ModelCardHolder(
@@ -475,47 +464,13 @@ object B2ModelManagerDialog {
             deleteExternalBtn.isEnabled = enabled
         }
 
-        fun resolveCardModel(
-            script: OcrScript,
-            installed: List<InstalledPackInfo>,
-            bundled: List<BundledPackSpec>
-        ): ResolvedCardModel {
-            val bestExternal = installed
-                .asSequence()
-                .filter { script in it.entry.scripts }
-                .filter { ModelVersionPolicy.isCompatible(it.entry.minEngineVersion, it.entry.modelFormat) }
-                .filter { !ModelHealthTracker.isQuarantined(it.entry.id, it.entry.version) }
-                .maxWithOrNull(
-                    Comparator { a, b ->
-                        val cmp = ModelVersionPolicy.compareSemVer(a.entry.version, b.entry.version)
-                        if (cmp != 0) cmp else a.generation.compareTo(b.generation)
-                    }
-                )
-            val bestBundled = bundled
-                .asSequence()
-                .filter { script in it.scripts }
-                .filter { ModelVersionPolicy.isCompatible(it.minEngineVersion, it.modelFormat) }
-                .filter { !ModelHealthTracker.isQuarantined(it.id, it.version) }
-                .maxWithOrNull(Comparator { a, b -> ModelVersionPolicy.compareSemVer(a.version, b.version) })
+        // The shared JP/ZH card follows the current script for single-script SAF overrides.
+        val jpZhScript = if (currentScript == OcrScript.CHINESE) OcrScript.CHINESE else OcrScript.JAPANESE
 
-            return when {
-                bestExternal != null && bestBundled != null -> {
-                    if (ModelVersionPolicy.compareSemVer(bestExternal.entry.version, bestBundled.version) >= 0) {
-                        ResolvedCardModel(activeExternal = bestExternal, activeBundled = bestBundled)
-                    } else {
-                        ResolvedCardModel(activeExternal = null, activeBundled = bestBundled)
-                    }
-                }
-                bestExternal != null -> ResolvedCardModel(activeExternal = bestExternal, activeBundled = null)
-                bestBundled != null -> ResolvedCardModel(activeExternal = null, activeBundled = bestBundled)
-                else -> ResolvedCardModel(activeExternal = null, activeBundled = null)
-            }
-        }
-
-        fun bindModelCard(holder: ModelCardHolder, resolved: ResolvedCardModel) {
-            when {
-                resolved.isExternalActive -> {
-                    val info = resolved.activeExternal!!
+        fun bindModelCard(holder: ModelCardHolder, resolved: SelectedPack?) {
+            when (resolved) {
+                is SelectedPack.External -> {
+                    val info = resolved.item
                     holder.badgeView.text = "已安装 · 外置"
                     applyBadgeStyle(holder.badgeView, colorPrimaryContainer, colorOnPrimaryContainer)
                     val sourceNote = if (info.entry.source == ModelSource.IMPORTED) " · 本地导入" else ""
@@ -525,8 +480,8 @@ object B2ModelManagerDialog {
                     holder.actionButton.text = "检查更新"
                     applyButtonStyle(holder.actionButton, filled = false)
                 }
-                resolved.isBundledActive -> {
-                    val spec = resolved.activeBundled!!
+                is SelectedPack.Bundled -> {
+                    val spec = resolved.spec
                     holder.badgeView.text = "已内置"
                     applyBadgeStyle(holder.badgeView, colorPrimaryContainer, colorOnPrimaryContainer)
                     holder.metaView.text = "版本 v${spec.version} · " +
@@ -595,8 +550,8 @@ object B2ModelManagerDialog {
             engineSummaryView.text = B2DiagnosticsFormatter.formatStatusSummary(overview)
 
             // Model cards
-            bindModelCard(jpCard, resolveCardModel(OcrScript.JAPANESE, installed, bundled))
-            bindModelCard(koCard, resolveCardModel(OcrScript.KOREAN, installed, bundled))
+            bindModelCard(jpCard, packs.selectedPackFor(jpZhScript))
+            bindModelCard(koCard, packs.selectedPackFor(OcrScript.KOREAN))
 
             // Storage stats
             val bundledCopyDesc = when {
@@ -684,13 +639,12 @@ object B2ModelManagerDialog {
             }
 
             val beforeInstalled = packs.listInstalledPacks()
-            val beforeBundled = packs.listBundledPacks()
-            val beforeResolved = resolveCardModel(targetScript, beforeInstalled, beforeBundled)
+            val beforeResolved = packs.selectedPackFor(targetScript)
 
             setActionsEnabled(false)
             holder.progressView.visibility = View.VISIBLE
             holder.progressView.setTextColor(colorOnSurfaceVariant)
-            holder.progressView.text = if (beforeResolved.isInstalledOrBundled) "正在检查更新…" else "正在检查模型源…"
+            holder.progressView.text = if (beforeResolved != null) "正在检查更新…" else "正在检查模型源…"
 
             scope.launch {
                 val result = withContext(Dispatchers.IO) {
@@ -720,9 +674,8 @@ object B2ModelManagerDialog {
                             )
                         }
 
-                        val currentVer = beforeResolved.activeVersion
-                        if (beforeResolved.isInstalledOrBundled &&
-                            currentVer != null &&
+                        val currentVer = beforeResolved?.releaseVersion
+                        if (currentVer != null &&
                             ModelVersionPolicy.compareSemVer(target.version, currentVer) <= 0
                         ) {
                             return@runCatching UpdateOutcome.UpToDate(currentVer)
@@ -821,7 +774,7 @@ object B2ModelManagerDialog {
         }
 
         jpCard.actionButton.setOnClickListener {
-            startCheckOrDownload(OcrScript.JAPANESE, "日语 / 中文 / 英文", jpCard)
+            startCheckOrDownload(jpZhScript, "日语 / 中文 / 英文", jpCard)
         }
         koCard.actionButton.setOnClickListener {
             startCheckOrDownload(OcrScript.KOREAN, "韩语 / 英文", koCard)
@@ -1020,13 +973,7 @@ object B2ModelManagerDialog {
                 source = ModelSource.IMPORTED
             )
             val packs = ModelPackManager(context.applicationContext)
-            val installedFile = packs.importLocalPack(entry, tempFile).getOrThrow()
-            try {
-                ModelPackBundleExtractor.extract(installedFile)
-            } catch (e: Exception) {
-                packs.uninstallPack(entry.id)
-                throw IllegalArgumentException("模型包结构校验失败（需包含 detector.ort / recognizer.ort / vocab.txt / config.json）：${e.message}", e)
-            }
+            packs.importLocalPack(entry, tempFile).getOrThrow()
             Result.success(entry)
         } catch (e: Exception) {
             Result.failure(e)

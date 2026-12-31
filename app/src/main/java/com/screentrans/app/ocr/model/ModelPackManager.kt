@@ -7,6 +7,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
@@ -150,10 +151,20 @@ class ModelPackManager(
         }
     }
 
-    private sealed class SelectedPack {
-        data class External(val item: Installed) : SelectedPack()
-        data class Bundled(val spec: BundledPackSpec) : SelectedPack()
+    internal sealed class SelectedPack {
+        // The release channel is independent of the user's local ZIP fingerprint.
+        abstract val releaseVersion: String?
+
+        data class External(val item: InstalledPackInfo, override val releaseVersion: String?) : SelectedPack()
+        data class Bundled(val spec: BundledPackSpec) : SelectedPack() {
+            override val releaseVersion: String get() = spec.version
+        }
     }
+
+    private fun Installed.info() = InstalledPackInfo(entry, file, generation, references[file] ?: 0)
+
+    internal fun selectedPackFor(script: OcrScript): SelectedPack? =
+        synchronized(references) { findBestForScript(script) }
 
     private fun BundledPackSpec.toModelPackEntry(): ModelPackEntry = ModelPackEntry(
         id = id,
@@ -169,11 +180,14 @@ class ModelPackManager(
     )
 
     private fun findBestForScript(script: OcrScript): SelectedPack? {
-        val bestExternal = inventory()
-            .asSequence()
+        val (imports, downloads) = inventory().asSequence()
             .filter { script in it.entry.scripts }
             .filter { ModelVersionPolicy.isCompatible(it.entry.minEngineVersion, it.entry.modelFormat) }
             .filter { !ModelHealthTracker.isQuarantined(it.entry.id, it.entry.version) }
+            .partition { it.entry.source == ModelSource.IMPORTED }
+        // SAF versions are content hashes. Their lexical order says nothing about user intent.
+        val latestImport = imports.maxByOrNull { it.generation }
+        val bestDownload = downloads
             .maxWithOrNull(
                 Comparator { a, b ->
                     val cmp = ModelVersionPolicy.compareSemVer(a.entry.version, b.entry.version)
@@ -187,18 +201,21 @@ class ModelPackManager(
             ?.filter { !ModelHealthTracker.isQuarantined(it.id, it.version) }
             ?.maxWithOrNull(Comparator { a, b -> ModelVersionPolicy.compareSemVer(a.version, b.version) })
 
+        val activeDownload = bestDownload?.takeIf {
+            bestBundled == null || ModelVersionPolicy.compareSemVer(it.entry.version, bestBundled.version) >= 0
+        }
+        // An explicit import overrides the APK and previous downloads for its scripts only.
+        // A subsequent manual release update can become active without deleting that import.
         return when {
-            bestExternal != null && bestBundled != null -> {
-                val cmp = ModelVersionPolicy.compareSemVer(bestExternal.entry.version, bestBundled.version)
-                if (cmp >= 0) SelectedPack.External(bestExternal) else SelectedPack.Bundled(bestBundled)
-            }
-            bestExternal != null -> SelectedPack.External(bestExternal)
+            latestImport != null && (bestDownload == null || latestImport.generation > bestDownload.generation) ->
+                SelectedPack.External(latestImport.info(), activeDownload?.entry?.version ?: bestBundled?.version)
+            activeDownload != null -> SelectedPack.External(activeDownload.info(), activeDownload.entry.version)
             bestBundled != null -> SelectedPack.Bundled(bestBundled)
             else -> null
         }
     }
 
-    fun isReady(script: OcrScript): Boolean = synchronized(references) { findBestForScript(script) != null }
+    fun isReady(script: OcrScript): Boolean = selectedPackFor(script) != null
 
     fun hasBundledPack(script: OcrScript): Boolean =
         bundledRepo?.listBundledPacks()?.any {
@@ -208,9 +225,7 @@ class ModelPackManager(
     fun listBundledPacks(): List<BundledPackSpec> = bundledRepo?.listBundledPacks().orEmpty()
 
     fun listInstalledPacks(): List<InstalledPackInfo> = synchronized(references) {
-        inventory().sortedByDescending { it.generation }.map {
-            InstalledPackInfo(it.entry, it.file, it.generation, references[it.file] ?: 0)
-        }
+        inventory().sortedByDescending { it.generation }.map { it.info() }
     }
 
     fun totalInstalledBytes(): Long = synchronized(references) { inventory().sumOf { it.entry.sizeBytes } }
@@ -362,7 +377,8 @@ class ModelPackManager(
                     "Incompatible model format=${entry.modelFormat} minEngineVersion=${entry.minEngineVersion}"
                 }
                 require(entry.sha256.equals(expectedSha256, ignoreCase = true))
-                install(entry)
+                // A remote manifest cannot designate itself a user import or an APK asset.
+                install(entry.copy(source = ModelSource.EXTERNAL))
             })
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -387,6 +403,17 @@ class ModelPackManager(
             Result.failure(e)
         }
 
+    private fun validateImportedZip(entry: ModelPackEntry, file: File) {
+        if (entry.source != ModelSource.IMPORTED || !entry.fileName.endsWith(".zip", ignoreCase = true)) return
+        try {
+            ModelPackBundleExtractor.extract(file)
+        } catch (e: Exception) {
+            throw IllegalArgumentException(
+                "模型包结构校验失败（需包含 detector.ort / recognizer.ort / vocab.txt / config.json）：${e.message}", e
+            )
+        }
+    }
+
     private fun install(entry: ModelPackEntry, sourceFile: File? = null): File {
         val metadata = entry.json()
         val key = MessageDigest.getInstance("SHA-256").digest(metadata.toString().toByteArray()).hex()
@@ -395,8 +422,23 @@ class ModelPackManager(
         if (target.exists()) {
             val existing = synchronized(references) { inventory().firstOrNull { it.dir == target } }
             val verified = existing != null && verifyFileSha256(finalFile, entry.sha256)
+            if (verified) validateImportedZip(entry, finalFile)
             synchronized(references) {
-                if (verified && finalFile.isFile) return finalFile
+                if (verified && finalFile.isFile) {
+                    if (entry.source == ModelSource.IMPORTED) {
+                        // Re-selecting A after importing B must promote A even if its ZIP is cached.
+                        val next = (inventory().maxOfOrNull { it.generation } ?: 0L) + 1
+                        val temp = Files.createTempFile(target.toPath(), ".entry-", ".tmp").toFile()
+                        try {
+                            temp.writeText(metadata.put("generation", next).toString())
+                            Files.move(temp.toPath(), File(target, ".entry").toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+                            publication++
+                        } finally {
+                            temp.delete()
+                        }
+                    }
+                    return finalFile
+                }
                 if (target.exists()) {
                     check(finalFile !in references)
                     check(deletePackTree(target))
@@ -412,6 +454,8 @@ class ModelPackManager(
             try {
                 val copy = sourceFile.copyTo(File(local, entry.fileName))
                 require(copy.length() == entry.sizeBytes && verifyFileSha256(copy, entry.sha256))
+                // Reject malformed replacements before publishing. Earlier versions share the same ID.
+                validateImportedZip(entry, copy)
                 publish(local, target, metadata)
                 return finalFile
             } finally {

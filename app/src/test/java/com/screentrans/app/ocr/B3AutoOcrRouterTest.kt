@@ -21,6 +21,7 @@ import com.screentrans.app.ocr.b3.OcrModelFamily
 import com.screentrans.app.ocr.b3.RegionTranslationDecision
 import com.screentrans.app.ocr.b3.SourceScriptChoice
 import com.screentrans.app.ocr.b3.looksSuspiciousForFamily
+import com.screentrans.app.ocr.b3.looksSuspiciousForLine
 import com.screentrans.app.ocr.b3.scoreCandidateText
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
@@ -815,5 +816,128 @@ class B3AutoOcrRouterTest {
         assertTrue(looksSuspiciousForFamily("기기기기", OcrModelFamily.KO_EN))
         assertFalse(looksSuspiciousForFamily("123", OcrModelFamily.JP_ZH_EN))
         assertFalse(looksSuspiciousForFamily("先生", OcrModelFamily.JP_ZH_EN))
+
+        // 宽检测框内仅残留单个标点（如 KO 模型吞掉日语/中文只剩 "!"/"?"）必须识别为可疑；
+        // 方框独立标点与纯数字框不受影响
+        val wideBox = PixelBox(188, 182, 452, 241) // 264x59, aspect=4.47
+        val squarePunctBox = PixelBox(100, 100, 148, 152) // 48x52, aspect=1.08
+        assertTrue(looksSuspiciousForLine("!", OcrModelFamily.KO_EN, wideBox))
+        assertTrue(looksSuspiciousForLine("?", OcrModelFamily.KO_EN, wideBox))
+        assertFalse(looksSuspiciousForLine("!", OcrModelFamily.KO_EN, squarePunctBox))
+        assertFalse(looksSuspiciousForLine("...", OcrModelFamily.KO_EN, wideBox))
+        assertFalse(looksSuspiciousForLine("12", OcrModelFamily.KO_EN, wideBox))
+    }
+
+    @Test
+    fun mixedPageWithUiIconNoiseNeverFlipFlopsToKoAndKeepsJapaneseStable() = runBlocking {
+        val driver = FakeB3ModelDriver(sharedDetector = true)
+        val memory = B3SessionMemory()
+        memory.recordValidPage(OcrModelFamily.JP_ZH_EN, DetectedRegionLanguage.JA, 0.85f)
+
+        // 复现 MuMu 实测：5 个混合气泡 + 1 个顶部图库图标噪声，导致 avgPrimaryScore < 0.58 触发探针
+        driver.scriptedLines = listOf(
+            ScriptedLine(DetectorLineHint(PixelBox(188, 182, 452, 241), bubbleId = 1, confidence = 0.99f), "おはよう！", "!"),
+            ScriptedLine(DetectorLineHint(PixelBox(735, 178, 1031, 243), bubbleId = 2, confidence = 0.99f), "", "안녕하세요!"),
+            ScriptedLine(DetectorLineHint(PixelBox(1236, 180, 1463, 241), bubbleId = 3, confidence = 0.99f), "HELLO!", "HELLO!"),
+            ScriptedLine(DetectorLineHint(PixelBox(321, 570, 672, 636), bubbleId = 4, confidence = 0.99f), "这里怎么回事?", "?"),
+            ScriptedLine(DetectorLineHint(PixelBox(1148, 567, 1272, 634), bubbleId = 5, confidence = 0.99f), "先生", ""),
+            ScriptedLine(DetectorLineHint(PixelBox(7, 0, 99, 86), bubbleId = 6, confidence = 0.98f), "", "")
+        )
+
+        val router = B3AutoOcrRouter(driver, memory)
+        repeat(5) { idx ->
+            val res = router.routeFrame(
+                image = whiteCanvas(1600, 900),
+                meta = frameMeta(100L + idx, 1600, 900),
+                choice = SourceScriptChoice.AUTO,
+                targetLang = LangCode.ZH_CN
+            )
+            assertEquals("Run $idx must stay on JP_ZH_EN without flip-flop", OcrModelFamily.JP_ZH_EN, res.summary.primaryFamily)
+            assertFalse("Run $idx should not flip primary to KO_EN", res.summary.switchedThisPage)
+            val texts = res.regions.map { it.mergedSourceText }.toSet()
+            assertTrue("Run $idx missing Japanese text", "おはよう！" in texts)
+            assertTrue("Run $idx missing Korean text", "안녕하세요!" in texts)
+            assertTrue("Run $idx missing English text", "HELLO!" in texts)
+            assertTrue("Run $idx missing Chinese text", "这里怎么回事?" in texts)
+            assertTrue("Run $idx missing Kanji text", "先生" in texts)
+        }
+    }
+
+    @Test
+    fun koPrimaryRescuesPunctuationTruncatedJapaneseAndSwitchesCleanly() = runBlocking {
+        val driver = FakeB3ModelDriver(sharedDetector = true)
+        val memory = B3SessionMemory()
+        memory.recordValidPage(OcrModelFamily.KO_EN, DetectedRegionLanguage.KO, 0.90f)
+
+        // 场景 1：KO 先验进入 5 气泡混合页，KO 把日/中气泡截断为 "!" / "?" -> 应判定可疑并稳定切至 JP_ZH_EN
+        driver.scriptedLines = listOf(
+            ScriptedLine(DetectorLineHint(PixelBox(188, 182, 452, 241), bubbleId = 1, confidence = 0.99f), "おはよう！", "!"),
+            ScriptedLine(DetectorLineHint(PixelBox(735, 178, 1031, 243), bubbleId = 2, confidence = 0.99f), "", "안녕하세요!"),
+            ScriptedLine(DetectorLineHint(PixelBox(1236, 180, 1463, 241), bubbleId = 3, confidence = 0.99f), "HELLO!", "HELLO!"),
+            ScriptedLine(DetectorLineHint(PixelBox(321, 570, 672, 636), bubbleId = 4, confidence = 0.99f), "这里怎么回事?", "?"),
+            ScriptedLine(DetectorLineHint(PixelBox(1148, 567, 1272, 634), bubbleId = 5, confidence = 0.99f), "先生", "")
+        )
+        val router = B3AutoOcrRouter(driver, memory)
+        val switched = router.routeFrame(
+            image = whiteCanvas(1600, 900),
+            meta = frameMeta(200L, 1600, 900),
+            choice = SourceScriptChoice.AUTO,
+            targetLang = LangCode.ZH_CN
+        )
+        assertTrue(switched.summary.switchedThisPage)
+        assertEquals(OcrModelFamily.JP_ZH_EN, switched.summary.primaryFamily)
+        val switchedTexts = switched.regions.map { it.mergedSourceText }.toSet()
+        assertEquals(setOf("おはよう！", "안녕하세요!", "HELLO!", "这里怎么回事?", "先生"), switchedTexts)
+
+        // 场景 2：韩语占优页（3 韩 1 日），KO 把日语气泡截断为 "!" -> 保持 KO 主模型但必须局部补识出日语
+        val koMemory = B3SessionMemory()
+        koMemory.recordValidPage(OcrModelFamily.KO_EN, DetectedRegionLanguage.KO, 0.92f)
+        driver.resetCounters()
+        driver.scriptedLines = listOf(
+            ScriptedLine(DetectorLineHint(PixelBox(100, 100, 400, 160), bubbleId = 1, confidence = 0.99f), "", "안녕하세요!"),
+            ScriptedLine(DetectorLineHint(PixelBox(100, 260, 400, 320), bubbleId = 2, confidence = 0.99f), "", "잠깐만요!"),
+            ScriptedLine(DetectorLineHint(PixelBox(100, 420, 400, 480), bubbleId = 3, confidence = 0.99f), "", "무슨 일이야?"),
+            ScriptedLine(DetectorLineHint(PixelBox(188, 580, 452, 639), bubbleId = 4, confidence = 0.99f), "おはよう！", "!")
+        )
+        val koRouter = B3AutoOcrRouter(driver, koMemory)
+        val koMajority = koRouter.routeFrame(
+            image = whiteCanvas(1600, 900),
+            meta = frameMeta(201L, 1600, 900),
+            choice = SourceScriptChoice.AUTO,
+            targetLang = LangCode.ZH_CN
+        )
+        assertEquals(OcrModelFamily.KO_EN, koMajority.summary.primaryFamily)
+        assertFalse(koMajority.summary.switchedThisPage)
+        assertTrue("おはよう！" in koMajority.regions.map { it.mergedSourceText })
+    }
+
+    @Test fun rejectedSupplementCannotShiftSampledText() = runBlocking {
+        val driver = FakeB3ModelDriver()
+        val box = PixelBox(40, 212, 160, 244)
+        driver.scriptedLines = listOf(ScriptedLine(DetectorLineHint(box), "", "안녕하세요"))
+        val result = B3AutoOcrRouter(driver).routeFrame(letteringPage(true), frameMeta(1, 300, 300),
+            SourceScriptChoice.AUTO, LangCode.ZH_CN)
+        assertEquals(OcrModelFamily.KO_EN, result.summary.primaryFamily)
+        assertEquals(2, driver.linesRecognizedBy(OcrModelFamily.KO_EN).size)
+        assertEquals(listOf("안녕하세요"), result.regions.map { it.mergedSourceText })
+    }
+
+    @Test fun sharedDetectorPreservesSampleOrderAndReusesKoreanCandidates() = runBlocking {
+        val driver = FakeB3ModelDriver()
+        val boxes = listOf(PixelBox(98, 105, 124, 135), PixelBox(40, 212, 160, 244))
+        driver.scriptedLines = boxes.mapIndexed { i, box ->
+            ScriptedLine(DetectorLineHint(box, glyphMask = solidMask(box)), "", if (i == 0) "두근" else "안녕하세요")
+        }
+        driver.onRecognizeHook = { family, lines ->
+            assertEquals(boxes, lines.map { it.bounds })
+            assertEquals(family == OcrModelFamily.KO_EN, lines.first().glowInput != null)
+            assertNull(lines.last().glowInput)
+        }
+        val result = B3AutoOcrRouter(driver).routeFrame(letteringPage(true), frameMeta(1, 300, 300),
+            SourceScriptChoice.AUTO, LangCode.ZH_CN)
+        assertEquals(OcrModelFamily.KO_EN, result.summary.primaryFamily)
+        assertEquals(1, driver.detectCalls.size)
+        assertEquals(boxes, driver.linesRecognizedBy(OcrModelFamily.KO_EN))
+        assertTrue(result.regions.any { "안녕하세요" in it.mergedSourceText })
     }
 }

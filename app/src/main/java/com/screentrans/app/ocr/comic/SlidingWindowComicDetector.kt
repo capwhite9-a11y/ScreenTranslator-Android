@@ -38,7 +38,9 @@ class SlidingWindowComicDetector(
             config.detectorInputSize
         } else null
         val topLeftPad = config.detectorLetterboxMode == "top_left"
-        val windows = planDetectionWindows(contentBounds, targetInputSize = fixedSize, topLeftPad = topLeftPad)
+        val page = if (config.detectorOutputMode == "dbnet") GlowLettering.pageBounds(image, contentBounds)
+            else contentBounds
+        val windows = planDetectionWindows(page, targetInputSize = fixedSize, topLeftPad = topLeftPad)
         val bubbleThreshold = minOf(config.scoreThreshold, config.ctdBlockScoreThreshold)
         val bubbleCandidates = mutableListOf<Candidate>()
         val lineCandidates = mutableListOf<Candidate>()
@@ -58,7 +60,7 @@ class SlidingWindowComicDetector(
                 if (!score.isFinite() || score < threshold) continue
                 val box = mapInputBoxToFrame(
                     output.lefts[i], output.tops[i], output.rights[i], output.bottoms[i],
-                    window, contentBounds
+                    window, page
                 ) ?: continue
                 when (output.classIds[i]) {
                     0 -> lineCandidates += Candidate(box, score, output.extractMask(box, window))
@@ -70,9 +72,14 @@ class SlidingWindowComicDetector(
         val bubbles = bubbleCandidates.suppress(config.nmsIouThreshold).mapIndexed { id, item ->
             DetectorBubbleHint(id, item.box, item.score)
         }
-        val lines = lineCandidates.suppress(config.nmsIouThreshold).map {
+        val rawLines = lineCandidates.suppress(config.nmsIouThreshold).map {
             DetectorLineHint(it.box, confidence = it.score, glyphMask = it.mask)
         }
+        checkOcrFrame(isStillValid)
+        val lines = if (script == OcrScript.KOREAN && config.detectorOutputMode == "dbnet" &&
+            config.maxEdgeReOcrPerFrame > 0 && tier == ThermalTier.NORMAL) {
+            GlowLettering.refine(image, contentBounds, rawLines, isStillValid)
+        } else rawLines
         checkOcrFrame(isStillValid)
         lastTelemetry = B2DetectorTelemetry(
             windows.size, bubbles.size, lines.size, tier, (System.nanoTime() - start) / 1_000_000
@@ -113,5 +120,10 @@ class SlidingWindowComicDetector(
         return Mask2D(box.left, box.top, box.width, box.height, alpha)
     }
 
-    override fun close() = runner.close()
+    internal fun releaseBuffers() = workspace.clear()
+
+    override fun close() {
+        releaseBuffers()
+        runner.close()
+    }
 }

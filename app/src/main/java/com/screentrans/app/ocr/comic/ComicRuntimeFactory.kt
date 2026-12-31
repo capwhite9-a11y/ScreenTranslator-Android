@@ -94,6 +94,10 @@ object ComicRuntimeFactory {
             onMemoryTrim = { level ->
                 detectorRunner.onTrimMemory(level)
                 recognizerRunner.onTrimMemory(level)
+                if (level >= TRIM_MEMORY_SHRINK_LEVEL) {
+                    detector.releaseBuffers()
+                    recognizer.releaseBuffers()
+                }
                 if (level >= TRIM_MEMORY_RELEASE_ALL_LEVEL) {
                     resolver.clear()
                 }
@@ -101,6 +105,8 @@ object ComicRuntimeFactory {
             onReleaseIdle = {
                 detectorRunner.releaseIdleSessions()
                 recognizerRunner.releaseIdleSessions()
+                detector.releaseBuffers()
+                recognizer.releaseBuffers()
                 resolver.clear()
             }
         )

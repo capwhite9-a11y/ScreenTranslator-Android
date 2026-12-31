@@ -143,11 +143,8 @@ class BatchedCtcComicRecognizer(
                         val length = steps * vocab
                         batch.items.forEachIndexed { index, item ->
                             checkOcrFrame(isStillValid)
-                            val slice = if (count == 1) logits else logits.copyOfRange(
-                                index * length, (index + 1) * length
-                            )
-                            val decoded = CtcPostProcessor.decodeGreedy(
-                                slice, steps, vocab, config.alphabet, config.blankIndex,
+                            val decoded = CtcPostProcessor.decodeBatchItem(
+                                logits, index * length, steps, vocab, config.alphabet, config.blankIndex,
                                 insertKoreanBlankSpaces = script == OcrScript.KOREAN,
                                 isProbabilities = config.recognizerOutputIsProbabilities
                             )
@@ -172,16 +169,51 @@ class BatchedCtcComicRecognizer(
             for ((index, box) in boxes.withIndex()) {
                 checkOcrFrame(isStillValid)
                 val visible = box.intersect(frame) ?: continue
-                val (width, data) = crop(visible)
+                val line = lines[index]
+                val (width, data) = if (line.supplementalGlow) {
+                    if (script != OcrScript.KOREAN || tier != ThermalTier.NORMAL) continue
+                    val prepared = line.glowInput ?: continue
+                    cropAndNormalizeLine(prepared, PixelBox(0, 0, prepared.width, prepared.height), height, false, pool)
+                } else crop(visible)
                 items += RecognitionJobItem(index.toString(), width, data)
             }
             val batches = B2RecognitionScheduler.planBuckets(items)
             val savings = B2RecognitionScheduler.computePaddingSavingsRatio(items, batches)
             val decoded = execute(batches).toMutableMap()
-            val candidates = items.filter { decoded.getValue(it.id).needsEdgeReOcr }
-                .sortedBy { decoded.getValue(it.id).meanConfidence }
-                .take(config.maxEdgeReOcrPerFrame.coerceAtLeast(0))
             var retries = 0
+            // An unanchored input has already used its only pass. Never expand it into artwork.
+            val recovered = items.filter { lines[it.id.toInt()].supplementalGlow }.mapTo(mutableSetOf()) { it.id }
+            if (script == OcrScript.KOREAN && tier == ThermalTier.NORMAL) {
+                for (item in items) {
+                    if (retries >= minOf(3, config.maxEdgeReOcrPerFrame)) break
+                    val line = lines[item.id.toInt()]
+                    if (line.supplementalGlow) continue
+                    val prepared = line.glowInput ?: continue
+                    val old = decoded.getValue(item.id)
+                    val clean = old.text.all { it in '가'..'힣' || it in "!?…~ " }
+                    if (clean && old.text.count { it in '가'..'힣' } >= 2 && old.meanConfidence >= 0.60f) continue
+                    checkOcrFrame(isStillValid)
+                    val (width, data) = cropAndNormalizeLine(prepared, PixelBox(0, 0, prepared.width, prepared.height),
+                        height, false, pool)
+                    try {
+                        val job = RecognitionJobItem(item.id, width, data)
+                        retries++
+                        val next = execute(B2RecognitionScheduler.planBuckets(listOf(job))).getValue(item.id)
+                        if (next.meanConfidence >= 0.68f && next.text.length in 2..6 &&
+                            next.text.count { it in '가'..'힣' } >= 2 &&
+                            next.text.all { it in '가'..'힣' || it in "!?…~ " } &&
+                            (!clean || old.text.count { it in '가'..'힣' } < 2 || isBetterKoreanSfxResult(old, next))) {
+                            decoded[item.id] = next.copy(text = GlowLettering.restoreVowel(next.text.replace(" ?", "?").replace(" !", "!"), line.doubleVowelArm))
+                            recovered.add(item.id)
+                        }
+                    } finally {
+                        pool.release(data)
+                    }
+                }
+            }
+            val candidates = items.filter { it.id !in recovered && decoded.getValue(it.id).needsEdgeReOcr }
+                .sortedBy { decoded.getValue(it.id).meanConfidence }
+                .take((config.maxEdgeReOcrPerFrame - retries).coerceAtLeast(0))
             for (item in candidates) {
                 checkOcrFrame(isStillValid)
                 val original = boxes[item.id.toInt()]
@@ -207,6 +239,7 @@ class BatchedCtcComicRecognizer(
                 // Each variant spends one retry, including the second view of the same line.
                 val retryLimit = retries + minOf(remainingSfxBudget, 2)
                 val sfxCandidates = items.filter { item ->
+                    if (item.id in recovered) return@filter false
                     val old = decoded.getValue(item.id)
                     old.text.isBlank() ||
                         (old.meanConfidence < 0.85f && !KoreanSfxPreprocessor.containsHangul(old.text)) ||
@@ -258,7 +291,12 @@ class BatchedCtcComicRecognizer(
             lastTelemetry = B2BatchTelemetry(
                 batches.size, (savings * 100).roundToInt(), retries, tier, (System.nanoTime() - start) / 1_000_000
             )
-            return lines.indices.map { decoded[it.toString()]?.text.orEmpty() }
+            return lines.indices.map { index ->
+                val result = decoded[index.toString()] ?: return@map ""
+                if (!lines[index].supplementalGlow) result.text
+                else result.text.takeIf { result.meanConfidence >= 0.80f && it.length in 2..5 &&
+                    it.all { ch -> ch in '가'..'힣' } }.orEmpty()
+            }
         } finally {
             items.forEach { pool.release(it.inputData) }
         }
@@ -306,7 +344,12 @@ class BatchedCtcComicRecognizer(
         )
     }
 
-    override fun close() = runner.close()
+    internal fun releaseBuffers() = pool.clear()
+
+    override fun close() {
+        releaseBuffers()
+        runner.close()
+    }
 
     private companion object {
         const val WINDOW_OVERLAP = 64

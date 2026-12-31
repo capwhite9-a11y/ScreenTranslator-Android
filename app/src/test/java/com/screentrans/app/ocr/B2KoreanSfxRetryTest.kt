@@ -159,4 +159,38 @@ class B2KoreanSfxRetryTest {
             assertEquals(crops, setOf(pool.acquire(3 * 16 * 32), pool.acquire(3 * 16 * 32)))
         }
     }
+
+    @Test fun supplementalLineUsesOnlyPreparedKoreanAndRejectsWeakOrNumericText() = runBlocking {
+        val hint = line.copy(glowInput = outline(color = 0xff000000.toInt()), supplementalGlow = true)
+        for ((text, score, expected) in listOf(Triple("두근", 0.92f, "두근"), Triple("두근", 0.66f, ""),
+            Triple("102", 0.95f, ""), Triple("두", 0.98f, ""))) {
+            coloredInputs.clear()
+            val reader = reader(text to score)
+            assertEquals(expected, reader.recognizeLine(outline(), hint, korean, lease) { true })
+            assertEquals("", reader.recognizeLine(outline(), hint, OcrScript.JAPANESE, lease) { true })
+            assertEquals(listOf(false), coloredInputs)
+        }
+    }
+
+    @Test fun glowRetryUsesSharedBudgetAndRejectsWeakCandidates() = runBlocking {
+        val hint = line.copy(glowInput = outline(color = 0xff000000.toInt()))
+        for ((score, expected) in listOf(0.9f to "두근", 0.60f to "102")) {
+            coloredInputs.clear()
+            val reader = reader("102" to 0.76f, "두근" to score, budget = 1)
+            assertEquals(expected, reader.recognizeLine(outline(), hint, korean, lease) { true })
+            assertEquals(listOf(true, false), coloredInputs)
+            assertEquals(1, reader.lastTelemetry!!.edgeReOcrCount)
+        }
+    }
+
+    @Test fun glowSkipsJapaneseConfidentHangulAndZeroBudget() = runBlocking {
+        val hint = line.copy(glowInput = outline())
+        for ((script, text, budget) in listOf(Triple(korean, "두근", 2),
+            Triple(OcrScript.JAPANESE, "102", 2), Triple(korean, "102", 0))) {
+            coloredInputs.clear()
+            val reader = reader(text to 0.93f, budget = budget)
+            assertEquals(text, reader.recognizeLine(outline(), hint, script, lease) { true })
+            assertEquals(0, reader.lastTelemetry!!.edgeReOcrCount)
+        }
+    }
 }

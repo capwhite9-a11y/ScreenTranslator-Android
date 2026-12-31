@@ -66,10 +66,20 @@ internal class SamplingAxis(size: Int) {
 class DetectorWorkspace(maxInputSize: Int = 768) {
     internal val x = SamplingAxis(maxInputSize)
     internal val y = SamplingAxis(maxInputSize)
-    private val buffers = mutableMapOf<Int, FloatArray>()
+    // Windows within one detection use the same size. Bound idle retention to one
+    // tensor across model/size changes. Trimming drops a reference, never mutates a live input.
+    private var buffer: FloatArray? = null
+
+    @Synchronized
     internal fun tensor(size: Int): FloatArray {
         require(size in 1..x.low.size)
-        return buffers.getOrPut(size) { FloatArray(3 * size * size) }
+        val length = 3 * size * size
+        return buffer?.takeIf { it.size == length } ?: FloatArray(length).also { buffer = it }
+    }
+
+    @Synchronized
+    internal fun clear() {
+        buffer = null
     }
 }
 

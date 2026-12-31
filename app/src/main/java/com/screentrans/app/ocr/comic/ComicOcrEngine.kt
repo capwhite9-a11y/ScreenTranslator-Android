@@ -140,7 +140,8 @@ class ComicOcrEngine(
                     else recognizer.recognizeBatch(image, lines, script, lease, isStillValid)
                 checkOcrFrame(isStillValid)
                 check(texts.size == lines.size) { "Comic OCR batch length mismatch" }
-                val blocks = lines.mapIndexedNotNull { id, line ->
+                val resolved = GlowLettering.resolvedLines(lines, texts)
+                val blocks = resolved.mapIndexedNotNull { id, line ->
                     checkOcrFrame(isStillValid)
                     val text = texts[id].trim()
                     if (text.isBlank()) return@mapIndexedNotNull null
@@ -150,7 +151,7 @@ class ComicOcrEngine(
                 checkOcrFrame(isStillValid)
                 val regions = TextBlockMerger.groupStructuredBlocks(
                     blocks, meta.frameId, image.width, image.height, script, image,
-                    rawRecognizerLineCount = texts.size, detectorHints = hints.copy(lines = lines)
+                    rawRecognizerLineCount = texts.size, detectorHints = hints.copy(lines = resolved)
                 )
                 checkOcrFrame(isStillValid)
                 val detTel = if (bounds != null) (detector as? SlidingWindowComicDetector)?.lastTelemetry else null
