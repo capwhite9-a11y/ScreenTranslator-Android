@@ -21,7 +21,10 @@ data class B2EngineOverview(
     val installedPackCount: Int,
     val installedScripts: Set<OcrScript>,
     val totalBytes: Long,
-    val currentScript: OcrScript
+    val currentScript: OcrScript,
+    val bundledScripts: Set<OcrScript> = emptySet(),
+    val isAutoSourceMode: Boolean = false,
+    val activeRouteStatus: String = ""
 )
 
 data class B2FrameTelemetry(
@@ -53,30 +56,89 @@ object B2DiagnosticsFormatter {
         READY("已就绪")
     }
 
-    private fun status(overview: B2EngineOverview): Status = when {
-        !overview.enabled -> Status.DISABLED
-        !overview.runtimeAvailable -> Status.NO_RUNTIME
-        overview.currentScript !in overview.installedScripts -> Status.NO_MODEL
-        else -> Status.READY
+    private fun availableScripts(overview: B2EngineOverview): Set<OcrScript> =
+        overview.installedScripts + overview.bundledScripts
+
+    private fun status(overview: B2EngineOverview): Status {
+        val available = availableScripts(overview)
+        return when {
+            !overview.enabled -> Status.DISABLED
+            !overview.runtimeAvailable -> Status.NO_RUNTIME
+            overview.isAutoSourceMode -> if (available.isNotEmpty()) Status.READY else Status.NO_MODEL
+            overview.currentScript !in available -> Status.NO_MODEL
+            else -> Status.READY
+        }
     }
 
     fun formatStatusBadge(overview: B2EngineOverview): String = status(overview).badge
 
     fun formatStatusSummary(overview: B2EngineOverview): String = with(overview) {
+        val available = availableScripts(overview)
+        val externalOnly = installedScripts - bundledScripts
+        val routeText = activeRouteStatus.trim()
+
         when (status(overview)) {
             Status.DISABLED -> "已停用 B2，使用 ML Kit"
             Status.NO_RUNTIME -> "未内置 ORT 运行时，使用 ML Kit"
-            Status.NO_MODEL -> buildString {
-                append("${currentScript.displayName}未安装模型包")
-                if (installedScripts.isNotEmpty()) {
-                    append(" · 已安装")
-                    append(installedScripts.sortedBy { it.ordinal }.joinToString("、") { it.displayName })
+            Status.NO_MODEL -> {
+                if (isAutoSourceMode) {
+                    "自动识别模式 · 未安装离线模型包（将使用基础 OCR）"
+                } else {
+                    buildString {
+                        append("${currentScript.displayName}未安装模型包")
+                        if (bundledScripts.isNotEmpty()) {
+                            append(" · 已内置")
+                            append(bundledScripts.sortedBy { it.ordinal }.joinToString("、") { it.displayName })
+                        }
+                        if (externalOnly.isNotEmpty()) {
+                            append(" · 已安装")
+                            append(externalOnly.sortedBy { it.ordinal }.joinToString("、") { it.displayName })
+                        }
+                    }
                 }
             }
             Status.READY -> buildString {
-                append("B2 已就绪 · ${currentScript.displayName}")
-                append(" · 已安装 ${installedPackCount} 个模型包，共 ${formatByteSize(totalBytes)}")
+                if (isAutoSourceMode) {
+                    append("B2 已就绪 · 自动识别")
+                    if (routeText.isNotEmpty()) append(" · $routeText")
+                } else {
+                    append("B2 已就绪 · ${currentScript.displayName}")
+                    if (bundledScripts.isNotEmpty()) {
+                        val currentSourceLabel = if (currentScript in bundledScripts) "已内置" else "已安装"
+                        append("（$currentSourceLabel）")
+                    }
+                }
+
+                when {
+                    bundledScripts.isEmpty() -> {
+                        append(" · 已安装 ${installedPackCount} 个模型包，共 ${formatByteSize(totalBytes)}")
+                    }
+                    externalOnly.isEmpty() -> {
+                        if (installedPackCount > 0) {
+                            append(" · 已内置 ${installedPackCount} 个模型包")
+                            if (totalBytes > 0L) append("，共 ${formatByteSize(totalBytes)}")
+                        } else {
+                            append(" · 已内置")
+                            append(available.sortedBy { it.ordinal }.joinToString("、") { it.displayName })
+                            if (totalBytes > 0L) append("，共 ${formatByteSize(totalBytes)}")
+                        }
+                    }
+                    else -> {
+                        val bundledNames = bundledScripts.sortedBy { it.ordinal }.joinToString("、") { it.displayName }
+                        val externalNames = externalOnly.sortedBy { it.ordinal }.joinToString("、") { it.displayName }
+                        append(" · 已内置$bundledNames / 已安装$externalNames")
+                        if (installedPackCount > 0) {
+                            append("（共 ${installedPackCount} 个模型包")
+                            if (totalBytes > 0L) append("，${formatByteSize(totalBytes)}")
+                            append("）")
+                        } else if (totalBytes > 0L) {
+                            append("（${formatByteSize(totalBytes)}）")
+                        }
+                    }
+                }
+
                 if (!runtimeVersion.isNullOrBlank()) append(" · ORT $runtimeVersion")
+                if (!isAutoSourceMode && routeText.isNotEmpty()) append(" · $routeText")
             }
         }
     }

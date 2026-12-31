@@ -10,6 +10,7 @@ import com.screentrans.app.model.PixelBox
 import com.screentrans.app.ocr.comic.ComicDetectorSession
 import com.screentrans.app.ocr.comic.ComicModelNotReadyException
 import com.screentrans.app.ocr.comic.ComicOcrEngine
+import com.screentrans.app.ocr.comic.ComicPackConfig
 import com.screentrans.app.ocr.comic.ComicRecognizerSession
 import com.screentrans.app.ocr.comic.DetectionWindow
 import com.screentrans.app.ocr.comic.DetectorWorkspace
@@ -287,5 +288,97 @@ class ComicOcrArchitectureTest {
         val ends = floatArrayOf(10f, 11f, 30f, 30f)
         assertArrayEquals(intArrayOf(1, 2), nmsFlat(starts, starts, ends, ends,
             floatArrayOf(0.6f, 0.9f, 0.9f, 1f), 4, 0.5f))
+    }
+
+    @Test fun fixedTopLeftWindowsKeepPagesWholeAndOverlapTallStrips() {
+        val page = PixelBox(0, 0, 1080, 2160)
+        val single = planDetectionWindows(page, targetInputSize = 1024, topLeftPad = true).single()
+        assertEquals(page, single.cropBox)
+        assertEquals(1024, single.inputSize)
+        assertEquals(0f, single.padX, 0f)
+        assertEquals(0f, single.padY, 0f)
+
+        val strip = PixelBox(0, 0, 1080, 2800)
+        val windows = planDetectionWindows(strip, targetInputSize = 1024, topLeftPad = true)
+        assertEquals(listOf(1024, 1024), windows.map { it.inputSize })
+        assertEquals(PixelBox(0, 0, 1080, 1556), windows.first().cropBox)
+        assertEquals(PixelBox(0, 1244, 1080, 2800), windows.last().cropBox)
+        assertTrue(windows.all { it.padX == 0f && it.padY == 0f })
+    }
+
+    @Test fun fixedWideWindowsSplitAtDifferentRatioFromLegacyWindows() {
+        val page = PixelBox(10, 20, 1610, 1020)
+        assertEquals(2, planDetectionWindows(page).size)
+        assertEquals(192f, planDetectionWindows(page, 1024).single().padY, 0f)
+        val spread = planDetectionWindows(page.copy(right = 1810), 1024, topLeftPad = true)
+        assertEquals(listOf(1024, 1024), spread.map { it.inputSize })
+        assertEquals(PixelBox(10, 20, 1010, 1020), spread.first().cropBox)
+        assertEquals(PixelBox(810, 20, 1810, 1020), spread.last().cropBox)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun fixedInputSizeMustBePositive() {
+        planDetectionWindows(PixelBox(0, 0, 10, 10), targetInputSize = 0)
+    }
+
+    @Test fun topLeftWindowRoundTripsFrameCoordinatesAndRejectsRightPadding() {
+        val frame = PixelBox(20, 40, 820, 1040)
+        val w = planDetectionWindows(frame, 1024, topLeftPad = true).single()
+        val region = PixelBox(120, 140, 320, 440)
+        assertEquals(region, mapInputBoxToFrame(
+            (region.left - frame.left) * w.scale, (region.top - frame.top) * w.scale,
+            (region.right - frame.left) * w.scale, (region.bottom - frame.top) * w.scale, w, frame
+        ))
+        assertNull(mapInputBoxToFrame(900f, 0f, 1024f, 100f, w, frame))
+    }
+
+    @Test fun unitRgbUsesBlackPaddingEvenWhenReusingWorkspace() {
+        val image = ArgbImage(3, 2, IntArray(6) { 0xffff0000.toInt() })
+        val w = planDetectionWindows(PixelBox(0, 0, 3, 2), 3, topLeftPad = true).single()
+        val workspace = DetectorWorkspace(4)
+        workspace.tensor(3).fill(1f)
+        val out = fillLetterboxNchw(image, w, workspace, normalizationMode = "unit", channelOrder = "rgb")
+        assertArrayEquals(FloatArray(27) { if (it < 6) 1f else 0f }, out, 0f)
+    }
+
+    @Test fun unitBgrPlacesRedInLastPlane() {
+        val image = ArgbImage(1, 1, intArrayOf(0xffff0000.toInt()))
+        val w = planDetectionWindows(PixelBox(0, 0, 1, 1), 1).single()
+        val out = fillLetterboxNchw(image, w, DetectorWorkspace(1), normalizationMode = "unit", channelOrder = "bgr")
+        assertArrayEquals(floatArrayOf(0f, 0f, 1f), out, 0f)
+    }
+
+    @Test fun imageNetBgrPreservesPerColorNormalization() {
+        val image = ArgbImage(1, 1, intArrayOf(0xff804020.toInt()))
+        val w = planDetectionWindows(PixelBox(0, 0, 1, 1), 1).single()
+        val workspace = DetectorWorkspace(1)
+        val rgb = fillLetterboxNchw(image, w, workspace, useImageNetNorm = true).copyOf()
+        val bgr = fillLetterboxNchw(image, w, workspace, "imagenet", "bgr")
+        assertArrayEquals(rgb.reversedArray(), bgr, 0f)
+    }
+
+    @Test fun largeDetectorWorkspacesAllocateAndReuseFullTensors() {
+        for (size in listOf(1024, 1280)) {
+            val workspace = DetectorWorkspace(size)
+            val tensor = workspace.tensor(size)
+            assertEquals(3 * size * size, tensor.size)
+            assertSame(tensor, workspace.tensor(size))
+        }
+    }
+
+    @Test fun detectorConfigNormalizesOptionsAndRejectsInvalidValues() {
+        val config = ComicPackConfig.parse(
+            """{"detectorLetterboxMode":" TOP_LEFT ","detectorChannelOrder":" BgR ",
+                "detectorFixedInputSize":true,"ctdBlockScoreThreshold":0.65}""", ""
+        )
+        assertEquals("top_left", config.detectorLetterboxMode)
+        assertEquals("bgr", config.detectorChannelOrder)
+        assertTrue(config.detectorFixedInputSize)
+        assertEquals(0.65f, config.ctdBlockScoreThreshold, 0f)
+        val invalid = ComicPackConfig.parse(
+            """{"detectorLetterboxMode":"right","detectorChannelOrder":"rgba",
+                "detectorFixedInputSize":"maybe","ctdBlockScoreThreshold":1.1}""", ""
+        )
+        assertEquals(ComicPackConfig(), invalid)
     }
 }

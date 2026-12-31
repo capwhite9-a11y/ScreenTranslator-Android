@@ -44,6 +44,17 @@ object B2OcrPreferences {
             .apply()
     }
 
+    /**
+     * Returns the stored custom manifest URL when non-blank and valid, otherwise falls back to
+     * [DEFAULT_MANIFEST_URL]. Must only be invoked on explicit user action ("检查更新" / "下载模型"),
+     * never automatically during app startup.
+     */
+    fun effectiveManifestUrl(context: Context): String =
+        effectiveManifestUrl(getManifestUrl(context))
+
+    fun effectiveManifestUrl(customUrl: String?): String =
+        validateManifestUrl(customUrl.orEmpty()) ?: DEFAULT_MANIFEST_URL
+
     fun validateManifestUrl(raw: String): String? {
         val url = raw.trim()
         if (url.isEmpty()) return null

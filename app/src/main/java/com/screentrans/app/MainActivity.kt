@@ -32,6 +32,8 @@ import com.screentrans.app.model.TranslationTriggerMode
 import com.screentrans.app.model.TranslatorSessionConfig
 import com.screentrans.app.ocr.B2DiagnosticsFormatter
 import com.screentrans.app.ocr.B2ModelManagerDialog
+import com.screentrans.app.ocr.b3.LanguagePreferenceMigration
+import com.screentrans.app.ocr.b3.SourceScriptChoice
 import com.screentrans.app.ocr.comic.ComicRuntimeFactory
 import com.screentrans.app.ocr.model.ModelPackManager
 import com.screentrans.app.service.TranslatorForegroundService
@@ -145,6 +147,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         renderServiceState()
+        renderSourceModeUi()
         renderEngineStatus()
         renderB2Status()
         refreshOfflineModelStatus()
@@ -162,10 +165,13 @@ class MainActivity : AppCompatActivity() {
                 }
                 combine(
                     TranslatorForegroundService.isRunning,
-                    TranslatorForegroundService.lastActiveEngineLabel
-                ) { _, _ -> Unit }.collect {
+                    TranslatorForegroundService.lastActiveEngineLabel,
+                    TranslatorForegroundService.lastB3StatusText
+                ) { _, _, _ -> Unit }.collect {
                     renderServiceState()
+                    renderSourceModeUi()
                     renderEngineStatus()
+                    renderB2Status()
                 }
             }
         }
@@ -197,6 +203,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshPermissions()
+        renderSourceModeUi()
         renderEngineStatus()
         renderB2Status()
         refreshOfflineModelStatus()
@@ -224,8 +231,43 @@ class MainActivity : AppCompatActivity() {
             packs = ModelPackManager(applicationContext),
             currentScript = session.ocrScript
         )
-        b2StatusText.text = B2DiagnosticsFormatter.formatStatusBadge(overview)
-        b2SummaryText.text = B2DiagnosticsFormatter.formatStatusSummary(overview)
+        if (session.sourceChoice == SourceScriptChoice.AUTO) {
+            val liveStatus = TranslatorForegroundService.lastB3StatusText.value.trim()
+            when {
+                !overview.enabled -> {
+                    b2StatusText.text = B2DiagnosticsFormatter.formatStatusBadge(overview)
+                    b2SummaryText.setText(R.string.b2_summary_disabled)
+                }
+                !overview.runtimeAvailable -> {
+                    b2StatusText.text = B2DiagnosticsFormatter.formatStatusBadge(overview)
+                    b2SummaryText.setText(R.string.b2_summary_no_runtime)
+                }
+                overview.installedScripts.isEmpty() -> {
+                    b2StatusText.setText(R.string.b2_badge_no_model)
+                    b2SummaryText.setText(R.string.b2_summary_auto_no_model)
+                }
+                else -> {
+                    b2StatusText.setText(R.string.b2_badge_ready)
+                    val installedLabels = overview.installedScripts
+                        .sortedBy { it.ordinal }
+                        .joinToString("、") { it.displayName }
+                    val base = getString(
+                        R.string.b2_summary_auto_ready,
+                        overview.installedPackCount,
+                        installedLabels,
+                        B2DiagnosticsFormatter.formatByteSize(overview.totalBytes)
+                    )
+                    b2SummaryText.text = if (running && liveStatus.isNotBlank()) {
+                        getString(R.string.b2_summary_auto_running, base, liveStatus)
+                    } else {
+                        base
+                    }
+                }
+            }
+        } else {
+            b2StatusText.text = B2DiagnosticsFormatter.formatStatusBadge(overview)
+            b2SummaryText.text = B2DiagnosticsFormatter.formatStatusSummary(overview)
+        }
     }
 
     private fun openApiConfig() {
@@ -286,6 +328,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun restoreSession() {
+        val migratedChoice = LanguagePreferenceMigration.migrateAndRead(prefs)
         val target = LangCode.fromCode(prefs.getString(TranslatorForegroundService.EXTRA_TARGET_LANG, null))
         val modeId = prefs.getString(TranslatorForegroundService.EXTRA_TRIGGER_MODE, null)
         val mode = when {
@@ -298,13 +341,10 @@ class MainActivity : AppCompatActivity() {
             prefs.getLong(TranslatorForegroundService.EXTRA_SMART_IDLE_DELAY_MS, SmartIdleDelay.DEFAULT_MILLIS)
         )
         session = session.withTriggerMode(mode).copy(
+            sourceChoice = migratedChoice,
             smartIdleDelayMs = delayMs,
-            ocrScript = OcrScript.fromName(
-                prefs.getString(TranslatorForegroundService.EXTRA_OCR_SCRIPT, session.ocrScript.name)
-            ),
-            sourceLang = LangCode.fromCode(
-                prefs.getString(TranslatorForegroundService.EXTRA_SOURCE_LANG, session.sourceLang.code)
-            ),
+            ocrScript = migratedChoice.toManualOcrScript() ?: OcrScript.JAPANESE,
+            sourceLang = migratedChoice.toTranslationSourceLang(),
             targetLang = if (target == LangCode.AUTO) session.targetLang else target,
             providerId = TranslatorRegistry.PROVIDER_AUTO,
             displayMode = DisplayMode.fromId(
@@ -312,38 +352,60 @@ class MainActivity : AppCompatActivity() {
             ),
             debugOverlayEnabled = prefs.getBoolean(
                 TranslatorForegroundService.EXTRA_DEBUG_OVERLAY, session.debugOverlayEnabled
+            ),
+            smartSkipTargetLang = prefs.getBoolean(
+                TranslatorForegroundService.EXTRA_SMART_SKIP_TARGET, true
+            ),
+            mixedScriptEnabled = prefs.getBoolean(
+                TranslatorForegroundService.EXTRA_MIXED_SCRIPT, true
             )
         )
     }
 
     private fun updateSession(next: TranslatorSessionConfig, notifyService: Boolean = true) {
-        if (session == next) return
-        session = next
+        val synced = next.copy(
+            ocrScript = next.sourceChoice.toManualOcrScript() ?: OcrScript.JAPANESE,
+            sourceLang = next.sourceChoice.toTranslationSourceLang()
+        )
+        if (session == synced) return
+        val langChanged = session.sourceLang != synced.sourceLang || session.targetLang != synced.targetLang
+        session = synced
         prefs.edit {
-            putString(TranslatorForegroundService.EXTRA_OCR_SCRIPT, next.ocrScript.name)
-            putString(TranslatorForegroundService.EXTRA_SOURCE_LANG, next.sourceLang.code)
-            putString(TranslatorForegroundService.EXTRA_TARGET_LANG, next.targetLang.code)
-            putString(TranslatorForegroundService.EXTRA_PROVIDER_ID, next.providerId)
-            putString(TranslatorForegroundService.EXTRA_TRIGGER_MODE, next.triggerMode.id)
-            putLong(TranslatorForegroundService.EXTRA_SMART_IDLE_DELAY_MS, next.smartIdleDelayMs)
-            putBoolean(TranslatorForegroundService.EXTRA_AUTO_ENABLED, next.autoTranslateEnabled)
-            putString(TranslatorForegroundService.EXTRA_DISPLAY_MODE, next.displayMode.id)
-            putBoolean(TranslatorForegroundService.EXTRA_DEBUG_OVERLAY, next.debugOverlayEnabled)
+            putString(TranslatorForegroundService.EXTRA_SOURCE_CHOICE, synced.sourceChoice.id)
+            putString(TranslatorForegroundService.EXTRA_OCR_SCRIPT, synced.ocrScript.name)
+            putString(TranslatorForegroundService.EXTRA_SOURCE_LANG, synced.sourceLang.code)
+            putString(TranslatorForegroundService.EXTRA_TARGET_LANG, synced.targetLang.code)
+            putString(TranslatorForegroundService.EXTRA_PROVIDER_ID, synced.providerId)
+            putString(TranslatorForegroundService.EXTRA_TRIGGER_MODE, synced.triggerMode.id)
+            putLong(TranslatorForegroundService.EXTRA_SMART_IDLE_DELAY_MS, synced.smartIdleDelayMs)
+            putBoolean(TranslatorForegroundService.EXTRA_AUTO_ENABLED, synced.autoTranslateEnabled)
+            putString(TranslatorForegroundService.EXTRA_DISPLAY_MODE, synced.displayMode.id)
+            putBoolean(TranslatorForegroundService.EXTRA_DEBUG_OVERLAY, synced.debugOverlayEnabled)
+            putBoolean(TranslatorForegroundService.EXTRA_SMART_SKIP_TARGET, synced.smartSkipTargetLang)
+            putBoolean(TranslatorForegroundService.EXTRA_MIXED_SCRIPT, synced.mixedScriptEnabled)
         }
+        renderSourceModeUi()
         renderTriggerModeUi()
         renderB2Status()
+        if (langChanged) {
+            refreshOfflineModelStatus()
+        }
         if (notifyService && running) {
             sendCommand(TranslatorForegroundService.ACTION_UPDATE_CONFIG, R.string.update_failed)
         }
     }
 
     private fun bindConfiguration() = with(binding) {
-        ocrMenu.bindMenu(OcrScript.entries, session.ocrScript, { it.displayName }) {
-            updateSession(session.copy(ocrScript = it))
+        ocrMenu.bindMenu(SourceScriptChoice.entries, session.sourceChoice, { it.displayName }) { choice ->
+            updateSession(
+                session.copy(
+                    sourceChoice = choice,
+                    ocrScript = choice.toManualOcrScript() ?: OcrScript.JAPANESE,
+                    sourceLang = choice.toTranslationSourceLang()
+                )
+            )
         }
-        sourceMenu.bindMenu(LangCode.entries, session.sourceLang, { it.displayName }) {
-            updateSession(session.copy(sourceLang = it))
-        }
+        sourceMenu.setText(session.sourceLang.displayName, false)
         val targets = LangCode.entries.filterNot { it == LangCode.AUTO }
         targetMenu.bindMenu(targets, session.targetLang, { it.displayName }) {
             updateSession(session.copy(targetLang = it))
@@ -356,6 +418,7 @@ class MainActivity : AppCompatActivity() {
         ) {
             updateSession(session.copy(smartIdleDelayMs = it.millis))
         }
+        renderSourceModeUi()
         renderTriggerModeUi()
         advancedToggleRow.setOnClickListener {
             advancedExpanded = !advancedExpanded
@@ -364,11 +427,42 @@ class MainActivity : AppCompatActivity() {
         displayModeMenu.bindMenu(DisplayMode.entries, session.displayMode, { it.displayName }) {
             updateSession(session.copy(displayMode = it))
         }
+        smartSkipTargetSwitch.isChecked = session.smartSkipTargetLang
+        smartSkipTargetSwitch.setOnCheckedChangeListener { _, enabled ->
+            updateSession(session.copy(smartSkipTargetLang = enabled))
+        }
+        mixedScriptSwitch.isChecked = session.mixedScriptEnabled
+        mixedScriptSwitch.setOnCheckedChangeListener { _, enabled ->
+            updateSession(session.copy(mixedScriptEnabled = enabled))
+        }
         debugOverlaySwitch.isChecked = session.debugOverlayEnabled
         debugOverlaySwitch.setOnCheckedChangeListener { _, enabled ->
             updateSession(session.copy(debugOverlayEnabled = enabled))
         }
         renderAdvancedSection()
+    }
+
+    private fun renderSourceModeUi() = with(binding) {
+        val isAuto = session.sourceChoice == SourceScriptChoice.AUTO
+        ocrMenu.setText(session.sourceChoice.displayName, false)
+        sourceMenu.setText(session.sourceLang.displayName, false)
+        val liveStatus = TranslatorForegroundService.lastB3StatusText.value.trim()
+        sourceModeStatusText.text = when {
+            !running && isAuto -> getString(R.string.source_mode_status_auto_idle)
+            !running -> getString(R.string.source_mode_status_manual_idle, session.sourceChoice.displayName)
+            isAuto -> liveStatus.ifBlank { getString(R.string.source_mode_status_auto_pending) }
+            else -> getString(R.string.source_mode_status_manual_running, session.sourceChoice.displayName)
+        }
+        if (smartSkipTargetSwitch.isChecked != session.smartSkipTargetLang) {
+            smartSkipTargetSwitch.isChecked = session.smartSkipTargetLang
+        }
+        mixedScriptSwitch.isEnabled = isAuto
+        if (mixedScriptSwitch.isChecked != session.mixedScriptEnabled) {
+            mixedScriptSwitch.isChecked = session.mixedScriptEnabled
+        }
+        mixedScriptDetailText.setText(
+            if (isAuto) R.string.mixed_script_detail else R.string.mixed_script_detail_manual
+        )
     }
 
     private fun renderAdvancedSection() = with(binding) {
@@ -439,10 +533,21 @@ class MainActivity : AppCompatActivity() {
                 binding.offlineModelStatusText.text = getString(R.string.offline_models_ready, labels)
             }
             if (!downloadingOffline) {
-                val targetReady = session.targetLang.code in downloaded
-                val sourceReady = session.sourceLang == LangCode.AUTO || session.sourceLang.code in downloaded
+                val targetCode = MlKitOfflineTranslator.toMlKitLanguage(session.targetLang)
+                val targetReady = targetCode != null && targetCode in downloaded
+                val requiredSourceCodes = if (session.sourceLang == LangCode.AUTO) {
+                    listOfNotNull(
+                        MlKitOfflineTranslator.toMlKitLanguage(LangCode.EN),
+                        MlKitOfflineTranslator.toMlKitLanguage(LangCode.JA),
+                        MlKitOfflineTranslator.toMlKitLanguage(LangCode.KO)
+                    ).filter { it != targetCode }
+                } else {
+                    listOfNotNull(MlKitOfflineTranslator.toMlKitLanguage(session.sourceLang))
+                        .filter { it != targetCode }
+                }
+                val sourceReady = requiredSourceCodes.all { it in downloaded }
                 if (targetReady && sourceReady) {
-                    binding.downloadOfflineButton.text = "校验 / 管理当前离线包"
+                    binding.downloadOfflineButton.setText(R.string.verify_offline_button)
                 } else {
                     binding.downloadOfflineButton.setText(R.string.download_offline_button)
                 }
@@ -499,6 +604,7 @@ class MainActivity : AppCompatActivity() {
     private fun sessionIntent(action: String) =
         Intent(this, TranslatorForegroundService::class.java).apply {
             this.action = action
+            putExtra(TranslatorForegroundService.EXTRA_SOURCE_CHOICE, session.sourceChoice.id)
             putExtra(TranslatorForegroundService.EXTRA_OCR_SCRIPT, session.ocrScript.name)
             putExtra(TranslatorForegroundService.EXTRA_SOURCE_LANG, session.sourceLang.code)
             putExtra(TranslatorForegroundService.EXTRA_TARGET_LANG, session.targetLang.code)
@@ -508,6 +614,8 @@ class MainActivity : AppCompatActivity() {
             putExtra(TranslatorForegroundService.EXTRA_AUTO_ENABLED, session.autoTranslateEnabled)
             putExtra(TranslatorForegroundService.EXTRA_DISPLAY_MODE, session.displayMode.id)
             putExtra(TranslatorForegroundService.EXTRA_DEBUG_OVERLAY, session.debugOverlayEnabled)
+            putExtra(TranslatorForegroundService.EXTRA_SMART_SKIP_TARGET, session.smartSkipTargetLang)
+            putExtra(TranslatorForegroundService.EXTRA_MIXED_SCRIPT, session.mixedScriptEnabled)
         }
 
     private fun startTranslation(resultCode: Int, data: Intent) {

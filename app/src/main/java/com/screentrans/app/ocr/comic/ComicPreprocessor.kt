@@ -8,24 +8,36 @@ data class DetectionWindow(
     val cropBox: PixelBox, val inputSize: Int, val scale: Float, val padX: Float, val padY: Float
 )
 
-fun planDetectionWindows(contentBounds: PixelBox): List<DetectionWindow> {
+@JvmOverloads
+fun planDetectionWindows(
+    contentBounds: PixelBox,
+    targetInputSize: Int? = null,
+    topLeftPad: Boolean = false
+): List<DetectionWindow> {
+    if (targetInputSize != null) require(targetInputSize > 0)
     val b = contentBounds
     if (b.isEmpty) return emptyList()
     fun window(box: PixelBox, size: Int): DetectionWindow {
         val scale = size.toFloat() / maxOf(box.width, box.height)
-        return DetectionWindow(box, size, scale, (size - box.width * scale) / 2, (size - box.height * scale) / 2)
+        val padX = if (topLeftPad) 0f else (size - box.width * scale) / 2
+        val padY = if (topLeftPad) 0f else (size - box.height * scale) / 2
+        return DetectionWindow(box, size, scale, padX, padY)
     }
+    val tallRatio = if (targetInputSize == null) 1.8 else 2.2
+    val wideRatio = if (targetInputSize == null) 1.5 else 1.8
     // Each crop spans 5/9 of the long axis, sharing 1/5 of its length with the other crop.
     return when {
-        b.height >= b.width * 1.8 -> {
+        b.height >= b.width * tallRatio -> {
+            val size = targetInputSize ?: 768
             val span = (b.height * 5.0 / 9).roundToInt()
-            listOf(window(b.copy(bottom = b.top + span), 768), window(b.copy(top = b.bottom - span), 768))
+            listOf(window(b.copy(bottom = b.top + span), size), window(b.copy(top = b.bottom - span), size))
         }
-        b.width >= b.height * 1.5 -> {
+        b.width >= b.height * wideRatio -> {
+            val size = targetInputSize ?: 640
             val span = (b.width * 5.0 / 9).roundToInt()
-            listOf(window(b.copy(right = b.left + span), 640), window(b.copy(left = b.right - span), 640))
+            listOf(window(b.copy(right = b.left + span), size), window(b.copy(left = b.right - span), size))
         }
-        else -> listOf(window(b, 640))
+        else -> listOf(window(b, targetInputSize ?: 640))
     }
 }
 
@@ -70,6 +82,16 @@ fun fillLetterboxNchw(
     window: DetectionWindow,
     workspace: DetectorWorkspace,
     useImageNetNorm: Boolean = false
+): FloatArray = fillLetterboxNchw(
+    image, window, workspace, if (useImageNetNorm) "imagenet" else "symmetric"
+)
+
+fun fillLetterboxNchw(
+    image: ArgbImage,
+    window: DetectionWindow,
+    workspace: DetectorWorkspace,
+    normalizationMode: String,
+    channelOrder: String = "rgb"
 ): FloatArray {
     val (box, n, scale, padX, padY) = window
     require(scale > 0 && !box.isEmpty && box.left >= 0 && box.top >= 0 &&
@@ -81,7 +103,10 @@ fun fillLetterboxNchw(
     y.prepare(n, box.top, box.height, image.width, padY, scale)
     val pixels = image.pixels
     val plane = n * n
-    out.fill(0f) // neutral gray / mean padding
+    val useImageNetNorm = normalizationMode == "imagenet"
+    val useUnitNorm = normalizationMode == "unit"
+    val bgr = channelOrder == "bgr"
+    out.fill(0f) // Black for unit normalization, neutral for symmetric and ImageNet.
     for (row in 0 until n) {
         val top = y.low[row]
         if (top < 0) continue
@@ -97,18 +122,18 @@ fun fillLetterboxNchw(
             val c = pixels[bottom + left]
             val d = pixels[bottom + right]
             var index = row * n + col
-            var channel = 0
-            for (shift in 16 downTo 0 step 8) {
+            for (outputChannel in 0..2) {
+                val channel = if (bgr) 2 - outputChannel else outputChannel
+                val shift = 16 - channel * 8
                 val v0 = ((a ushr shift) and 255) * (1f - wx) + ((b ushr shift) and 255) * wx
                 val v1 = ((c ushr shift) and 255) * (1f - wx) + ((d ushr shift) and 255) * wx
                 val value = v0 + (v1 - v0) * wy
-                out[index] = if (useImageNetNorm) {
-                    value * IMAGENET_INV_STD[channel] - IMAGENET_OFFSET[channel]
-                } else {
-                    (value - 127.5f) / 127.5f
+                out[index] = when {
+                    useImageNetNorm -> value * IMAGENET_INV_STD[channel] - IMAGENET_OFFSET[channel]
+                    useUnitNorm -> value / 255f
+                    else -> (value - 127.5f) / 127.5f
                 }
                 index += plane
-                channel++
             }
         }
     }

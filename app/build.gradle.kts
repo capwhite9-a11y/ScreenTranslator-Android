@@ -56,6 +56,23 @@ android {
         }
     }
 
+    flavorDimensions += "modelBundle"
+    productFlavors {
+        create("lite") {
+            dimension = "modelBundle"
+            buildConfigField("String", "MODEL_BUNDLE_FLAVOR", "\"lite\"")
+        }
+        create("standard") {
+            dimension = "modelBundle"
+            buildConfigField("String", "MODEL_BUNDLE_FLAVOR", "\"standard\"")
+        }
+        create("full") {
+            dimension = "modelBundle"
+            isDefault = true
+            buildConfigField("String", "MODEL_BUNDLE_FLAVOR", "\"full\"")
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -66,6 +83,7 @@ android {
 
     buildFeatures {
         viewBinding = true
+        buildConfig = true
     }
 
     packaging {
@@ -74,8 +92,50 @@ android {
         }
     }
 
+    androidResources {
+        // Keep .ort FlatBuffers compressed inside APK for compact delivery (lazy-extracted once to filesDir).
+    }
+
     testOptions {
         unitTests.isReturnDefaultValues = true
+    }
+}
+
+tasks.configureEach {
+    if (name.startsWith("merge") && name.endsWith("Assets")) {
+        doFirst {
+            val lower = name.lowercase()
+            val flavor = when {
+                lower.contains("full") -> "full"
+                lower.contains("standard") -> "standard"
+                lower.contains("lite") -> "lite"
+                else -> return@doFirst
+            }
+            val base = file("src/$flavor/assets/mangaocr")
+            val manifest = File(base, "bundled-manifest.json")
+            if (!manifest.isFile) {
+                throw GradleException("Missing bundled-manifest.json for flavor '$flavor': $manifest. Run scripts/stage_bundled_models.py first.")
+            }
+            val required = when (flavor) {
+                "full" -> listOf(
+                    "common/detector.ort",
+                    "jp-zh/recognizer.ort", "jp-zh/vocab.txt", "jp-zh/config.json",
+                    "ko/recognizer.ort", "ko/vocab.txt", "ko/config.json"
+                )
+                "standard" -> listOf(
+                    "common/detector.ort",
+                    "jp-zh/recognizer.ort", "jp-zh/vocab.txt", "jp-zh/config.json"
+                )
+                else -> emptyList()
+            }
+            val missing = required.filter { !File(base, it).isFile || File(base, it).length() <= 0L }
+            if (missing.isNotEmpty()) {
+                throw GradleException(
+                    "Flavor '$flavor' is missing required bundled B2 model files in $base: $missing. " +
+                        "Run `python scripts/stage_bundled_models.py` before building."
+                )
+            }
+        }
     }
 }
 

@@ -41,18 +41,31 @@ import com.screentrans.app.model.InPlaceRenderFrame
 import com.screentrans.app.model.LangCode
 import com.screentrans.app.model.OcrScript
 import com.screentrans.app.model.PixelBox
+import com.screentrans.app.model.RegionDiagnostics
 import com.screentrans.app.model.RegionStatus
 import com.screentrans.app.model.SmartIdleDelay
+import com.screentrans.app.model.TextRegion
+import com.screentrans.app.model.TranslationItem
 import com.screentrans.app.model.TranslationTriggerMode
 import com.screentrans.app.model.TranslatorSessionConfig
 import com.screentrans.app.ocr.B2DiagnosticsFormatter
+import com.screentrans.app.ocr.B2FallbackReason
 import com.screentrans.app.ocr.B2OcrPreferences
 import com.screentrans.app.ocr.FrameChangeDetector
 import com.screentrans.app.ocr.GrayscaleSample
 import com.screentrans.app.ocr.MlKitBackendAdapter
-import com.screentrans.app.ocr.OcrBackend
 import com.screentrans.app.ocr.OcrBackendSelector
+import com.screentrans.app.ocr.OcrFrameStats
+import com.screentrans.app.ocr.b3.B3AutoOcrRouter
+import com.screentrans.app.ocr.b3.B3PageRouteSummary
+import com.screentrans.app.ocr.b3.B3RouterConfig
+import com.screentrans.app.ocr.b3.ProductionB3ModelDriver
+import com.screentrans.app.ocr.b3.RegionLanguageAssessment
+import com.screentrans.app.ocr.b3.RegionTranslationDecision
+import com.screentrans.app.ocr.b3.SourceScriptChoice
+import com.screentrans.app.ocr.b3.routeFrameSafely
 import com.screentrans.app.ocr.comic.AndroidThermalMonitor
+import com.screentrans.app.ocr.comic.ComicOcrEngine
 import com.screentrans.app.ocr.comic.ComicRuntimeFactory
 import com.screentrans.app.ocr.comic.OrtRuntimeProbe
 import com.screentrans.app.ocr.model.ModelPackManager
@@ -65,6 +78,8 @@ import com.screentrans.app.overlay.RegionSelectionOverlayView
 import com.screentrans.app.overlay.RegionSelectionPolicy
 import com.screentrans.app.overlay.TranslationOverlayView
 import com.screentrans.app.overlay.feedbackLabel
+import com.screentrans.app.translator.ContentFilterResult
+import com.screentrans.app.translator.RegionTranslationOutcome
 import com.screentrans.app.translator.TranslationContentFilter
 import com.screentrans.app.translator.TranslationException
 import com.screentrans.app.translator.TranslationMemoryCache
@@ -107,6 +122,9 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         const val EXTRA_SMART_IDLE_DELAY_MS = "extra_smart_idle_delay_ms"
         const val EXTRA_DISPLAY_MODE = "extra_display_mode"
         const val EXTRA_DEBUG_OVERLAY = "extra_debug_overlay"
+        const val EXTRA_SOURCE_CHOICE = "extra_source_choice"
+        const val EXTRA_SMART_SKIP_TARGET = "extra_smart_skip_target"
+        const val EXTRA_MIXED_SCRIPT = "extra_mixed_script"
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
@@ -116,6 +134,9 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
 
         private val _lastActiveEngineLabel = MutableStateFlow("")
         val lastActiveEngineLabel: StateFlow<String> = _lastActiveEngineLabel.asStateFlow()
+
+        private val _lastB3StatusText = MutableStateFlow("")
+        val lastB3StatusText: StateFlow<String> = _lastB3StatusText.asStateFlow()
 
         private const val CHANNEL_ID = "screen_translation"
         private const val NOTIFICATION_ID = 1001
@@ -128,19 +149,48 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     private val detector = FrameChangeDetector()
     private val diagnostics = PipelineDiagnostics()
     private val coordinator = AutoTranslateCoordinator(this, diagnostics = diagnostics)
+    private class OcrStack(
+        val selector: OcrBackendSelector,
+        val b3Driver: ProductionB3ModelDriver,
+        val b3Router: B3AutoOcrRouter
+    )
+
     private val ocrLazy = lazy {
         val packs = ModelPackManager(applicationContext)
         val thermal = AndroidThermalMonitor(applicationContext)
         val runtimeAvailable = OrtRuntimeProbe.inspect().available
-        OcrBackendSelector(
+        val comicEngine: ComicOcrEngine = ComicRuntimeFactory.createEngine(packs, thermal)
+        val fallback = MlKitBackendAdapter()
+        val enabledProvider = { B2OcrPreferences.isEnabled(applicationContext) }
+        val runtimeProvider = { runtimeAvailable }
+        val selector = OcrBackendSelector(
             packs = packs,
-            comic = ComicRuntimeFactory.createEngine(packs, thermal),
-            fallback = MlKitBackendAdapter(),
-            enabledProvider = { B2OcrPreferences.isEnabled(applicationContext) },
-            runtimeAvailableProvider = { runtimeAvailable }
+            comic = comicEngine,
+            fallback = fallback,
+            enabledProvider = enabledProvider,
+            runtimeAvailableProvider = runtimeProvider
+        )
+        val driver = ProductionB3ModelDriver(
+            packs = packs,
+            comic = comicEngine,
+            fallback = fallback,
+            enabledProvider = enabledProvider,
+            runtimeAvailableProvider = runtimeProvider
+        )
+        OcrStack(
+            selector = selector,
+            b3Driver = driver,
+            b3Router = B3AutoOcrRouter(driver = driver)
         )
     }
-    private val ocr: OcrBackend by ocrLazy
+    private val ocr: OcrBackendSelector get() = ocrLazy.value.selector
+    private val b3Driver: ProductionB3ModelDriver get() = ocrLazy.value.b3Driver
+    private val b3Router: B3AutoOcrRouter get() = ocrLazy.value.b3Router
+    @Volatile
+    private var lastOcrFrameStats: OcrFrameStats? = null
+    @Volatile
+    private var lastB3Summary: B3PageRouteSummary? = null
+    private var lastEmptyWasAllTargetSkipped = false
     private lateinit var displayContext: Context
     private lateinit var capture: ScreenCaptureManager
     private lateinit var windows: WindowManager
@@ -213,6 +263,13 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         if (!_isRunning.value) return
         val rotation = displayRotationDegrees()
         invalidateGeometry(if (rotation != lastDisplayRotation) "display_rotation_changed" else "configuration_changed", rotation)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (ocrLazy.isInitialized()) {
+            ocr.trimMemory(level)
+        }
     }
 
     private fun startSession(intent: Intent) {
@@ -315,25 +372,51 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, foregroundType)
     }
 
-    private fun readSession(intent: Intent): TranslatorSessionConfig = session.copy(
-        ocrScript = OcrScript.fromName(intent.getStringExtra(EXTRA_OCR_SCRIPT) ?: session.ocrScript.name),
-        sourceLang = LangCode.fromCode(intent.getStringExtra(EXTRA_SOURCE_LANG) ?: session.sourceLang.code),
-        targetLang = LangCode.fromCode(intent.getStringExtra(EXTRA_TARGET_LANG))
-            .takeUnless { it == LangCode.AUTO } ?: session.targetLang,
-        providerId = intent.getStringExtra(EXTRA_PROVIDER_ID) ?: session.providerId,
-        smartIdleDelayMs = SmartIdleDelay.sanitizeMillis(
-            intent.getLongExtra(EXTRA_SMART_IDLE_DELAY_MS, SmartIdleDelay.DEFAULT_MILLIS)
-        ),
-        displayMode = DisplayMode.fromId(intent.getStringExtra(EXTRA_DISPLAY_MODE) ?: session.displayMode.id),
-        debugOverlayEnabled = intent.getBooleanExtra(EXTRA_DEBUG_OVERLAY, session.debugOverlayEnabled)
-    ).withTriggerMode(
-        intent.getStringExtra(EXTRA_TRIGGER_MODE)?.let { TranslationTriggerMode.fromId(it) }
-            ?: if (intent.getBooleanExtra(EXTRA_AUTO_ENABLED, session.isSmartIdleMode)) {
-                TranslationTriggerMode.SMART_IDLE
-            } else {
-                TranslationTriggerMode.MANUAL
-            }
-    )
+    private fun readSession(intent: Intent): TranslatorSessionConfig {
+        val hasSourceChoice = intent.hasExtra(EXTRA_SOURCE_CHOICE)
+        val rawSourceChoice = intent.getStringExtra(EXTRA_SOURCE_CHOICE)
+        val hasLegacyScript = intent.hasExtra(EXTRA_OCR_SCRIPT)
+        val rawLegacyScript = intent.getStringExtra(EXTRA_OCR_SCRIPT)
+        val resolvedChoice = B3TranslationBatchPlanner.resolveSessionSourceChoice(
+            hasSourceChoiceExtra = hasSourceChoice,
+            sourceChoiceExtra = rawSourceChoice,
+            hasLegacyOcrScriptExtra = hasLegacyScript,
+            legacyOcrScriptExtra = rawLegacyScript,
+            currentChoice = session.sourceChoice
+        )
+        val resolvedOcrScript = when {
+            hasLegacyScript && !rawLegacyScript.isNullOrBlank() -> OcrScript.fromName(rawLegacyScript)
+            else -> resolvedChoice.toManualOcrScript() ?: session.ocrScript
+        }
+        val resolvedSourceLang = when {
+            intent.hasExtra(EXTRA_SOURCE_LANG) ->
+                LangCode.fromCode(intent.getStringExtra(EXTRA_SOURCE_LANG) ?: session.sourceLang.code)
+            hasSourceChoice -> resolvedChoice.toTranslationSourceLang()
+            else -> session.sourceLang
+        }
+        return session.copy(
+            ocrScript = resolvedOcrScript,
+            sourceLang = resolvedSourceLang,
+            targetLang = LangCode.fromCode(intent.getStringExtra(EXTRA_TARGET_LANG))
+                .takeUnless { it == LangCode.AUTO } ?: session.targetLang,
+            providerId = intent.getStringExtra(EXTRA_PROVIDER_ID) ?: session.providerId,
+            smartIdleDelayMs = SmartIdleDelay.sanitizeMillis(
+                intent.getLongExtra(EXTRA_SMART_IDLE_DELAY_MS, SmartIdleDelay.DEFAULT_MILLIS)
+            ),
+            displayMode = DisplayMode.fromId(intent.getStringExtra(EXTRA_DISPLAY_MODE) ?: session.displayMode.id),
+            debugOverlayEnabled = intent.getBooleanExtra(EXTRA_DEBUG_OVERLAY, session.debugOverlayEnabled),
+            sourceChoice = resolvedChoice,
+            smartSkipTargetLang = intent.getBooleanExtra(EXTRA_SMART_SKIP_TARGET, session.smartSkipTargetLang),
+            mixedScriptEnabled = intent.getBooleanExtra(EXTRA_MIXED_SCRIPT, session.mixedScriptEnabled)
+        ).withTriggerMode(
+            intent.getStringExtra(EXTRA_TRIGGER_MODE)?.let { TranslationTriggerMode.fromId(it) }
+                ?: if (intent.getBooleanExtra(EXTRA_AUTO_ENABLED, session.isSmartIdleMode)) {
+                    TranslationTriggerMode.SMART_IDLE
+                } else {
+                    TranslationTriggerMode.MANUAL
+                }
+        )
+    }
 
     private fun updateSession(next: TranslatorSessionConfig, refreshUnchangedConfig: Boolean = false) {
         val previous = session
@@ -349,7 +432,11 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         if (previous.isSmartIdleMode && !next.isSmartIdleMode) scheduler.leaveSmartMode()
         coordinator.setSmartIdleDelayMs(session.smartIdleDelayMs)
         _activeTriggerMode.value = next.triggerMode
-        if (previous.sourceLang != next.sourceLang ||
+        if (shouldClearB3SessionMemory(previous, next) && ocrLazy.isInitialized()) {
+            b3Router.sessionMemory.clear("config_changed")
+        }
+        if (previous.sourceChoice != next.sourceChoice ||
+            previous.sourceLang != next.sourceLang ||
             previous.targetLang != next.targetLang ||
             previous.ocrScript != next.ocrScript
         ) {
@@ -517,8 +604,9 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         diagnostics.computeClearLatencyReport().formatSummary()
 
     private fun rawOcrDiagnosticsSummary(): String {
-        if (!ocrLazy.isInitialized()) return ""
-        val stats = ocr.lastFrameStats ?: return ""
+        val stats = lastOcrFrameStats ?: if (ocrLazy.isInitialized()) ocr.lastFrameStats else null
+        stats ?: return ""
+        val b3Summary = lastB3Summary
         return buildString {
             append("识别器原始输出（过滤前）：${stats.rawBlockCount} 块 / ${stats.rawLineCount} 行")
             val telemetry = stats.telemetry
@@ -527,6 +615,13 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
                 append(B2DiagnosticsFormatter.formatFrameTelemetry(telemetry))
             } else if (stats.backendName.isNotBlank()) {
                 append(" · 引擎=${stats.backendName}")
+            }
+            if (b3Summary != null) {
+                append(" · ${b3Summary.statusText}")
+                if (b3Summary.sampledLineCount > 0) append(" · 抽样${b3Summary.sampledLineCount}行")
+                if (b3Summary.secondaryReOcrCount > 0) append(" · 局部复识${b3Summary.secondaryReOcrCount}行")
+                if (b3Summary.sharedDetectorUsed) append(" · 共享检测")
+                if (b3Summary.switchedThisPage) append(" · 当页切模型")
             }
             if (stats.koreanSfxCandidates > 0) {
                 append(" · 韩文效果字候选 ${stats.koreanSfxCandidates} / 检出 ${stats.koreanSfxRecovered}")
@@ -850,27 +945,73 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         // Keep the original content-to-screen transform for filtering and rendering.
         val ocrMeta = snipeFrameBox?.let { frame.meta.copy(contentBoundsInFrame = it) } ?: frame.meta
         val config = session
+        lastEmptyWasAllTargetSkipped = false
         // 整帧 ARGB 像素只在后台线程提取一次，供 OCR、过滤与原位擦字全程复用，避免双份 10MB 拷贝。
         val frameArgb = withContext(Dispatchers.Default) {
             ensureActive()
             MangaInPlaceEngine.readFramePixels(frame.bitmap)
         }
-        if (!coordinator.isTaskValid(generation, startGeometryVersion)) return null
-        val ocrRegions = try {
-            ocr.recognizeStructured(
-                frame.bitmap,
-                ocrMeta,
-                config.ocrScript,
-                preExtractedArgb = frameArgb,
-                isStillValid = { coordinator.isTaskValid(generation, startGeometryVersion) }
-            )
+        val isStillValid: () -> Boolean = { coordinator.isTaskValid(generation, startGeometryVersion) }
+        if (!isStillValid()) return null
+        val routeResult = try {
+            withContext(Dispatchers.Default) {
+                routeFrameSafely(
+                    router = b3Router,
+                    driver = b3Driver,
+                    bitmap = frame.bitmap,
+                    image = frameArgb,
+                    meta = ocrMeta,
+                    choice = config.sourceChoice,
+                    targetLang = config.targetLang,
+                    config = B3RouterConfig(
+                        mixedScriptEnabled = config.mixedScriptEnabled,
+                        smartSkipTargetEnabled = config.smartSkipTargetLang
+                    ),
+                    isStillValid = isStillValid
+                )
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
             throw IllegalStateException(PIPELINE_FAILED)
         }
-        if (!coordinator.isTaskValid(generation, startGeometryVersion)) return null
+        if (!isStillValid()) return null
         currentCoroutineContext().ensureActive()
+        lastOcrFrameStats = routeResult.frameStats
+        lastB3Summary = routeResult.summary
+        _lastB3StatusText.value = routeResult.summary.statusText
+        val telemetry = routeResult.frameStats.telemetry
+        diagnostics.record(
+            kind = "B3_OCR_ROUTE",
+            taskId = taskId,
+            generation = generation,
+            reason = buildString {
+                append("mode=").append(routeResult.summary.mode.id)
+                append(",family=").append(routeResult.summary.primaryFamily?.id ?: "none")
+                append(",dom=").append(routeResult.summary.dominantLanguage.code)
+                append(",mixed=").append(routeResult.summary.isMixedPage)
+                append(",backend=").append(routeResult.frameStats.backendName)
+                if (telemetry != null) {
+                    if (telemetry.detectorMs > 0L) append(",detMs=").append(telemetry.detectorMs)
+                    if (telemetry.recognizerMs > 0L) append(",recMs=").append(telemetry.recognizerMs)
+                    if (telemetry.fallbackReason != B2FallbackReason.NONE) {
+                        append(",fb=").append(telemetry.fallbackReason.code)
+                    }
+                }
+                if (routeResult.summary.sampledLineCount > 0) {
+                    append(",sampled=").append(routeResult.summary.sampledLineCount)
+                }
+                if (routeResult.summary.secondaryReOcrCount > 0) {
+                    append(",reocr=").append(routeResult.summary.secondaryReOcrCount)
+                }
+                if (routeResult.summary.switchedThisPage) append(",switched=true")
+            },
+            blockCount = routeResult.regions.size,
+            overlayVisible = isOverlayShowing(),
+            frameId = frame.meta.frameId,
+            geometryVersion = startGeometryVersion
+        )
+        val ocrRegions = routeResult.regions
         val recognizedRegions = if (snipeFrameBox == null) ocrRegions else ocrRegions.filter {
             RegionSelectionPolicy.isSelectionOverlapSignificant(it.sourceBoundsInFrame, snipeFrameBox)
         }
@@ -889,9 +1030,16 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
                 image = frameArgb
             )
         }
-        if (!coordinator.isTaskValid(generation, startGeometryVersion)) return null
-        val translationItems = filterResult.translationItems()
+        if (!isStillValid()) return null
+        val b3Plan = B3TranslationBatchPlanner.plan(
+            filterResult = filterResult,
+            assessmentsByRegionId = routeResult.assessmentsByRegionId,
+            sourceChoice = config.sourceChoice,
+            isOnlineTarget = isOnlineTarget
+        )
+        val translationItems = b3Plan.translatableItems
         val outcome = if (translationItems.isEmpty()) {
+            lastEmptyWasAllTargetSkipped = b3Plan.skippedTargetCount > 0
             if (!config.debugOverlayEnabled) return null
             null
         } else {
@@ -915,24 +1063,33 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
             } else {
                 null
             }
-            if (!coordinator.isTaskValid(generation, startGeometryVersion)) return null
+            if (!isStillValid()) return null
             currentCoroutineContext().ensureActive()
-            val pageSignature = AutoTranslateCoordinator.computeSignature(
-                listOf(config.sourceLang.code, config.targetLang.code) +
-                    translationItems.map { TranslationMemoryCache.normalize(it.text) }
-            )
             try {
-                TranslatorRegistry.translateRegionsWithCache(
-                    context = this,
-                    items = translationItems,
-                    sourceLang = config.sourceLang,
-                    targetLang = config.targetLang,
-                    providerId = config.providerId,
-                    glossary = emptyMap(),
-                    isStillValid = { coordinator.isTaskValid(generation, startGeometryVersion) },
-                    pageSignature = pageSignature,
-                    visionImageDataUrl = visionDataUrl
-                ).getOrThrow()
+                val batchOutcomes = ArrayList<RegionTranslationOutcome>(b3Plan.batches.size)
+                for (batch in b3Plan.batches) {
+                    if (!isStillValid()) return null
+                    currentCoroutineContext().ensureActive()
+                    val pageSignature = B3TranslationBatchPlanner.buildPageSignature(
+                        sourceChoice = config.sourceChoice,
+                        batchSourceLang = batch.sourceLang,
+                        targetLang = config.targetLang,
+                        items = batch.items
+                    )
+                    val batchResult = TranslatorRegistry.translateRegionsWithCache(
+                        context = this,
+                        items = batch.items,
+                        sourceLang = batch.sourceLang,
+                        targetLang = config.targetLang,
+                        providerId = config.providerId,
+                        glossary = emptyMap(),
+                        isStillValid = isStillValid,
+                        pageSignature = pageSignature,
+                        visionImageDataUrl = if (b3Plan.batches.size == 1) visionDataUrl else null
+                    ).getOrThrow()
+                    batchOutcomes.add(batchResult)
+                }
+                B3TranslationBatchPlanner.mergeOutcomes(batchOutcomes)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: TranslationException.NotConfigured) {
@@ -941,7 +1098,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
                 throw IllegalStateException(TRANSLATION_FAILED)
             }
         }
-        if (!coordinator.isTaskValid(generation, startGeometryVersion)) return null
+        if (!isStillValid()) return null
         currentCoroutineContext().ensureActive()
         val effectiveEngineLabel = outcome?.let { res ->
             val tags = buildList {
@@ -954,15 +1111,19 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
                 if (res.attemptedHistoryPages > res.historyPagesUsed) add("曾尝试历史${res.attemptedHistoryPages}页")
             }
             if (tags.isEmpty()) res.engineLabel else "${res.engineLabel}（${tags.joinToString("·")}）"
-        } ?: if (isOnlineTarget) "在线 API（本帧已全部过滤）" else "本机离线（本帧已全部过滤）"
+        } ?: when {
+            b3Plan.skippedTargetCount > 0 && translationItems.isEmpty() -> B3TranslationBatchPlanner.NOTE_SKIP_ALREADY_TARGET
+            isOnlineTarget -> "在线 API（本帧已全部过滤）"
+            else -> "本机离线（本帧已全部过滤）"
+        }
         _lastActiveEngineLabel.value = effectiveEngineLabel
 
         val sentById = outcome?.requestedInputsById.orEmpty()
-        val translatedRegions = filterResult.allRegionsForDisplay.map { region ->
+        val translatedRegions = b3Plan.allRegionsForDisplay.map { region ->
             if (region.status == RegionStatus.FILTERED_NON_BODY) {
                 region
             } else if (outcome != null && region.regionId in outcome.blockedRegionIds) {
-                val baseDiag = region.diagnostics ?: com.screentrans.app.model.RegionDiagnostics()
+                val baseDiag = region.diagnostics ?: RegionDiagnostics()
                 region.copy(
                     status = RegionStatus.FILTERED_NON_BODY, fallbackReason = "在线请求前已过滤",
                     sentToTranslatorText = "", rawTranslatedText = "", translatedText = "",
@@ -1067,7 +1228,12 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     override fun notifyEmpty(automatic: Boolean) {
-        if (!automatic) toast("未识别到文字，请检查识别语系")
+        if (!automatic) {
+            toast(
+                if (lastEmptyWasAllTargetSkipped) "本页已与目标语言一致（保留原文）"
+                else "未识别到文字，请检查识别语系"
+            )
+        }
     }
 
     override suspend fun awaitSettleDelay(millis: Long) = delay(millis)
@@ -1091,7 +1257,12 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         scope.cancel()
         lastRenderFrame = null
         if (::capture.isInitialized) capture.release()
-        if (ocrLazy.isInitialized()) runCatching { ocr.close() }
+        if (ocrLazy.isInitialized()) {
+            runCatching { b3Router.sessionMemory.clear("service_stopped") }
+            runCatching { ocr.close() }
+        }
+        lastOcrFrameStats = null
+        lastB3Summary = null
         runCatching { TranslatorRegistry.clearTranslationHistory() }
         runCatching { TranslatorRegistry.closeOfflineTranslators() }
         if (::ball.isInitialized) runCatching {
@@ -1105,8 +1276,212 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         _isRunning.value = false
         _activeTriggerMode.value = TranslationTriggerMode.MANUAL
         _lastActiveEngineLabel.value = ""
+        _lastB3StatusText.value = ""
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         super.onDestroy()
+    }
+}
+
+internal data class B3TranslationBatch(
+    val sourceLang: LangCode,
+    val items: List<TranslationItem>
+)
+
+internal data class B3TranslationPlan(
+    val allRegionsForDisplay: List<TextRegion>,
+    val translatableItems: List<TranslationItem>,
+    val effectiveRequestSourceLang: LangCode,
+    val batches: List<B3TranslationBatch>,
+    val skippedTargetCount: Int,
+    val skippedNonTranslatableCount: Int
+)
+
+internal fun shouldClearB3SessionMemory(
+    previous: TranslatorSessionConfig,
+    next: TranslatorSessionConfig
+): Boolean = previous.sourceChoice != next.sourceChoice ||
+    previous.targetLang != next.targetLang ||
+    previous.ocrScript != next.ocrScript ||
+    previous.mixedScriptEnabled != next.mixedScriptEnabled
+
+internal object B3TranslationBatchPlanner {
+    const val NOTE_SKIP_ALREADY_TARGET = "已跳过：与目标语言一致（保留原文）"
+    const val NOTE_SKIP_NON_TRANSLATABLE = "非正文跳过"
+
+    fun resolveSessionSourceChoice(
+        hasSourceChoiceExtra: Boolean,
+        sourceChoiceExtra: String?,
+        hasLegacyOcrScriptExtra: Boolean,
+        legacyOcrScriptExtra: String?,
+        currentChoice: SourceScriptChoice
+    ): SourceScriptChoice = when {
+        hasSourceChoiceExtra && !sourceChoiceExtra.isNullOrBlank() -> SourceScriptChoice.fromId(sourceChoiceExtra)
+        hasLegacyOcrScriptExtra && !legacyOcrScriptExtra.isNullOrBlank() ->
+            SourceScriptChoice.fromOcrScript(OcrScript.fromName(legacyOcrScriptExtra))
+        else -> currentChoice
+    }
+
+    fun resolveBatchSourceLanguage(
+        items: List<TranslationItem>,
+        assessmentsByRegionId: Map<String, RegionLanguageAssessment>,
+        fallbackSourceLang: LangCode = LangCode.AUTO
+    ): LangCode {
+        if (items.isEmpty()) return fallbackSourceLang
+        val resolvedLangs = items.map { item ->
+            val assessed = assessmentsByRegionId[item.regionId]?.effectiveSourceLang ?: LangCode.AUTO
+            if (assessed != LangCode.AUTO) assessed else fallbackSourceLang
+        }
+        val distinct = resolvedLangs.toSet()
+        return if (distinct.size == 1 && distinct.single() != LangCode.AUTO) {
+            distinct.single()
+        } else {
+            LangCode.AUTO
+        }
+    }
+
+    fun buildPageSignature(
+        sourceChoice: SourceScriptChoice,
+        batchSourceLang: LangCode,
+        targetLang: LangCode,
+        items: List<TranslationItem>
+    ): String = AutoTranslateCoordinator.computeSignature(
+        listOf(sourceChoice.id, batchSourceLang.code, targetLang.code) +
+            items.map { TranslationMemoryCache.normalize(it.text) }
+    )
+
+    fun plan(
+        filterResult: ContentFilterResult,
+        assessmentsByRegionId: Map<String, RegionLanguageAssessment>,
+        sourceChoice: SourceScriptChoice,
+        isOnlineTarget: Boolean
+    ): B3TranslationPlan {
+        val skippedTargetIds = HashSet<String>()
+        val skippedNonTranslatableIds = HashSet<String>()
+
+        val displayRegions = filterResult.allRegionsForDisplay.map { region ->
+            if (region.status == RegionStatus.FILTERED_NON_BODY) {
+                region
+            } else {
+                val assessment = assessmentsByRegionId[region.regionId]
+                when (assessment?.decision) {
+                    RegionTranslationDecision.SKIP_ALREADY_TARGET -> {
+                        skippedTargetIds.add(region.regionId)
+                        val baseDiag = region.diagnostics ?: RegionDiagnostics()
+                        region.copy(
+                            translatedText = "",
+                            sentToTranslatorText = "",
+                            rawTranslatedText = "",
+                            translationFromCache = false,
+                            translationEngineId = null,
+                            bubbleBoundsInFrame = null,
+                            bubbleMask = null,
+                            glyphMask = null,
+                            typesetBoundsInFrame = null,
+                            status = RegionStatus.FILTERED_NON_BODY,
+                            fallbackReason = NOTE_SKIP_ALREADY_TARGET,
+                            diagnostics = baseDiag.copy(
+                                filterCategory = "b3_skip_already_target",
+                                protectionReason = "b3_smart_skip:${assessment.reason}",
+                                outcomeDetail = NOTE_SKIP_ALREADY_TARGET,
+                                tracePipelineSummary = "B3跳过:${assessment.language.code}"
+                            )
+                        )
+                    }
+                    RegionTranslationDecision.SKIP_NON_TRANSLATABLE -> {
+                        skippedNonTranslatableIds.add(region.regionId)
+                        val baseDiag = region.diagnostics ?: RegionDiagnostics()
+                        region.copy(
+                            translatedText = "",
+                            sentToTranslatorText = "",
+                            rawTranslatedText = "",
+                            translationFromCache = false,
+                            translationEngineId = null,
+                            bubbleBoundsInFrame = null,
+                            bubbleMask = null,
+                            glyphMask = null,
+                            typesetBoundsInFrame = null,
+                            status = RegionStatus.FILTERED_NON_BODY,
+                            fallbackReason = NOTE_SKIP_NON_TRANSLATABLE,
+                            diagnostics = baseDiag.copy(
+                                filterCategory = "b3_skip_non_translatable",
+                                protectionReason = "b3_non_translatable:${assessment.reason}",
+                                outcomeDetail = "$NOTE_SKIP_NON_TRANSLATABLE（${assessment.reason}）",
+                                tracePipelineSummary = "B3非正文跳过"
+                            )
+                        )
+                    }
+                    else -> region
+                }
+            }
+        }
+
+        val translatableItems = filterResult.translationItems().filter { item ->
+            item.regionId !in skippedTargetIds && item.regionId !in skippedNonTranslatableIds
+        }
+        val fallbackSourceLang = sourceChoice.toTranslationSourceLang()
+        val effectiveRequestSourceLang = resolveBatchSourceLanguage(
+            items = translatableItems,
+            assessmentsByRegionId = assessmentsByRegionId,
+            fallbackSourceLang = fallbackSourceLang
+        )
+
+        val batches = when {
+            translatableItems.isEmpty() -> emptyList()
+            isOnlineTarget || effectiveRequestSourceLang != LangCode.AUTO -> {
+                listOf(B3TranslationBatch(sourceLang = effectiveRequestSourceLang, items = translatableItems))
+            }
+            else -> {
+                val grouped = LinkedHashMap<LangCode, MutableList<TranslationItem>>()
+                for (item in translatableItems) {
+                    val assessed = assessmentsByRegionId[item.regionId]?.effectiveSourceLang ?: LangCode.AUTO
+                    val itemLang = if (assessed != LangCode.AUTO) assessed else fallbackSourceLang
+                    grouped.getOrPut(itemLang) { mutableListOf() }.add(item)
+                }
+                grouped.entries.map { (lang, list) -> B3TranslationBatch(sourceLang = lang, items = list) }
+            }
+        }
+
+        return B3TranslationPlan(
+            allRegionsForDisplay = displayRegions,
+            translatableItems = translatableItems,
+            effectiveRequestSourceLang = effectiveRequestSourceLang,
+            batches = batches,
+            skippedTargetCount = skippedTargetIds.size,
+            skippedNonTranslatableCount = skippedNonTranslatableIds.size
+        )
+    }
+
+    fun mergeOutcomes(outcomes: List<RegionTranslationOutcome>): RegionTranslationOutcome {
+        require(outcomes.isNotEmpty()) { "At least one translation outcome is required" }
+        if (outcomes.size == 1) return outcomes.single()
+        val first = outcomes.first()
+        val translationsById = LinkedHashMap<String, String>()
+        val rawTranslationsById = LinkedHashMap<String, String>()
+        val cachedRegionIds = LinkedHashSet<String>()
+        val requestedInputsById = LinkedHashMap<String, String>()
+        val blockedRegionIds = LinkedHashSet<String>()
+        for (outcome in outcomes) {
+            translationsById.putAll(outcome.translationsById)
+            rawTranslationsById.putAll(outcome.rawTranslationsById)
+            cachedRegionIds.addAll(outcome.cachedRegionIds)
+            requestedInputsById.putAll(outcome.requestedInputsById)
+            blockedRegionIds.addAll(outcome.blockedRegionIds)
+        }
+        return RegionTranslationOutcome(
+            translationsById = translationsById,
+            engineId = first.engineId,
+            engineLabel = first.engineLabel,
+            usedOfflineFallback = outcomes.any { it.usedOfflineFallback },
+            cachedRegionIds = cachedRegionIds,
+            rawTranslationsById = rawTranslationsById,
+            usedVisionContext = outcomes.any { it.usedVisionContext },
+            historyPagesUsed = outcomes.maxOf { it.historyPagesUsed },
+            matchedGlossaryCount = outcomes.sumOf { it.matchedGlossaryCount },
+            attemptedVisionContext = outcomes.any { it.attemptedVisionContext },
+            attemptedHistoryPages = outcomes.maxOf { it.attemptedHistoryPages },
+            requestedInputsById = requestedInputsById,
+            blockedRegionIds = blockedRegionIds
+        )
     }
 }
 

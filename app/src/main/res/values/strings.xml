@@ -18,9 +18,13 @@
     <string name="overlay_required">请先允许在其他应用上层显示，再启动翻译。</string>
 
     <string name="config_title">识别与翻译</string>
-    <string name="ocr_label">OCR 识别语系</string>
+    <string name="ocr_label">源语言</string>
     <string name="source_label">源语言</string>
     <string name="target_label">目标语言</string>
+    <string name="source_mode_status_auto_idle">自动识别 · 未启动（启动后自动判断中/日/韩/英）</string>
+    <string name="source_mode_status_manual_idle">手动指定 · %1$s（不自动切换其他语种）</string>
+    <string name="source_mode_status_auto_pending">自动识别 · 暂未判定</string>
+    <string name="source_mode_status_manual_running">手动锁定 · %1$s</string>
     <string name="trigger_mode_label">翻译触发模式</string>
     <string name="smart_idle_delay_label">智能停留等待时间</string>
     <string name="trigger_mode_manual_summary">纯手动模式：仅点击悬浮球时翻译当前画面。</string>
@@ -29,10 +33,22 @@
     <string name="advanced_options_collapsed">展开 ▾</string>
     <string name="advanced_options_expanded">收起 ▴</string>
     <string name="display_mode_label">译文显示模式</string>
+    <string name="smart_skip_target_label">智能跳过目标语言</string>
+    <string name="smart_skip_target_detail">已确认与目标语言一致的整段文字保留原文，不重复翻译</string>
+    <string name="mixed_script_label">混合语种识别</string>
+    <string name="mixed_script_detail">同页混排日/韩/英时局部复识；关闭后仍支持跨页自动切换</string>
+    <string name="mixed_script_detail_manual">手动锁定语种时无需开启混合语种识别</string>
     <string name="debug_overlay_label">同帧坐标调试对照</string>
     <string name="debug_overlay_detail">叠加显示 OCR 框、气泡区域与字形遮罩，用于排查坐标偏移与气泡遮罩</string>
-    <string name="b2_ocr_title">漫画专用离线 OCR（B2）</string>
-    <string name="b2_ocr_manage_button">管理 B2 模型包与开关</string>
+    <string name="b2_ocr_title">漫画专用离线 OCR</string>
+    <string name="b2_ocr_manage_button">管理离线模型与引擎</string>
+    <string name="b2_badge_no_model">待下模型</string>
+    <string name="b2_badge_ready">已就绪</string>
+    <string name="b2_summary_disabled">已停用漫画专用离线 OCR，使用基础离线 OCR</string>
+    <string name="b2_summary_no_runtime">未内置离线推理运行时，使用基础离线 OCR</string>
+    <string name="b2_summary_auto_no_model">尚未安装漫画离线模型包，启动后将使用基础离线 OCR；可按需下载日中英或韩英模型包</string>
+    <string name="b2_summary_auto_ready">已安装 %1$d 个模型包（%2$s，共 %3$s）· 启动后按检测语种自动路由</string>
+    <string name="b2_summary_auto_running">%1$s\n当前：%2$s</string>
 
     <string name="engine_card_title">翻译引擎</string>
     <string name="engine_badge_offline">离线机翻</string>
@@ -46,6 +62,7 @@
     <string name="offline_models_none">尚未下载离线语言包，首次翻译将自动联网下载，也可提前下载。</string>
     <string name="offline_models_ready">已就绪离线包：%1$s</string>
     <string name="download_offline_button">下载当前语言离线包</string>
+    <string name="verify_offline_button">校验 / 管理当前离线包</string>
     <string name="downloading_offline_button">正在下载离线语言包…</string>
     <string name="download_offline_done">当前语言对离线包已就绪，现在可完全断网使用。</string>
     <string name="download_offline_failed">离线语言包下载失败：%1$s</string>

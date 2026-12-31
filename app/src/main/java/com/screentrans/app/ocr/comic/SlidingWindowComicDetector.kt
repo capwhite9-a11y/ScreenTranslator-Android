@@ -17,7 +17,7 @@ class SlidingWindowComicDetector(
     private val runner: DetectorTensorRunner,
     private val configProvider: (ModelLease) -> ComicPackConfig,
     private val thermalProvider: ThermalTierProvider = ThermalTierProvider { ThermalTier.NORMAL },
-    private val workspace: DetectorWorkspace = DetectorWorkspace()
+    private val workspace: DetectorWorkspace = DetectorWorkspace(1280)
 ) : ComicDetectorSession {
     @Volatile
     var lastTelemetry: B2DetectorTelemetry? = null
@@ -34,19 +34,28 @@ class SlidingWindowComicDetector(
         val tier = thermalProvider.currentTier()
         if (tier.threadCount == 0) throw ComicModelNotReadyException("thermal_critical")
         val config = configProvider(lease)
-        val windows = planDetectionWindows(contentBounds)
+        val fixedSize = if (config.detectorFixedInputSize || config.detectorOutputMode == "ctd") {
+            config.detectorInputSize
+        } else null
+        val topLeftPad = config.detectorLetterboxMode == "top_left"
+        val windows = planDetectionWindows(contentBounds, targetInputSize = fixedSize, topLeftPad = topLeftPad)
+        val bubbleThreshold = minOf(config.scoreThreshold, config.ctdBlockScoreThreshold)
         val bubbleCandidates = mutableListOf<Candidate>()
         val lineCandidates = mutableListOf<Candidate>()
-        val useImageNetNorm = config.detectorNormalization == "imagenet"
         for (window in windows) {
             checkOcrFrame(isStillValid)
-            val input = fillLetterboxNchw(image, window, workspace, useImageNetNorm = useImageNetNorm)
+            val input = fillLetterboxNchw(
+                image, window, workspace,
+                normalizationMode = config.detectorNormalization,
+                channelOrder = config.detectorChannelOrder
+            )
             checkOcrFrame(isStillValid)
             val output = runner.run(input, window.inputSize, tier.threadCount, lease)
             checkOcrFrame(isStillValid)
             for (i in 0 until output.count) {
                 val score = output.scores[i]
-                if (!score.isFinite() || score < config.scoreThreshold) continue
+                val threshold = if (output.classIds[i] == 1) bubbleThreshold else config.scoreThreshold
+                if (!score.isFinite() || score < threshold) continue
                 val box = mapInputBoxToFrame(
                     output.lefts[i], output.tops[i], output.rights[i], output.bottoms[i],
                     window, contentBounds

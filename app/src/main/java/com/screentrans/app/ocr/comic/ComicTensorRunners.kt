@@ -19,7 +19,11 @@ data class ComicPackConfig(
     val detectorNormalization: String = "symmetric",
     val dbNetThreshold: Float = 0.30f,
     val dbNetUnclipRatio: Float = 1.6f,
-    val recognizerOutputIsProbabilities: Boolean = false
+    val recognizerOutputIsProbabilities: Boolean = false,
+    val detectorLetterboxMode: String = "center",
+    val detectorChannelOrder: String = "rgb",
+    val detectorFixedInputSize: Boolean = false,
+    val ctdBlockScoreThreshold: Float = 0.40f
 ) {
     companion object {
         fun parse(configJson: String, vocabText: String): ComicPackConfig {
@@ -57,7 +61,13 @@ data class ComicPackConfig(
                 recognizerOutputIsProbabilities = json.optBoolean(
                     "recognizerOutputIsProbabilities",
                     defaults.recognizerOutputIsProbabilities
-                )
+                ),
+                detectorLetterboxMode = json.optString("detectorLetterboxMode", defaults.detectorLetterboxMode)
+                    .trim().lowercase().takeIf { it == "center" || it == "top_left" } ?: defaults.detectorLetterboxMode,
+                detectorChannelOrder = json.optString("detectorChannelOrder", defaults.detectorChannelOrder)
+                    .trim().lowercase().takeIf { it == "rgb" || it == "bgr" } ?: defaults.detectorChannelOrder,
+                detectorFixedInputSize = json.optBoolean("detectorFixedInputSize", defaults.detectorFixedInputSize),
+                ctdBlockScoreThreshold = probability("ctdBlockScoreThreshold", defaults.ctdBlockScoreThreshold)
             )
         }
     }

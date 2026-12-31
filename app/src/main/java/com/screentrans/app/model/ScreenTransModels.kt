@@ -2,6 +2,7 @@ package com.screentrans.app.model
 
 import android.graphics.Color
 import android.graphics.Rect
+import com.screentrans.app.ocr.b3.SourceScriptChoice
 
 /**
  * 支持的源语言 / 目标语言代码（供 OCR、离线翻译与在线 API 统一使用）
@@ -250,7 +251,10 @@ data class TranslatorSessionConfig(
     val smartIdleDelayMs: Long = SmartIdleDelay.DEFAULT_MILLIS,
     val autoIntervalMillis: Long = 1_800L,
     val displayMode: DisplayMode = DisplayMode.MANGA_INPLACE,
-    val debugOverlayEnabled: Boolean = false
+    val debugOverlayEnabled: Boolean = false,
+    val sourceChoice: SourceScriptChoice = SourceScriptChoice.AUTO,
+    val smartSkipTargetLang: Boolean = true,
+    val mixedScriptEnabled: Boolean = true
 ) {
     val isSmartIdleMode: Boolean
         get() = triggerMode == TranslationTriggerMode.SMART_IDLE || autoTranslateEnabled

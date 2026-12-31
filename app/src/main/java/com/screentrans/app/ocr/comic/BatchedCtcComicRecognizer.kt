@@ -4,9 +4,48 @@ import com.screentrans.app.model.ArgbImage
 import com.screentrans.app.model.DetectorLineHint
 import com.screentrans.app.model.OcrScript
 import com.screentrans.app.model.PixelBox
+import com.screentrans.app.ocr.KoreanSfxPreprocessor
 import com.screentrans.app.ocr.checkOcrFrame
 import com.screentrans.app.ocr.model.ModelLease
+import kotlin.math.abs
 import kotlin.math.roundToInt
+
+// Sample at most 64 x 64 pixels. Return zero for rejected crops so the retry
+// can reuse the vivid fraction to choose a variant without another pixel scan.
+private fun stylizedSfxVividRatio(image: ArgbImage, box: PixelBox): Float {
+    val area = box.intersect(PixelBox(0, 0, image.width, image.height)) ?: return 0f
+    val dx = 1 + (area.width - 1) / 64
+    val dy = 1 + (area.height - 1) / 64
+    var samples = 0
+    var vivid = 0
+    var bright = 0
+    for (y in area.top until area.bottom step dy) {
+        val row = y * image.width
+        for (x in area.left until area.right step dx) {
+            val pixel = image.pixels[row + x]
+            val r = (pixel ushr 16) and 255
+            val g = (pixel ushr 8) and 255
+            val b = pixel and 255
+            val high = maxOf(r, g, b)
+            val low = minOf(r, g, b)
+            if (high >= 90 && high - low >= 35) vivid++
+            if (low >= 208) bright++
+            samples++
+        }
+    }
+    val ratio = vivid.toFloat() / samples
+    return if (ratio >= 0.03f || (ratio >= 0.02f && bright.toFloat() / samples >= 0.12f)) ratio else 0f
+}
+
+internal fun looksLikeStylizedKoreanSfx(image: ArgbImage, box: PixelBox): Boolean =
+    stylizedSfxVividRatio(image, box) > 0f
+
+internal fun isBetterKoreanSfxResult(current: CtcDecodeResult, candidate: CtcDecodeResult): Boolean {
+    if (candidate.text.isBlank() || !KoreanSfxPreprocessor.containsHangul(candidate.text)) return false
+    return !KoreanSfxPreprocessor.containsHangul(current.text) ||
+        candidate.meanConfidence > current.meanConfidence + 0.04f ||
+        (candidate.text.length > current.text.length && candidate.meanConfidence >= current.meanConfidence - 0.04f)
+}
 
 /** The caller owns the returned buffer until it is released to [pool]. */
 internal fun cropAndNormalizeLine(
@@ -161,6 +200,58 @@ class BatchedCtcComicRecognizer(
                     }
                 } finally {
                     pool.release(data)
+                }
+            }
+            val remainingSfxBudget = (config.maxEdgeReOcrPerFrame - retries).coerceAtLeast(0)
+            if (script == OcrScript.KOREAN && remainingSfxBudget > 0) {
+                // Each variant spends one retry, including the second view of the same line.
+                val retryLimit = retries + minOf(remainingSfxBudget, 2)
+                val sfxCandidates = items.filter { item ->
+                    val old = decoded.getValue(item.id)
+                    old.text.isBlank() ||
+                        (old.meanConfidence < 0.85f && !KoreanSfxPreprocessor.containsHangul(old.text)) ||
+                        (old.meanConfidence < 0.62f && old.text.length <= 4)
+                }.sortedBy { decoded.getValue(it.id).meanConfidence }
+
+                for (item in sfxCandidates) {
+                    if (retries >= retryLimit) break
+                    checkOcrFrame(isStillValid)
+                    val box = boxes[item.id.toInt()].intersect(frame) ?: continue
+                    val pad = (minOf(box.width, box.height) * 0.14f).roundToInt().coerceIn(4, 16)
+                    val expanded = box.expand(pad, pad).intersect(frame) ?: continue
+                    val vividRatio = stylizedSfxVividRatio(image, expanded)
+                    if (vividRatio == 0f) continue
+                    val cropped = image.crop(expanded)
+                    var best = decoded.getValue(item.id)
+
+                    suspend fun retry(variant: ArgbImage) {
+                        checkOcrFrame(isStillValid)
+                        val bounds = PixelBox(0, 0, variant.width, variant.height)
+                        val (width, data) = cropAndNormalizeLine(variant, bounds, height, config.rotateVerticalLines, pool)
+                        try {
+                            val job = RecognitionJobItem(item.id, width, data)
+                            retries++
+                            val next = execute(B2RecognitionScheduler.planBuckets(listOf(job))).getValue(item.id)
+                            if (isBetterKoreanSfxResult(best, next)) best = next
+                        } finally {
+                            pool.release(data)
+                        }
+                    }
+
+                    var angle = 0.0
+                    if (vividRatio >= 0.04f) {
+                        val chroma = KoreanSfxPreprocessor.separateChromaToDarkOnWhite(cropped)
+                        angle = KoreanSfxPreprocessor.estimateSkewDegrees(chroma)
+                        retry(if (abs(angle) >= 4.0) KoreanSfxPreprocessor.rotateBilinearWhiteBg(chroma, -angle) else chroma)
+                    }
+                    val tilted = abs(angle) >= 4.0
+                    if (retries < retryLimit && (tilted || !KoreanSfxPreprocessor.containsHangul(best.text) ||
+                            best.meanConfidence < 0.68f)
+                    ) {
+                        checkOcrFrame(isStillValid)
+                        retry(KoreanSfxPreprocessor.rotateBilinearWhiteBg(cropped, if (tilted) -angle else -14.0))
+                    }
+                    decoded[item.id] = best
                 }
             }
             checkOcrFrame(isStillValid)

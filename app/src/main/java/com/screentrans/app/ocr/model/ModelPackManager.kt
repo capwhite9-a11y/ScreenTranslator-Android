@@ -24,26 +24,43 @@ data class ModelPackEntry(
     val sha256: String,
     val sizeBytes: Long,
     val downloadUrl: String,
-    val scripts: Set<OcrScript>
+    val scripts: Set<OcrScript>,
+    val modelFormat: String = "ort",
+    val minEngineVersion: Int = 1,
+    val source: ModelSource = ModelSource.EXTERNAL
 ) {
     internal fun validate() {
         require(id.isNotBlank() && version.isNotBlank() && scripts.isNotEmpty())
         require(fileName.matches(Regex("[A-Za-z0-9_-][A-Za-z0-9_.-]*")) && !fileName.endsWith('.'))
         require(sizeBytes > 0 && digestPattern.matches(sha256))
+        require(modelFormat.isNotBlank() && minEngineVersion >= 1)
     }
 
     internal fun json(): JSONObject = JSONObject()
         .put("id", id).put("version", version).put("fileName", fileName)
         .put("sha256", sha256).put("sizeBytes", sizeBytes).put("downloadUrl", downloadUrl)
         .put("scripts", JSONArray(scripts.map { it.name }.sorted()))
+        .put("modelFormat", modelFormat)
+        .put("minEngineVersion", minEngineVersion)
+        .put("source", source.code)
 
     companion object {
         fun fromJson(obj: JSONObject): ModelPackEntry {
             val names = obj.getJSONArray("scripts")
+            val format = obj.optString("modelFormat", "ort").ifBlank { "ort" }
+            val minEngine = obj.optInt("minEngineVersion", 1)
+            val source = ModelSource.fromCode(obj.optString("source", ModelSource.EXTERNAL.code))
             return ModelPackEntry(
-                obj.getString("id"), obj.getString("version"), obj.getString("fileName"),
-                obj.getString("sha256"), obj.getLong("sizeBytes"), obj.getString("downloadUrl"),
-                (0 until names.length()).map { OcrScript.valueOf(names.getString(it).uppercase()) }.toSet()
+                id = obj.getString("id"),
+                version = obj.getString("version"),
+                fileName = obj.getString("fileName"),
+                sha256 = obj.getString("sha256"),
+                sizeBytes = obj.getLong("sizeBytes"),
+                downloadUrl = obj.getString("downloadUrl"),
+                scripts = (0 until names.length()).map { OcrScript.valueOf(names.getString(it).uppercase()) }.toSet(),
+                modelFormat = format,
+                minEngineVersion = minEngine,
+                source = source
             ).also { it.validate() }
         }
     }
@@ -67,7 +84,11 @@ data class ModelManifest(val packs: List<ModelPackEntry>) {
 }
 
 class ModelLease internal constructor(
-    val entry: ModelPackEntry, val file: File, private val release: () -> Unit
+    val entry: ModelPackEntry,
+    val file: File,
+    val source: ModelSource = entry.source,
+    internal val bundledSpec: BundledPackSpec? = null,
+    private val release: () -> Unit
 ) : Closeable {
     private val closed = AtomicBoolean()
     override fun close() {
@@ -78,9 +99,20 @@ class ModelLease internal constructor(
 private fun ByteArray.hex() = joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
 
 /** Blocking installation and maintenance belong on an IO dispatcher. */
-class ModelPackManager(modelsRootDir: File, private val client: OkHttpClient = OkHttpClient()) {
+class ModelPackManager(
+    modelsRootDir: File,
+    private val client: OkHttpClient = OkHttpClient(),
+    private val bundledRepo: BundledModelRepository? = null
+) {
     constructor(context: Context, client: OkHttpClient = OkHttpClient()) :
-        this(File(context.filesDir, "models"), client)
+        this(
+            modelsRootDir = File(context.filesDir, "models"),
+            client = client,
+            bundledRepo = BundledModelRepository.fromContext(
+                context.applicationContext ?: context,
+                File(context.filesDir, "models")
+            )
+        )
 
     companion object {
         const val DEFAULT_MAX_CACHE_BYTES = 160L * 1024 * 1024
@@ -118,9 +150,62 @@ class ModelPackManager(modelsRootDir: File, private val client: OkHttpClient = O
         }
     }
 
-    private fun find(script: OcrScript) = inventory().filter { script in it.entry.scripts }.maxByOrNull { it.generation }
+    private sealed class SelectedPack {
+        data class External(val item: Installed) : SelectedPack()
+        data class Bundled(val spec: BundledPackSpec) : SelectedPack()
+    }
 
-    fun isReady(script: OcrScript): Boolean = synchronized(references) { find(script) != null }
+    private fun BundledPackSpec.toModelPackEntry(): ModelPackEntry = ModelPackEntry(
+        id = id,
+        version = version,
+        fileName = "bundled-$id-$version.ort",
+        sha256 = recognizerSha256,
+        sizeBytes = sizeBytes,
+        downloadUrl = "asset://mangaocr/$recognizerAsset",
+        scripts = scripts,
+        modelFormat = modelFormat,
+        minEngineVersion = minEngineVersion,
+        source = ModelSource.BUNDLED
+    )
+
+    private fun findBestForScript(script: OcrScript): SelectedPack? {
+        val bestExternal = inventory()
+            .asSequence()
+            .filter { script in it.entry.scripts }
+            .filter { ModelVersionPolicy.isCompatible(it.entry.minEngineVersion, it.entry.modelFormat) }
+            .filter { !ModelHealthTracker.isQuarantined(it.entry.id, it.entry.version) }
+            .maxWithOrNull(
+                Comparator { a, b ->
+                    val cmp = ModelVersionPolicy.compareSemVer(a.entry.version, b.entry.version)
+                    if (cmp != 0) cmp else a.generation.compareTo(b.generation)
+                }
+            )
+        val bestBundled = bundledRepo?.listBundledPacks()
+            ?.asSequence()
+            ?.filter { script in it.scripts }
+            ?.filter { ModelVersionPolicy.isCompatible(it.minEngineVersion, it.modelFormat) }
+            ?.filter { !ModelHealthTracker.isQuarantined(it.id, it.version) }
+            ?.maxWithOrNull(Comparator { a, b -> ModelVersionPolicy.compareSemVer(a.version, b.version) })
+
+        return when {
+            bestExternal != null && bestBundled != null -> {
+                val cmp = ModelVersionPolicy.compareSemVer(bestExternal.entry.version, bestBundled.version)
+                if (cmp >= 0) SelectedPack.External(bestExternal) else SelectedPack.Bundled(bestBundled)
+            }
+            bestExternal != null -> SelectedPack.External(bestExternal)
+            bestBundled != null -> SelectedPack.Bundled(bestBundled)
+            else -> null
+        }
+    }
+
+    fun isReady(script: OcrScript): Boolean = synchronized(references) { findBestForScript(script) != null }
+
+    fun hasBundledPack(script: OcrScript): Boolean =
+        bundledRepo?.listBundledPacks()?.any {
+            script in it.scripts && ModelVersionPolicy.isCompatible(it.minEngineVersion, it.modelFormat)
+        } == true
+
+    fun listBundledPacks(): List<BundledPackSpec> = bundledRepo?.listBundledPacks().orEmpty()
 
     fun listInstalledPacks(): List<InstalledPackInfo> = synchronized(references) {
         inventory().sortedByDescending { it.generation }.map {
@@ -134,25 +219,112 @@ class ModelPackManager(modelsRootDir: File, private val client: OkHttpClient = O
         synchronized(references) {
             val matches = inventory().filter { it.entry.id == packId }
             if (matches.isEmpty() || matches.any { it.file in references }) return false
-            matches.all {
+            val ok = matches.all {
                 installed.remove(it.dir)
                 deletePackTree(it.dir)
             }
+            if (ok) {
+                publication++
+                ModelHealthTracker.clearQuarantine(packId)
+            }
+            ok
         }
     }
 
     fun acquire(script: OcrScript): ModelLease? = synchronized(references) {
-        val item = find(script) ?: return null
-        val file = item.file
-        val latest = installed.values.maxOfOrNull { it.file.lastModified() } ?: 0L
-        file.setLastModified(maxOf(System.currentTimeMillis(), latest + 1))
-        references[file] = (references[file] ?: 0) + 1
-        ModelLease(item.entry, file) {
-            synchronized(references) {
-                val remaining = references.getValue(file) - 1
-                if (remaining == 0) references.remove(file) else references[file] = remaining
+        when (val selected = findBestForScript(script)) {
+            null -> null
+            is SelectedPack.External -> {
+                val item = selected.item
+                val file = item.file
+                val latest = installed.values.maxOfOrNull { it.file.lastModified() } ?: 0L
+                file.setLastModified(maxOf(System.currentTimeMillis(), latest + 1))
+                references[file] = (references[file] ?: 0) + 1
+                ModelLease(item.entry, file, item.entry.source, null) {
+                    synchronized(references) {
+                        val remaining = references.getValue(file) - 1
+                        if (remaining == 0) references.remove(file) else references[file] = remaining
+                    }
+                }
+            }
+            is SelectedPack.Bundled -> {
+                val spec = selected.spec
+                val entry = spec.toModelPackEntry()
+                val file = File(File(root, "bundled"), "${spec.id}-${spec.version}")
+                references[file] = (references[file] ?: 0) + 1
+                ModelLease(entry, file, ModelSource.BUNDLED, spec) {
+                    synchronized(references) {
+                        val remaining = (references[file] ?: 1) - 1
+                        if (remaining <= 0) references.remove(file) else references[file] = remaining
+                    }
+                }
             }
         }
+    }
+
+    fun acquireUnpackedBundle(lease: ModelLease): UnpackedModelBundle {
+        if (lease.source == ModelSource.BUNDLED) {
+            val repo = checkNotNull(bundledRepo) { "Bundled model repository unavailable for ${lease.entry.id}" }
+            val spec = lease.bundledSpec
+                ?: repo.listBundledPacks().firstOrNull { it.id == lease.entry.id && it.version == lease.entry.version }
+                ?: error("Bundled pack spec not found: ${lease.entry.id} v${lease.entry.version}")
+            return repo.ensureExtracted(spec)
+        }
+        return ModelPackBundleExtractor.extract(lease.file)
+    }
+
+    fun detectorFingerprintFor(script: OcrScript): String? = synchronized(references) {
+        when (val selected = findBestForScript(script)) {
+            null -> null
+            is SelectedPack.Bundled -> selected.spec.detectorSha256.lowercase()
+            is SelectedPack.External -> "ext:${selected.item.entry.sha256.lowercase()}"
+        }
+    }
+
+    fun restoreBundledForScript(script: OcrScript): Boolean {
+        val repo = bundledRepo ?: return false
+        val bundledSpec = repo.listBundledPacks()
+            .asSequence()
+            .filter { script in it.scripts }
+            .filter { ModelVersionPolicy.isCompatible(it.minEngineVersion, it.modelFormat) }
+            .maxWithOrNull(Comparator { a, b -> ModelVersionPolicy.compareSemVer(a.version, b.version) })
+            ?: return false
+        return synchronized(installLock) {
+            synchronized(references) {
+                val matches = inventory().filter { script in it.entry.scripts }
+                if (matches.any { it.file in references }) return false
+                var removedAny = false
+                for (match in matches) {
+                    if (!deletePackTree(match.dir)) return false
+                    installed.remove(match.dir)
+                    ModelHealthTracker.clearQuarantine(match.entry.id)
+                    removedAny = true
+                }
+                if (removedAny) publication++
+                ModelHealthTracker.clearQuarantine(bundledSpec.id)
+                true
+            }
+        }
+    }
+
+    fun storageStats(): ModelStorageStats =
+        bundledRepo?.computeStorageStats() ?: computeModelStorageStats(root)
+
+    fun clearTempCache(): Long = synchronized(installLock) {
+        bundledRepo?.clearTempCache() ?: clearModelTempCache(root)
+    }
+
+    fun clearBundledExtractedCopies(): Long {
+        val repo = bundledRepo ?: return 0L
+        val bundledDir = File(root, "bundled").canonicalFile
+        val hasActiveBundledLease = synchronized(references) {
+            references.keys.any { ref ->
+                val path = ref.canonicalFile.path
+                path == bundledDir.path || path.startsWith(bundledDir.path + File.separator)
+            }
+        }
+        if (hasActiveBundledLease) return 0L
+        return repo.clearExtractedCopies()
     }
 
     fun trimToSize(maxBytes: Long = DEFAULT_MAX_CACHE_BYTES) = synchronized(references) {
@@ -186,6 +358,9 @@ class ModelPackManager(modelsRootDir: File, private val client: OkHttpClient = O
         try {
             Result.success(synchronized(installLock) {
                 entry.validate()
+                require(ModelVersionPolicy.isCompatible(entry.minEngineVersion, entry.modelFormat)) {
+                    "Incompatible model format=${entry.modelFormat} minEngineVersion=${entry.minEngineVersion}"
+                }
                 require(entry.sha256.equals(expectedSha256, ignoreCase = true))
                 install(entry)
             })
@@ -199,6 +374,9 @@ class ModelPackManager(modelsRootDir: File, private val client: OkHttpClient = O
         try {
             Result.success(synchronized(installLock) {
                 entry.validate()
+                require(ModelVersionPolicy.isCompatible(entry.minEngineVersion, entry.modelFormat)) {
+                    "Incompatible model format=${entry.modelFormat} minEngineVersion=${entry.minEngineVersion}"
+                }
                 require(sourceFile.isFile && sourceFile.length() == entry.sizeBytes) { "Invalid model size" }
                 require(verifyFileSha256(sourceFile, entry.sha256)) { "Model SHA-256 mismatch" }
                 install(entry, sourceFile)
