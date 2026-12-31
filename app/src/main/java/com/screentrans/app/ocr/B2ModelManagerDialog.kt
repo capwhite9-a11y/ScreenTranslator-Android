@@ -38,6 +38,7 @@ import com.screentrans.app.ocr.model.ModelPackManager.SelectedPack
 import com.screentrans.app.ocr.model.ModelSource
 import com.screentrans.app.ocr.model.ModelVersionPolicy
 import com.screentrans.app.ocr.model.classifyDownloadError
+import com.screentrans.app.ocr.online.OnlineOcrPreferences
 import com.screentrans.app.service.TranslatorForegroundService
 import java.io.File
 import java.io.IOException
@@ -79,6 +80,7 @@ object B2ModelManagerDialog {
         scope: LifecycleCoroutineScope,
         currentScript: OcrScript,
         onRequestLocalZipImport: () -> Unit,
+        onConfigureOnlineOcr: () -> Unit,
         onStateChanged: () -> Unit
     ) {
         val packs = ModelPackManager(context.applicationContext, httpClient)
@@ -204,7 +206,8 @@ object B2ModelManagerDialog {
         container.addView(toggleCard)
 
         // (c) 当前识别引擎
-        container.addView(createSectionHeader("当前识别引擎"))
+        val onlineOcr = OnlineOcrPreferences.load(context)
+        container.addView(createSectionHeader(if (onlineOcr.enabled) "本机识别引擎" else "当前识别引擎"))
         val (engineCard, engineBody) = createCard(topMarginDp = 8)
         val engineTitleView = TextView(context).apply {
             text = "漫画 OCR B2"
@@ -243,6 +246,25 @@ object B2ModelManagerDialog {
         engineBody.addView(engineRouteView)
         engineBody.addView(engineSummaryView)
         container.addView(engineCard)
+
+        val (onlineCard, onlineBody) = createCard(topMarginDp = 10)
+        onlineBody.addView(createSectionHeader("在线 OCR API（自选增强）", topMarginDp = 0))
+        onlineBody.addView(TextView(context).apply {
+            text = onlineOcr.displaySummary()
+            textSize = 13.5f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(if (onlineOcr.enabled) colorPrimary else colorOnSurfaceVariant)
+            setPadding(0, dp(4), 0, dp(4))
+        })
+        onlineBody.addView(TextView(context).apply {
+            text = "默认关闭，按需接入视觉大模型或云端 OCR；失败可自动回退本机离线 OCR。"
+            textSize = 12.5f
+            setTextColor(colorOnSurfaceVariant)
+            setLineSpacing(dp(2).toFloat(), 1f)
+        })
+        val configureOnlineBtn = createOutlinedButton("配置在线 OCR API")
+        onlineBody.addView(configureOnlineBtn)
+        container.addView(onlineCard)
 
         // (d) 离线模型
         container.addView(createSectionHeader("离线模型"))
@@ -454,6 +476,7 @@ object B2ModelManagerDialog {
         fun setActionsEnabled(enabled: Boolean) {
             busy = !enabled
             enableSwitch.isEnabled = enabled
+            configureOnlineBtn.isEnabled = enabled
             jpCard.actionButton.isEnabled = enabled
             koCard.actionButton.isEnabled = enabled
             clearTempBtn.isEnabled = enabled
@@ -752,7 +775,7 @@ object B2ModelManagerDialog {
         }
 
         val dialog = MaterialAlertDialogBuilder(context)
-            .setTitle("漫画离线 OCR")
+            .setTitle("OCR 引擎管理")
             .setView(scroll)
             .setPositiveButton("完成") { _, _ ->
                 val raw = urlInput.text?.toString().orEmpty()
@@ -766,6 +789,11 @@ object B2ModelManagerDialog {
             .create()
 
         dialog.setOnDismissListener { dialogShowing = false }
+
+        configureOnlineBtn.setOnClickListener {
+            dialog.dismiss()
+            onConfigureOnlineOcr()
+        }
 
         enableSwitch.setOnCheckedChangeListener { _, checked ->
             B2OcrPreferences.setEnabled(context, checked)

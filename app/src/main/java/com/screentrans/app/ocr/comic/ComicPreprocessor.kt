@@ -196,3 +196,21 @@ fun nmsFlat(
     }
     return kept.copyOf(size)
 }
+
+/** Stretch a weak, non-flat luminance range on a borrowed retry crop before bucket padding.
+ * Do not amplify paper noise, flatten colour or allocate a second image/tensor. */
+internal fun enhanceWeakLine(input: FloatArray) {
+    val plane = input.size / 3
+    var low = 1f
+    var high = -1f
+    for (i in 0 until plane) {
+        val luma = (input[i] + 2 * input[i + plane] + input[i + 2 * plane]) * 0.25f
+        low = minOf(low, luma)
+        high = maxOf(high, luma)
+    }
+    val range = high - low
+    if (range !in 0.08f..1.15f) return
+    val gain = minOf(1.55f, 1.4f / range)
+    val center = (high + low) * 0.5f
+    for (i in input.indices) input[i] = ((input[i] - center) * gain + center).coerceIn(-1f, 1f)
+}

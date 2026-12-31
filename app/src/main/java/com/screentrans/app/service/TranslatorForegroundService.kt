@@ -10,12 +10,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.Paint
 import android.graphics.Point
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.Choreographer
 import android.view.Display
@@ -53,6 +55,7 @@ import com.screentrans.app.ocr.B2DiagnosticsFormatter
 import com.screentrans.app.ocr.B2FallbackReason
 import com.screentrans.app.ocr.B2OcrPreferences
 import com.screentrans.app.ocr.FrameChangeDetector
+import com.screentrans.app.ocr.FrameDiffEngine
 import com.screentrans.app.ocr.GrayscaleSample
 import com.screentrans.app.ocr.MlKitBackendAdapter
 import com.screentrans.app.ocr.OcrBackendSelector
@@ -70,6 +73,11 @@ import com.screentrans.app.ocr.comic.ComicOcrEngine
 import com.screentrans.app.ocr.comic.ComicRuntimeFactory
 import com.screentrans.app.ocr.comic.OrtRuntimeProbe
 import com.screentrans.app.ocr.model.ModelPackManager
+import com.screentrans.app.ocr.online.EncodedOcrCrop
+import com.screentrans.app.ocr.online.OnlineOcrConfig
+import com.screentrans.app.ocr.online.OnlineOcrCoordinator
+import com.screentrans.app.ocr.online.OnlineOcrPreferences
+import com.screentrans.app.ocr.online.computeSafeReadingCropBounds
 import com.screentrans.app.overlay.FloatingBallView
 import com.screentrans.app.overlay.FullTextReaderActivity
 import com.screentrans.app.overlay.FullTextReaderBridge
@@ -86,6 +94,7 @@ import com.screentrans.app.translator.TranslationException
 import com.screentrans.app.translator.TranslationMemoryCache
 import com.screentrans.app.translator.TranslatorRegistry
 import com.screentrans.app.translator.VisionContextEncoder
+import java.io.ByteArrayOutputStream
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -149,7 +158,9 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val detector = FrameChangeDetector()
     private val diagnostics = PipelineDiagnostics()
-    private val coordinator = AutoTranslateCoordinator(this, diagnostics = diagnostics)
+    private val frameDiff = FrameDiffEngine()
+    private val returnGuard = FullTextReturnGuard()
+    private val coordinator = AutoTranslateCoordinator(this, diffEngine = frameDiff, diagnostics = diagnostics)
     private class OcrStack(
         val selector: OcrBackendSelector,
         val b3Driver: ProductionB3ModelDriver,
@@ -187,6 +198,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     private val ocr: OcrBackendSelector get() = ocrLazy.value.selector
     private val b3Driver: ProductionB3ModelDriver get() = ocrLazy.value.b3Driver
     private val b3Router: B3AutoOcrRouter get() = ocrLazy.value.b3Router
+    private val onlineOcrCoordinator = OnlineOcrCoordinator()
     @Volatile
     private var lastOcrFrameStats: OcrFrameStats? = null
     @Volatile
@@ -445,6 +457,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         }
         // The API settings live on a separate screen and can change without changing the session fields.
         if (translationSettingsChanged || (refreshUnchangedConfig && previous == next)) {
+            returnGuard.disarm("config_changed")
             coordinator.onConfigChanged(clearOverlay = translationSettingsChanged)
             scheduler.cancelFrame()
             syncFastSampling()
@@ -576,6 +589,8 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         ).intersect(frameBounds)
         val contentBounds = map(geometry.safeScreenBounds) ?: frameBounds
         val excluded = geometry.excludedOverlayBoxes.mapNotNull(::map)
+        // onFastProbeSample invalidates the version and hides the overlay synchronously.
+        if (shouldIgnoreReturnProbe(fast.sample, contentBounds, excluded)) return
         val changed = coordinator.onFastProbeSample(
             fast.sample, contentBounds, excluded, fast.frameId, fast.capturedNanos,
             scheduleFollowUp = !manualClearOnly
@@ -583,7 +598,30 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         if (changed) scheduler.onPageChanged()
     }
 
+    private fun shouldIgnoreReturnProbe(
+        sample: GrayscaleSample,
+        bounds: PixelBox,
+        excluded: List<PixelBox>
+    ): Boolean {
+        if (!returnGuard.active) return false
+        val content = coordinator.currentContentVersion()
+        val geometry = coordinator.currentGeometryVersion()
+        if (!returnGuard.shouldIgnoreProbe(
+                SystemClock.elapsedRealtime(), content, geometry, frameDiff, sample, bounds, excluded
+            )
+        ) return false
+        diagnostics.record(
+            kind = AutoTranslateCoordinator.EVT_PROBE_SKIP,
+            generation = content,
+            geometryVersion = geometry,
+            reason = "reader_return_transient_chrome",
+            overlayVisible = isOverlayShowing()
+        )
+        return true
+    }
+
     private fun invalidateGeometry(reason: String, rotation: Int) {
+        returnGuard.disarm(reason)
         detachRegionSelector()
         lastDisplayRotation = rotation
         acceptFastSamplesAfterNanos = System.nanoTime()
@@ -638,14 +676,24 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         ): Boolean {
             val unchanged = coordinator.isTaskValid(expectedContentVersion, expectedGeometryVersion) &&
                 lastRenderFrame != null
-            if (unchanged) {
-                overlay.setVisibleForCapture(true)
+            if (unchanged) overlay.setVisibleForCapture(true)
+            val restored = unchanged && overlay.isShowingOverlay()
+            if (restored) {
+                returnGuard.armOnOverlayRestored(
+                    nowMs = SystemClock.elapsedRealtime(),
+                    contentVersion = expectedContentVersion,
+                    geometryVersion = expectedGeometryVersion,
+                    graceMs = FullTextReturnGuard.DEFAULT_RETURN_GRACE_MS,
+                    activitySettleMs = FullTextReturnGuard.DEFAULT_ACTIVITY_SETTLE_MS
+                )
             } else {
+                returnGuard.disarm("restore_failed")
+                lastRenderFrame = null
                 overlay.clearBlocks()
             }
             acceptFastSamplesAfterNanos = System.nanoTime()
             syncFastSampling()
-            return unchanged
+            return restored
         }
 
         override fun onDismissOverlay(sessionId: Long, expectedContentVersion: Long) {
@@ -653,12 +701,14 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         }
 
         override fun onStaleReaderClosed(sessionId: Long) {
+            returnGuard.disarm("stale_reader")
             lastRenderFrame = null
             overlay.clearBlocks()
             syncFastSampling(forceReset = true)
         }
 
         override fun onReaderLeftApp(sessionId: Long, reason: String) {
+            returnGuard.disarm("left_app")
             coordinator.onLeftTargetApp(reason)
             scheduler.cancelFrame()
             syncFastSampling()
@@ -666,6 +716,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     private fun openFullTextReaderActivity(snapshot: FullTextReaderSnapshot) {
+        returnGuard.disarm("reader_open")
         if (!coordinator.isTaskValid(snapshot.contentVersion, snapshot.geometryVersion)) {
             overlay.clearBlocks()
             return
@@ -691,6 +742,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
 
     private fun requestManualFrame() {
         if (regionSelector != null) return
+        returnGuard.disarm("manual_translate")
         pendingSnipeCropInScreen = null
         scheduler.requestManual()
     }
@@ -704,6 +756,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
 
     private fun beginRegionSelection() {
         if (!_isRunning.value || FullTextReaderBridge.isReaderOpen) return
+        returnGuard.disarm("region_selection")
         detachRegionSelector()
         val selector = RegionSelectionOverlayView(
             displayContext,
@@ -729,6 +782,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     private fun dismissOverlay() {
+        returnGuard.disarm("user_dismissed")
         // Invalidate the generation before cancellation can run the capture cleanup.
         FullTextReaderBridge.markStale("user_dismissed", shouldCloseActivity = true)
         coordinator.onUserDismiss()
@@ -888,10 +942,24 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     override suspend fun captureProbeFrame(): CapturedFrame? {
         if (FullTextReaderBridge.isReaderOpen || !isDisplayInteractiveAndUnlocked()) return null
         refreshProbeGeometry()
-        return capture.captureFrameWithMeta(
+        val frame = capture.captureFrameWithMeta(
             waitForFreshFrame = false,
             safeScreenBounds = requireNotNull(cachedProbeGeometry).safeScreenBounds
-        )?.also { lastCapturedMeta = it.meta }
+        ) ?: return null
+        lastCapturedMeta = frame.meta
+        // A Smart Idle tick can race the fast listener. Filter the same evidence before
+        // onAutoTick can begin a change, without suspending monitoring or starting a delay.
+        if (!returnGuard.active) return frame
+        var handedOff = false
+        try {
+            if (shouldIgnoreReturnProbe(extractSample(frame), getContentBounds(frame), getExcludedOverlayBoxes())) {
+                return null
+            }
+            handedOff = true
+            return frame
+        } finally {
+            if (!handedOff) recycleFrame(frame)
+        }
     }
 
     override suspend fun captureCleanFrame(): CapturedFrame? {
@@ -929,6 +997,40 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         }
     }
 
+    private fun encodeReadingAreaForOnlineOcr(
+        bitmap: Bitmap,
+        meta: FrameCaptureMetadata,
+        config: OnlineOcrConfig
+    ): EncodedOcrCrop? {
+        if (bitmap.isRecycled) return null
+        val bounds = computeSafeReadingCropBounds(bitmap.width, bitmap.height, meta) ?: return null
+        val plan = VisionContextEncoder.computeCropAndScale(
+            bitmap.width, bitmap.height, bounds, config.maxImageLongEdge
+        )
+        if (plan.targetWidth < 8 || plan.targetHeight < 8) return null
+
+        var cropped = bitmap
+        var scaled = bitmap
+        return try {
+            if (bounds.width != bitmap.width || bounds.height != bitmap.height) {
+                cropped = Bitmap.createBitmap(bitmap, bounds.left, bounds.top, bounds.width, bounds.height)
+            }
+            scaled = if (cropped.width == plan.targetWidth && cropped.height == plan.targetHeight) {
+                cropped
+            } else {
+                Bitmap.createScaledBitmap(cropped, plan.targetWidth, plan.targetHeight, true)
+            }
+            val out = ByteArrayOutputStream()
+            if (!scaled.compress(Bitmap.CompressFormat.JPEG, config.jpegQuality.coerceIn(1, 100), out)) return null
+            EncodedOcrCrop(out.toByteArray(), scaled.width, scaled.height, bounds)
+        } catch (_: OutOfMemoryError) {
+            null
+        } finally {
+            if (scaled !== bitmap && scaled !== cropped) scaled.recycle()
+            if (cropped !== bitmap) cropped.recycle()
+        }
+    }
+
     override suspend fun runOcrAndTranslate(
         frame: CapturedFrame,
         taskId: Long,
@@ -955,7 +1057,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         val isStillValid: () -> Boolean = { coordinator.isTaskValid(generation, startGeometryVersion) }
         if (!isStillValid()) return null
         val routeResult = try {
-            withContext(Dispatchers.Default) {
+            suspend fun recognizeOffline() = withContext(Dispatchers.Default) {
                 routeFrameSafely(
                     router = b3Router,
                     driver = b3Driver,
@@ -970,6 +1072,20 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
                     ),
                     isStillValid = isStillValid
                 )
+            }
+            withContext(Dispatchers.Default) {
+                val onlineOcrConfig = OnlineOcrPreferences.load(applicationContext)
+                suspend fun recognize() = onlineOcrCoordinator.recognizeWithFallback(
+                    config = onlineOcrConfig,
+                    encodeReadingCrop = { encodeReadingAreaForOnlineOcr(frame.bitmap, ocrMeta, onlineOcrConfig) },
+                    meta = ocrMeta,
+                    choice = config.sourceChoice,
+                    targetLang = config.targetLang,
+                    smartSkipTargetEnabled = config.smartSkipTargetLang,
+                    isStillValid = isStillValid,
+                    offlineFallback = ::recognizeOffline
+                )
+                if (onlineOcrConfig.isUsable()) withContext(Dispatchers.IO) { recognize() } else recognize()
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -1219,6 +1335,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     override fun hideOverlay() {
+        returnGuard.disarm("overlay_hidden")
         val wasVisible = overlay.isShowingOverlay()
         restoreOverlayAfterCapture = false
         lastRenderFrame = null

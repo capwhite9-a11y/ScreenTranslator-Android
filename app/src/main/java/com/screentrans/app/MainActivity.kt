@@ -36,6 +36,7 @@ import com.screentrans.app.ocr.b3.LanguagePreferenceMigration
 import com.screentrans.app.ocr.b3.SourceScriptChoice
 import com.screentrans.app.ocr.comic.ComicRuntimeFactory
 import com.screentrans.app.ocr.model.ModelPackManager
+import com.screentrans.app.ocr.online.OnlineOcrPreferences
 import com.screentrans.app.service.TranslatorForegroundService
 import com.screentrans.app.translator.MlKitOfflineTranslator
 import com.screentrans.app.translator.TranslatorRegistry
@@ -91,6 +92,15 @@ class MainActivity : AppCompatActivity() {
     ) {
         renderEngineStatus()
         if (running) {
+            sendCommand(TranslatorForegroundService.ACTION_UPDATE_CONFIG, R.string.update_failed)
+        }
+    }
+
+    private val ocrApiConfigLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        // onResume 会刷新引擎状态；仅保存或清空配置时通知正在运行的服务。
+        if (result.resultCode == RESULT_OK && running) {
             sendCommand(TranslatorForegroundService.ACTION_UPDATE_CONFIG, R.string.update_failed)
         }
     }
@@ -221,6 +231,9 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this, "无法打开系统文件选择器", Toast.LENGTH_SHORT).show()
                 }
             },
+            onConfigureOnlineOcr = {
+                ocrApiConfigLauncher.launch(Intent(this, OcrApiConfigActivity::class.java))
+            },
             onStateChanged = { renderB2Status() }
         )
     }
@@ -267,6 +280,11 @@ class MainActivity : AppCompatActivity() {
         } else {
             b2StatusText.text = B2DiagnosticsFormatter.formatStatusBadge(overview)
             b2SummaryText.text = B2DiagnosticsFormatter.formatStatusSummary(overview)
+        }
+        val onlineOcr = OnlineOcrPreferences.load(this@MainActivity)
+        if (onlineOcr.enabled) {
+            b2SummaryText.text = "本机离线 OCR · ${b2StatusText.text}\n${b2SummaryText.text}"
+            b2StatusText.text = onlineOcr.displaySummary()
         }
     }
 

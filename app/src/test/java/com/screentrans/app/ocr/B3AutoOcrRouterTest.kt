@@ -23,6 +23,7 @@ import com.screentrans.app.ocr.b3.SourceScriptChoice
 import com.screentrans.app.ocr.b3.looksSuspiciousForFamily
 import com.screentrans.app.ocr.b3.looksSuspiciousForLine
 import com.screentrans.app.ocr.b3.scoreCandidateText
+import com.screentrans.app.ocr.comic.ReaderViewport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
@@ -307,6 +308,130 @@ class B3AutoOcrRouterTest {
         assertEquals(2, driver.recognizeCallCount(OcrModelFamily.JP_ZH_EN))
         assertEquals(0, driver.recognizeCallCount(OcrModelFamily.KO_EN))
         assertEquals(3, router.sessionMemory.snapshot().consecutiveValidPages)
+    }
+
+    @Test fun toolbarVotesCannotPinJapaneseWhenSwitchingToKorean() = runBlocking {
+        val driver = FakeB3ModelDriver()
+        val router = B3AutoOcrRouter(driver)
+        val jp = OcrModelFamily.JP_ZH_EN
+        val ko = OcrModelFamily.KO_EN
+        driver.scriptedLines = makeHorizontalLines(listOf("こんにちは" to "", "行こう！" to ""))
+        router.routeFrame(whiteCanvas(), frameMeta(1), SourceScriptChoice.AUTO, LangCode.ZH_CN)
+        assertEquals(jp, router.sessionMemory.snapshot().primaryFamily)
+        val img = whiteCanvas()
+        for (y in 0 until 72) for (x in 0 until 640) {
+            img.setPixel(x, y, if (y in 20..50 && x % 120 in 15..45) -1 else 0xff151515.toInt())
+        }
+        fun line(x: Int, y: Int, a: String, b: String) =
+            ScriptedLine(DetectorLineHint(PixelBox(x, y, x + 90, y + 26)), a, b)
+        val controls = listOf(line(20, 20, "保存", ""), line(180, 20, "返回", ""), line(390, 20, "新增", ""))
+        driver.resetCounters()
+        driver.scriptedLines = controls + listOf(line(110, 250, "", "여기요"), line(280, 410, "口一", "안녕하세요"))
+        val page = router.routeFrame(img, frameMeta(2), SourceScriptChoice.AUTO, LangCode.ZH_CN)
+        assertTrue(page.summary.switchedThisPage)
+        assertEquals(ko, page.summary.primaryFamily)
+        assertEquals(ko, router.sessionMemory.snapshot().primaryFamily)
+        assertEquals(2, page.summary.sampledLineCount)
+        assertEquals(2, driver.linesRecognizedBy(ko).distinct().size)
+        assertTrue(driver.recognizeCalls.flatMap { it.second }.all { it.top >= 72 })
+
+        driver.resetCounters()
+        driver.scriptedLines = controls + listOf(line(80, 240, "大丈夫だよ", "ㄱ"), line(120, 380, "元気です", ""))
+        assertEquals(jp, router.routeFrame(img, frameMeta(3), SourceScriptChoice.AUTO, LangCode.ZH_CN).summary.primaryFamily)
+        driver.resetCounters()
+        router.routeFrame(img, frameMeta(4), SourceScriptChoice.AUTO, LangCode.ZH_CN)
+        assertEquals(0, driver.recognizeCallCount(ko))
+    }
+
+    @Test fun clearKoreanProbesDiscountTinySymbolsAndDigitNoiseButKeepJapaneseAndChineseBodyText() = runBlocking {
+        suspend fun route(first: String, second: String, shortProbe: Boolean = false): OcrModelFamily? {
+            val driver = FakeB3ModelDriver()
+            val router = B3AutoOcrRouter(driver)
+            router.sessionMemory.recordValidPage(OcrModelFamily.JP_ZH_EN, DetectedRegionLanguage.JA, 0.95f)
+            driver.scriptedLines = listOf(
+                ScriptedLine(DetectorLineHint(PixelBox(70, 160, 350, 220)), "?", "기다려요"),
+                ScriptedLine(DetectorLineHint(PixelBox(70, 240, 350, 300)), "", if (shortProbe) "네!" else "어디야"),
+                ScriptedLine(DetectorLineHint(PixelBox(70, 400, 350, 460)), first, ""),
+                ScriptedLine(DetectorLineHint(PixelBox(70, 480, 350, 540)), second, ""),
+                ScriptedLine(DetectorLineHint(PixelBox(510, 180, 530, 194)), "文字", ""),
+                ScriptedLine(DetectorLineHint(PixelBox(510, 280, 530, 294)), "時計", ""),
+                ScriptedLine(DetectorLineHint(PixelBox(510, 380, 530, 394)), "", ""),
+                ScriptedLine(DetectorLineHint(PixelBox(510, 480, 530, 494)), "", "")
+            )
+            val result = router.routeFrame(whiteCanvas(), frameMeta(2), SourceScriptChoice.AUTO, LangCode.ZH_CN)
+            assertEquals(2, result.summary.sampledLineCount)
+            return result.summary.primaryFamily
+        }
+        assertEquals(OcrModelFamily.KO_EN, route("3門山6", "山4雨"))
+        assertEquals(OcrModelFamily.JP_ZH_EN, route("3門山6", "山4雨", shortProbe = true))
+        assertEquals(OcrModelFamily.JP_ZH_EN, route("まだかな？", "もうすぐだよ"))
+        assertEquals(OcrModelFamily.JP_ZH_EN, route("你好", "明天再见"))
+    }
+
+    @Test fun readerInsetsScaleButDoNotClipImmersivePagesOrExplicitSelections() {
+        val image = whiteCanvas(400, 600)
+        val meta = frameMeta(1, 400, 600).copy(screenWidth = 800, screenHeight = 1200,
+            safeScreenBounds = PixelBox(0, 40, 800, 1140))
+        assertEquals(meta.contentBoundsInFrame, ReaderViewport.autoBounds(image, meta))
+        for (y in 0 until 600) for (x in 0 until 400) {
+            if (y < 20 || y >= 570) image.setPixel(x, y, 0xff282828.toInt())
+        }
+        assertEquals(PixelBox(0, 20, 400, 570), ReaderViewport.autoBounds(image, meta))
+        val roi = PixelBox(80, 0, 260, 180)
+        assertEquals(roi, ReaderViewport.autoBounds(image, meta.copy(contentBoundsInFrame = roi)))
+        assertEquals(meta.contentBoundsInFrame, ReaderViewport.autoBounds(image, frameMeta(2, 400, 600)))
+    }
+
+    @Test fun toolbarSpanningDarkGuttersAndBrightPageIsRecognizedWithoutTrimmingPanelRules() {
+        val frame = PixelBox(0, 0, 600, 500)
+        val image = ArgbImage(600, 500, IntArray(600 * 500) { i ->
+            val x = i % 600
+            val y = i / 600
+            when {
+                y in 14..28 && x in 240..315 -> -1
+                y < 45 -> 0xff383838.toInt()
+                x in 130..469 -> -1
+                else -> 0xff161616.toInt()
+            }
+        })
+        assertEquals(frame.copy(top = 45), ReaderViewport.contentBounds(image, frame))
+        for (y in 0 until 45) for (x in 0 until 600) {
+            image.setPixel(x, y, if (y < 15) -1 else 0xff383838.toInt())
+        }
+        assertEquals(frame, ReaderViewport.contentBounds(image, frame))
+    }
+
+    @Test fun coldSampleIncludesJoinedFragmentsWithinOriginalLimit() = runBlocking {
+        val driver = FakeB3ModelDriver()
+        val router = B3AutoOcrRouter(driver)
+        val fragment = ScriptedLine(DetectorLineHint(PixelBox(98, 105, 124, 135)), "?", "사락")
+        driver.scriptedLines = listOf(
+            ScriptedLine(DetectorLineHint(PixelBox(20, 205, 200, 260)), "", "여기는"),
+            fragment
+        )
+        router.routeFrame(letteringPage(true), frameMeta(1, 300, 300), SourceScriptChoice.AUTO,
+            LangCode.ZH_CN, B3RouterConfig(sampleLineCount = 1))
+        assertEquals(listOf(fragment.hint.bounds), driver.recognizeCalls.first { it.first == OcrModelFamily.KO_EN }.second)
+    }
+
+    @Test fun hotProbeIncludesSupplementalKoreanWithoutReplacingExistingEvidence() = runBlocking {
+        val driver = FakeB3ModelDriver()
+        val router = B3AutoOcrRouter(driver)
+        router.sessionMemory.recordValidPage(OcrModelFamily.JP_ZH_EN, DetectedRegionLanguage.JA, 0.95f)
+        val body = ScriptedLine(DetectorLineHint(PixelBox(185, 180, 230, 227)), "", "")
+        driver.scriptedLines = listOf(body)
+        driver.onRecognizeHook = { family, lines ->
+            if (family == OcrModelFamily.KO_EN) {
+                val newLine = lines.single { it.supplementalGlow }
+                driver.scriptedLines = listOf(body, ScriptedLine(newLine, "", "살짝"))
+            }
+        }
+        val result = router.routeFrame(letteringPage(true), frameMeta(2, 300, 300),
+            SourceScriptChoice.AUTO, LangCode.ZH_CN)
+        assertTrue(result.summary.switchedThisPage)
+        assertEquals(OcrModelFamily.KO_EN, result.summary.primaryFamily)
+        assertEquals(2, driver.linesRecognizedBy(OcrModelFamily.KO_EN).size)
+        assertEquals("살짝", result.regions.single().mergedSourceText)
     }
 
     @Test

@@ -15,6 +15,9 @@ import com.screentrans.app.ocr.B2FrameTelemetry
 import com.screentrans.app.ocr.OcrFrameStats
 import com.screentrans.app.ocr.TextBlockMerger
 import com.screentrans.app.ocr.comic.GlowLettering
+import com.screentrans.app.ocr.comic.ReaderViewport
+import com.screentrans.app.ocr.comic.ComicRetryFrame
+import kotlinx.coroutines.withContext
 import com.screentrans.app.ocr.checkOcrFrame
 import kotlin.math.ln
 
@@ -442,26 +445,19 @@ class B3AutoOcrRouter(
             )
         }
 
-        if (b2Families.size == 1) {
-            return routeSingleB2Family(
-                image = image,
-                meta = meta,
-                choice = choice,
-                family = b2Families.single(),
-                targetLang = targetLang,
-                config = config,
-                isStillValid = isStillValid
-            )
+        val bounds = ReaderViewport.autoBounds(image, meta)
+            ?: return emptyB2Result(choice, b2Families.first(), sharedDetectorUsed = false)
+        val autoMeta = if (bounds == meta.contentBoundsInFrame) meta else meta.copy(contentBoundsInFrame = bounds)
+        // Samples, probes and remaining lines share a single retry cap, even when
+        // a page switch dispatches another model. Never carry the budget across frames.
+        val retries = ComicRetryFrame(bounds)
+        return withContext(retries) {
+            if (b2Families.size == 1) {
+                routeSingleB2Family(image, autoMeta, choice, b2Families.single(), targetLang, config, isStillValid)
+            } else {
+                routeDualB2Auto(image, autoMeta, choice, targetLang, config, isStillValid, retries)
+            }
         }
-
-        return routeDualB2Auto(
-            image = image,
-            meta = meta,
-            choice = choice,
-            targetLang = targetLang,
-            config = config,
-            isStillValid = isStillValid
-        )
     }
 
     private suspend fun routeManualFrame(
@@ -682,7 +678,8 @@ class B3AutoOcrRouter(
         choice: SourceScriptChoice,
         targetLang: LangCode,
         config: B3RouterConfig,
-        isStillValid: () -> Boolean
+        isStillValid: () -> Boolean,
+        retries: ComicRetryFrame
     ): B3RouteResult {
         val prior = sessionMemory.snapshot()
         val hotPrimary = prior.primaryFamily?.takeIf {
@@ -716,6 +713,7 @@ class B3AutoOcrRouter(
             return emptyB2Result(choice, initialDetectFamily, sharedDetectorUsed, detection, totalDetectorMs)
         }
 
+        retries.neighbors = lines.map { it.bounds }
         val telemetryAcc = RecognitionTelemetryAccumulator()
         var primaryFamily: OcrModelFamily
         var sampledLineCount = 0
@@ -726,7 +724,16 @@ class B3AutoOcrRouter(
 
         if (hotPrimary == null) {
             // 冷启动：双模型抽样少量清晰且多样的文本行，绝不重复识别已抽样行
-            val sampleIndices = selectDiverseSampleIndices(lines, config.sampleLineCount)
+            // Original indices remain stable. A supplemental Korean crop is appended
+            // and scored against an empty JP result, never against a different line.
+            val koreanLines = if (canShareDetector && !config.lowMemoryMode && detection.thermalLabel == "NORMAL") {
+                GlowLettering.refine(image, bounds, lines, isStillValid)
+            } else lines
+            // Prepared joined fragments require a retry to become readable. Include
+            // them in the same fixed-size sample before weaker fragments spend the cap.
+            val diverse = selectDiverseSampleIndices(lines, config.sampleLineCount)
+            val joined = lines.indices.filter { koreanLines[it].joinedFragments }
+            val sampleIndices = if (joined.isEmpty()) diverse else (joined + diverse).distinct().take(diverse.size).sorted()
             sampledLineCount = sampleIndices.size
             val sampledLines = sampleIndices.map { lines[it] }
 
@@ -735,11 +742,7 @@ class B3AutoOcrRouter(
             check(outJp.texts.size == sampledLines.size) { "B3 JP_ZH_EN sample length mismatch" }
             telemetryAcc.add(outJp)
 
-            // Original indices remain stable. A supplemental Korean crop is appended
-            // and scored against an empty JP result, never against a different line.
-            val koreanLines = if (canShareDetector && !config.lowMemoryMode && detection.thermalLabel == "NORMAL") {
-                GlowLettering.refine(image, bounds, lines, isStillValid)
-            } else lines
+            if (koreanLines.size != lines.size) retries.neighbors = koreanLines.map { it.bounds }
             val extraIndices = (lines.size until koreanLines.size).toList()
             val koIndices = sampleIndices + extraIndices
             val koSample = koIndices.map { koreanLines[it] }
@@ -762,6 +765,7 @@ class B3AutoOcrRouter(
                 if (redetectedLines.isNotEmpty()) {
                     detection = redetect
                     lines = redetectedLines
+                    retries.neighbors = lines.map { it.bounds }
                     val fullOut = driver.recognizeLines(image, lines, primaryFamily, isStillValid)
                     checkOcrFrame(isStillValid)
                     check(fullOut.texts.size == lines.size) { "B3 full recognition length mismatch" }
@@ -871,11 +875,20 @@ class B3AutoOcrRouter(
                 nativeHits == 0
 
             if (needsSanityProbe) {
-                val probeIndices = selectProbeLineIndices(lines, finalTexts, primaryFamily, SANITY_PROBE_LINE_LIMIT)
                 val probeLines = if (canShareDetector && secondaryFamily == OcrModelFamily.KO_EN &&
                     !config.lowMemoryMode && detection.thermalLabel == "NORMAL") {
                     GlowLettering.refine(image, bounds, lines, isStillValid)
                 } else lines
+                // A Korean probe may discover an additional, isolated line. Keep
+                // the two-line ceiling and compare that line with an empty peer,
+                // never with an unrelated JP line. Reuse it on a successful switch.
+                if (probeLines.size != lines.size) retries.neighbors = probeLines.map { it.bounds }
+                val extraIndex = lines.size.takeIf { probeLines.size > lines.size && nativeHits == 0 }
+                val probeIndices = if (extraIndex == null) {
+                    selectProbeLineIndices(lines, finalTexts, primaryFamily, SANITY_PROBE_LINE_LIMIT)
+                } else {
+                    selectProbeLineIndices(lines, finalTexts, primaryFamily, SANITY_PROBE_LINE_LIMIT - 1) + extraIndex
+                }
                 sampledLineCount = probeIndices.size
                 val probeOut = driver.recognizeLines(
                     image,
@@ -888,9 +901,9 @@ class B3AutoOcrRouter(
                 telemetryAcc.add(probeOut)
 
                 val shouldSwitch = shouldSwitchPrimaryAfterProbe(
-                    lines = lines,
+                    lines = probeLines,
                     probeIndices = probeIndices,
-                    primaryTexts = finalTexts,
+                    primaryTexts = if (extraIndex == null) finalTexts else finalTexts + "",
                     secondaryProbeTexts = probeOut.texts,
                     primaryFamily = primaryFamily,
                     secondaryFamily = secondaryFamily
@@ -911,6 +924,7 @@ class B3AutoOcrRouter(
                         if (redetectedLines.isNotEmpty()) {
                             detection = redetect
                             lines = redetectedLines
+                            retries.neighbors = lines.map { it.bounds }
                             val fullOut = driver.recognizeLines(image, lines, primaryFamily, isStillValid)
                             checkOcrFrame(isStillValid)
                             check(fullOut.texts.size == lines.size) { "B3 switched full batch length mismatch" }
@@ -965,7 +979,7 @@ class B3AutoOcrRouter(
                     val maxBudget = config.maxSecondaryReOcrLines.coerceAtLeast(0)
                     val probeSet = probeIndices.toHashSet()
                     probeIndices.forEachIndexed { pos, lineIdx ->
-                        if (secondaryReOcrCount < maxBudget) {
+                        if (lineIdx in finalTexts.indices && secondaryReOcrCount < maxBudget) {
                             val secText = probeOut.texts[pos]
                             if ((looksSuspiciousForLine(finalTexts[lineIdx], primaryFamily, lines[lineIdx].bounds) ||
                                     scoreCandidateText(finalTexts[lineIdx], primaryFamily) < 0.35f) &&
@@ -1240,8 +1254,20 @@ class B3AutoOcrRouter(
         // 若探针之外主模型本身已在整页稳定命中多处母语正文（且胜过探针中的副模型命中），
         // 说明主模型仍是页面主体，应留在本模型并通过混合语种局部采纳吸收少数异语种行，而非整页倒戈。
         val probeSet = probeIndices.toHashSet()
+        // Two independent, legible Hangul lines outweigh tiny symbols and
+        // digit-heavy CJK fragments. Keep the original veto for weaker probes.
+        val clearKorean = secondaryFamily == OcrModelFamily.KO_EN && secNativeHits >= 2 &&
+            secondaryProbeTexts.all {
+                analyzeTextProfile(it).hangulSyllableCount >= 3 && scoreCandidateText(it, secondaryFamily) >= 0.85f
+            }
+        fun area(i: Int) = lines[i].bounds.run { width.toLong() * height }
+        val referenceArea = if (clearKorean) probeIndices.minOf { area(it) } else 0L
         val primaryNativeHitsOutsideProbe = primaryTexts.indices.count { idx ->
-            idx !in probeSet && hasNativeScriptHit(primaryTexts[idx], primaryFamily)
+            if (idx in probeSet || !hasNativeScriptHit(primaryTexts[idx], primaryFamily)) return@count false
+            if (!clearKorean) return@count true
+            val p = analyzeTextProfile(primaryTexts[idx])
+            area(idx) * 8 >= referenceArea && (p.kanaCount > 0 ||
+                (p.cjkCount >= 2 && p.cjkCount > 2 * (p.digitCount + p.latinCount)))
         }
         val primaryNonSuspiciousCount = primaryTexts.indices.count { idx ->
             !looksSuspiciousForLine(primaryTexts[idx], primaryFamily, lines[idx].bounds)
@@ -1330,8 +1356,12 @@ class B3AutoOcrRouter(
         val count = limit.coerceAtLeast(1).coerceAtMost(lines.size)
         if (lines.size <= count) return lines.indices.toList()
 
+        fun area(i: Int) = lines[i].bounds.run { width.toLong() * height }
+        val largest = lines.indices.maxOf { area(it) }
         return lines.indices.sortedWith(
-            compareByDescending<Int> { looksSuspiciousForLine(primaryTexts[it], primaryFamily, lines[it].bounds) }
+            // A tiny blank or icon is weak evidence even if its decode is suspicious.
+            compareByDescending<Int> { area(it) * 8 >= largest }
+                .thenByDescending { looksSuspiciousForLine(primaryTexts[it], primaryFamily, lines[it].bounds) }
                 .thenBy { scoreCandidateText(primaryTexts[it], primaryFamily) }
                 .thenByDescending { lines[it].bounds.width.toLong() * lines[it].bounds.height.toLong() }
                 .thenBy { it }

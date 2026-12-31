@@ -119,6 +119,9 @@ object CtcPostProcessor {
     }
 
     private fun restoreSpaces(glyphs: List<CtcGlyph>): String {
+        // If this line already contains a decoded space, trust the word boundaries
+        // supplied by the recognizer. Blank runs inside words are not extra tokens.
+        if (glyphs.any { it.text.any(Char::isWhitespace) }) return glyphs.joinToString("") { it.text }
         val gaps = glyphs.zipWithNext { a, b -> (b.startStep - a.endStep - 1).toDouble() }
         val median = median(gaps)
         val mad = median(gaps.map { abs(it - median) })
@@ -145,6 +148,56 @@ object CtcPostProcessor {
     private fun median(values: List<Double>): Double {
         val sorted = values.sorted()
         return (sorted[sorted.lastIndex / 2] + sorted[sorted.size / 2]) / 2.0
+    }
+
+    /** Compare alternatives from the same recognizer only. Keep confident anchors
+     * even if the new crop yields a much more confident, but different, short word. */
+    internal fun preferRetry(old: CtcDecodeResult, next: CtcDecodeResult): Boolean {
+        if (next.text.isBlank() || next.glyphs.isEmpty() || next.meanConfidence < 0.55f) return false
+        val a = old.glyphs
+        val b = next.glyphs
+        if (b.size < a.size || b.size > a.size + 2) return false
+        // A small crop change can swap the last syllable of an otherwise
+        // plausible short token. Require weaker evidence for such substitutions.
+        if (a.size == b.size && a.size <= 2 && old.meanConfidence >= 0.70f && old.text != next.text) return false
+        if (b.count { it.text.any(Char::isLetterOrDigit) } < a.count { it.text.any(Char::isLetterOrDigit) }) return false
+        if (b.size >= 3 && b.all { it.text == b.first().text } && a.any { it.text != b.first().text }) return false
+        // At most one missing glyph on either end. Do not permit an inserted or
+        // lost glyph in the middle to move a stable character to another position.
+        if ((0..minOf(1, b.size - a.size)).none { offset ->
+                b.size - a.size - offset <= 1 && a.indices.all { i ->
+                    val g = a[i]
+                    g.confidence < 0.60f || g.top2Margin < 0.35f || g.text == b[i + offset].text
+                }
+            }) return false
+        fun quality(r: CtcDecodeResult): Float {
+            if (r.glyphs.isEmpty()) return 0f
+            val first = r.glyphs.first()
+            val last = r.glyphs.last()
+            return 0.65f * r.meanConfidence + 0.20f * minOf(first.confidence, last.confidence) +
+                0.15f * minOf(first.top2Margin, last.top2Margin)
+        }
+        val added = (b.size - a.size) * 0.03f
+        return next.meanConfidence >= old.meanConfidence - 0.04f && quality(next) + added > quality(old) + 0.03f
+    }
+
+    /** Small, scale-relative retry. Preserve the original 90-degree orientation
+     * and respect the halfway mark in both row and column gaps. */
+    internal fun retryCrop(box: PixelBox, neighbors: List<PixelBox>, frame: PixelBox): PixelBox {
+        val short = minOf(box.width, box.height)
+        val pad = (short * 0.05f + 0.5f).toInt().coerceIn(1, 16)
+        val vertical = box.height > box.width * 1.45f
+        val along = if (vertical || box.width > box.height * 1.45f) 2 * pad else pad
+        val ideal = if (vertical) box.expand(pad, along) else box.expand(along, pad)
+        val safe = computeSafeColumnCrop(box, neighbors, null, frame)
+        var crop = safe.intersect(ideal) ?: return box
+        for (other in neighbors) {
+            if (other.right <= crop.left || other.left >= crop.right) continue
+            if (other.bottom <= box.top) crop = crop.copy(top = maxOf(crop.top, box.top - (box.top - other.bottom) / 2))
+            if (other.top >= box.bottom) crop = crop.copy(bottom = minOf(crop.bottom, box.bottom + (other.top - box.bottom) / 2))
+        }
+        if (vertical != (crop.height > crop.width * 1.45f)) return box
+        return crop
     }
 
     /** An empty box means there is no safe crop retaining the visible column. */

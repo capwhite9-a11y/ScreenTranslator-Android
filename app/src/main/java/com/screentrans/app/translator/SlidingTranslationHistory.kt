@@ -5,19 +5,40 @@ import com.screentrans.app.model.TranslationItem
 import com.screentrans.app.model.TranslatorConfig
 import kotlin.math.ceil
 
+enum class HistoryEvictionMode { SLIDING, CHUNKED_RESET }
+
+/** 自上次 clear 起的统计。重译计作一次写入，单次写入因页数或预算淘汰多页也只计一次重置。 */
+data class HistoryCacheStats(
+    val evictionMode: HistoryEvictionMode,
+    val recordedPages: Int,
+    val prefixResetCount: Int,
+    val consecutiveStableSnapshots: Int,
+    val totalSnapshots: Int,
+    val currentWindowPages: Int,
+    val currentEstimatedTokens: Int
+)
+
 /**
  * 线程安全的跨页滑动翻译历史窗口。
  *
  * - 仅保存同一语言对下的已完结非空翻译结果；语言对切换时自动清空旧历史。
- * - 按 `maxPages` 与估算 Token 预算双向淘汰最旧页面，并按时间正序（旧 → 新）输出快照以最大化 Prompt Cache 命中。
+ * - 默认逐页滑动；分块模式仅在超过 `maxPages` 时回落到低水位，块内按时间正序追加。
+ * - 两种模式都优先保证估算 Token 预算，必要时继续淘汰最旧页面。
  */
-class SlidingTranslationHistory(
+class SlidingTranslationHistory @JvmOverloads constructor(
     private val defaultMaxPages: Int = TranslatorConfig.DEFAULT_HISTORY_MAX_PAGES,
-    private val defaultTokenBudget: Int = TranslatorConfig.DEFAULT_HISTORY_TOKEN_BUDGET
+    private val defaultTokenBudget: Int = TranslatorConfig.DEFAULT_HISTORY_TOKEN_BUDGET,
+    private val evictionMode: HistoryEvictionMode = HistoryEvictionMode.SLIDING,
+    private val chunkedLowWaterPages: Int = DEFAULT_CHUNKED_LOW_WATER_PAGES
 ) {
     private var activeLangPairKey: String? = null
     private val window = ArrayList<TranslationHistoryTurn>()
     private var generation = 0L
+    private var recordedPages = 0
+    private var prefixResetCount = 0
+    private var consecutiveStableSnapshots = 0
+    private var totalSnapshots = 0
+    private var previousSignatures: List<String> = emptyList()
 
     @Synchronized
     internal fun currentGeneration(): Long = generation
@@ -50,19 +71,19 @@ class SlidingTranslationHistory(
         if (validItems.isEmpty()) return
 
         if (activeLangPairKey != null && activeLangPairKey != normalizedLang) {
-            window.clear()
+            resetWindow()
         }
         activeLangPairKey = normalizedLang
 
         val clampedMaxPages = maxPages.coerceIn(0, TranslatorConfig.MAX_HISTORY_PAGES)
         val clampedBudget = tokenBudget.coerceAtLeast(MIN_TOKEN_BUDGET)
 
-        window.removeAll { it.pageSignature == normalizedSig }
         if (clampedMaxPages == 0) {
-            window.clear()
+            resetWindow()
             return
         }
 
+        window.removeAll { it.pageSignature == normalizedSig }
         window.add(
             TranslationHistoryTurn(
                 pageSignature = normalizedSig,
@@ -70,12 +91,23 @@ class SlidingTranslationHistory(
                 translations = validTranslations
             )
         )
+        recordedPages++
 
+        val sizeBeforeEviction = window.size
+        if (window.size > clampedMaxPages) {
+            val keepPages = when (evictionMode) {
+                HistoryEvictionMode.SLIDING -> clampedMaxPages
+                HistoryEvictionMode.CHUNKED_RESET ->
+                    chunkedLowWaterPages.coerceIn(1, (clampedMaxPages - 1).coerceAtLeast(1))
+            }
+            window.subList(0, window.size - keepPages).clear()
+        }
         var totalTokens = window.sumOf { estimateTurnTokens(it) }
-        while (window.isNotEmpty() && (window.size > clampedMaxPages || totalTokens > clampedBudget)) {
+        while (window.isNotEmpty() && totalTokens > clampedBudget) {
             val evicted = window.removeAt(0)
             totalTokens -= estimateTurnTokens(evicted)
         }
+        if (window.size < sizeBeforeEviction) prefixResetCount++
     }
 
     @Synchronized
@@ -89,7 +121,7 @@ class SlidingTranslationHistory(
         val clampedMaxPages = maxPages.coerceIn(0, TranslatorConfig.MAX_HISTORY_PAGES)
         val clampedBudget = tokenBudget.coerceAtLeast(MIN_TOKEN_BUDGET)
         if (clampedMaxPages <= 0 || normalizedLang.isEmpty() || normalizedLang != activeLangPairKey) {
-            return emptyList()
+            return trackSnapshot(emptyList())
         }
 
         val excludedSig = currentPageSignature?.trim()?.takeIf { it.isNotEmpty() }
@@ -107,23 +139,70 @@ class SlidingTranslationHistory(
         }
 
         selectedReversed.reverse()
-        return selectedReversed
+        return trackSnapshot(selectedReversed)
+    }
+
+    private fun trackSnapshot(selected: List<TranslationHistoryTurn>): List<TranslationHistoryTurn> {
+        totalSnapshots++
+        val signatures = selected.map { it.pageSignature }
+        val previous = previousSignatures
+        consecutiveStableSnapshots = when {
+            signatures.isEmpty() -> 0
+            previous.isNotEmpty() && previous.size <= signatures.size &&
+                previous.indices.all { previous[it] == signatures[it] } -> consecutiveStableSnapshots + 1
+            else -> 1
+        }
+        previousSignatures = signatures
+        return selected
+    }
+
+    @Synchronized
+    fun cacheStats(): HistoryCacheStats = HistoryCacheStats(
+        evictionMode = evictionMode,
+        recordedPages = recordedPages,
+        prefixResetCount = prefixResetCount,
+        consecutiveStableSnapshots = consecutiveStableSnapshots,
+        totalSnapshots = totalSnapshots,
+        currentWindowPages = window.size,
+        currentEstimatedTokens = window.sumOf { estimateTurnTokens(it) }
+    )
+
+    private fun resetWindow() {
+        window.clear()
+        previousSignatures = emptyList()
+        consecutiveStableSnapshots = 0
     }
 
     @Synchronized
     fun clear() {
         generation++
-        window.clear()
+        resetWindow()
         activeLangPairKey = null
+        recordedPages = 0
+        prefixResetCount = 0
+        totalSnapshots = 0
     }
 
     @Synchronized
     fun size(): Int = window.size
 
     companion object {
+        const val DEFAULT_CHUNKED_HIGH_WATER_PAGES = 5
+        const val DEFAULT_CHUNKED_LOW_WATER_PAGES = 2
         private const val MIN_TOKEN_BUDGET = 256
         private const val TURN_FRAMING_TOKENS = 24
         private const val ITEM_FRAMING_TOKENS = 8
+
+        fun chunked(
+            highWaterPages: Int = DEFAULT_CHUNKED_HIGH_WATER_PAGES,
+            lowWaterPages: Int = DEFAULT_CHUNKED_LOW_WATER_PAGES,
+            tokenBudget: Int = TranslatorConfig.DEFAULT_HISTORY_TOKEN_BUDGET
+        ): SlidingTranslationHistory = SlidingTranslationHistory(
+            defaultMaxPages = highWaterPages,
+            defaultTokenBudget = tokenBudget,
+            evictionMode = HistoryEvictionMode.CHUNKED_RESET,
+            chunkedLowWaterPages = lowWaterPages
+        )
 
         /**
          * 轻量级保守 Token 估算：无需外部 tokenizer 依赖。

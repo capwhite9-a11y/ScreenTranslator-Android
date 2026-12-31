@@ -114,6 +114,92 @@ class FullTextReaderPresentationTest {
         }
     }
 
+    @Test
+    fun filtersKeepReadingOrderAndExcludeFilteredCardsFromEveryCategoryExceptAll() {
+        val body = region.copy(
+            status = RegionStatus.TYPESET_READY, translatedText = "这里提到效果字旁注", fallbackReason = "  "
+        ).toReaderCard("engine", 0, 0) { "" }
+        val sfx = region.copy(
+            status = RegionStatus.SFX_CAPTION, reOcrAttempted = true, fallbackReason = "保留线稿"
+        ).toReaderCard("engine", 0, 0) { "" }
+        val protectedBody = region.copy(
+            status = RegionStatus.FALLBACK_COMPLEX_BG, fallbackReason = "复杂背景"
+        ).toReaderCard("engine", 0, 0) { "" }
+        val filtered = region.copy(status = RegionStatus.FILTERED_NON_BODY).toReaderCard("", 0, 0) { "" }
+        val staleSfx = sfx.copy(source = ReaderTranslationSource.FILTERED)
+        val cards = listOf(filtered, sfx, body, staleSfx, protectedBody)
+
+        assertEquals(ReaderFilterCounts(5, 2, 1, 2, 2), countReaderCards(cards))
+        assertEquals(cards, filterReaderCards(cards, ReaderFilterMode.ALL))
+        assertEquals(listOf(body, protectedBody), filterReaderCards(cards, ReaderFilterMode.BODY_ONLY))
+        assertEquals(listOf(sfx), filterReaderCards(cards, ReaderFilterMode.SFX_ONLY))
+        assertEquals(listOf(sfx, protectedBody), filterReaderCards(cards, ReaderFilterMode.PROTECTED_ONLY))
+        assertEquals(ReaderFilterCounts(0, 0, 0, 0, 0), countReaderCards(emptyList()))
+        assertTrue(filterReaderCards(listOf(body, filtered), ReaderFilterMode.SFX_ONLY).isEmpty())
+    }
+
+    @Test
+    fun translationsOnlyTrimAndSkipFilteredOrMissingTranslationsWithoutReordering() {
+        val first = region.copy(translatedText = "  你好  ").toReaderCard("engine", 0, 0) { "" }
+        val cards = listOf(
+            first,
+            first.copy(source = ReaderTranslationSource.FILTERED, translatedText = "水印"),
+            first.copy(translatedText = " \n "),
+            first.copy(translatedText = " 再见\n"),
+            first
+        )
+        assertEquals("你好\n再见\n你好", formatCardsForCopy(cards, ReaderCopyFormat.TRANSLATIONS_ONLY, "engine"))
+    }
+
+    @Test
+    fun bilingualCopyNumbersOnlyCopyableCardsAndTagsSfxWithAnOptionalHeader() {
+        val first = region.copy(translatedText = "  你好 ").toReaderCard("engine", 0, 0) { "" }
+        val sfx = region.copy(
+            status = RegionStatus.SFX_CAPTION, rawOcrText = " ドン ", mergedSourceText = " ", translatedText = " 砰 "
+        ).toReaderCard("engine", 0, 0) { "" }
+        val cards = listOf(
+            first,
+            first.copy(source = ReaderTranslationSource.FILTERED),
+            first.copy(mergedSourceText = "", rawOcrText = " ", translatedText = "\n"),
+            sfx,
+            first.copy(mergedSourceText = " source only ", translatedText = " "),
+            first.copy(mergedSourceText = "", rawOcrText = "", translatedText = "仅译文")
+        )
+        val expected = "1. 原文：merged\n   译文：你好\n\n" +
+            "2. 原文：ドン\n   译文：砰 [效果字]\n\n" +
+            "3. 原文：source only\n   译文：\n\n" +
+            "4. 原文：\n   译文：仅译文"
+        assertEquals("[engine]\n$expected", formatCardsForCopy(cards, ReaderCopyFormat.BILINGUAL, " engine "))
+        assertEquals(expected, formatCardsForCopy(cards, ReaderCopyFormat.BILINGUAL, "  "))
+    }
+
+    @Test
+    fun emptyOrUncopyableCardsNeverProduceAHeaderOrPlaceholder() {
+        val blank = region.copy(rawOcrText = " ", mergedSourceText = "\n").toReaderCard("engine", 0, 0) { "" }
+        val filtered = blank.copy(source = ReaderTranslationSource.FILTERED, rawOcrText = "page", translatedText = "旧译文")
+        for (format in ReaderCopyFormat.entries) {
+            assertEquals("", formatCardsForCopy(emptyList(), format, "engine"))
+            assertEquals("", formatCardsForCopy(listOf(blank, filtered), format, "engine"))
+        }
+        assertEquals("", formatSingleCardForCopy(blank, includeSource = true))
+        assertEquals("", formatSingleCardForCopy(filtered, includeSource = true))
+    }
+
+    @Test
+    fun singleCardCopiesTranslationOrBilingualTextAndFallsBackToMergedThenRawOcr() {
+        val card = region.copy(
+            rawOcrText = " raw ", mergedSourceText = " merged ", translatedText = " 译文\n"
+        ).toReaderCard("engine", 0, 0) { "" }
+        assertEquals("译文", formatSingleCardForCopy(card))
+        assertEquals("原文：merged\n译文：译文", formatSingleCardForCopy(card, includeSource = true))
+        val untranslated = card.copy(translatedText = "  ")
+        assertEquals("merged", formatSingleCardForCopy(untranslated))
+        val rawOnly = untranslated.copy(mergedSourceText = "\t")
+        assertEquals("raw", formatSingleCardForCopy(rawOnly))
+        assertEquals("原文：raw\n译文：", formatSingleCardForCopy(rawOnly, includeSource = true))
+        assertEquals("raw", formatCardsForCopy(listOf(rawOnly, card), ReaderCopyFormat.SINGLE_CARD))
+    }
+
     private class RecordingEngine(override val id: String) : TranslationEngine {
         override val displayName = id
         override val description = id

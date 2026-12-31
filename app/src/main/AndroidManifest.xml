@@ -33,6 +33,13 @@
             android:windowSoftInputMode="adjustResize" />
 
         <activity
+            android:name=".OcrApiConfigActivity"
+            android:exported="false"
+            android:label="配置在线 OCR API"
+            android:parentActivityName=".MainActivity"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
             android:name=".overlay.FullTextReaderActivity"
             android:exported="false"
             android:launchMode="singleTop"

@@ -7,6 +7,9 @@ import com.screentrans.app.model.PixelBox
 import com.screentrans.app.ocr.KoreanSfxPreprocessor
 import com.screentrans.app.ocr.checkOcrFrame
 import com.screentrans.app.ocr.model.ModelLease
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.coroutineContext
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -92,6 +95,16 @@ internal fun cropAndNormalizeLine(
     }
 }
 
+/** One sequential AUTO pipeline may split a frame across families and several batches.
+ * A coroutine element follows dispatcher changes and never leaks into a later frame. */
+internal class ComicRetryFrame(
+    val bounds: PixelBox
+) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<ComicRetryFrame>
+    var neighbors: List<PixelBox> = emptyList()
+    var spent = 0
+}
+
 class BatchedCtcComicRecognizer(
     private val runner: RecognizerTensorRunner,
     private val configProvider: (ModelLease) -> ComicPackConfig,
@@ -117,7 +130,9 @@ class BatchedCtcComicRecognizer(
         if (tier.threadCount == 0) throw ComicModelNotReadyException("thermal_critical")
         val config = configProvider(lease)
         val height = config.recognizerHeight
-        val frame = PixelBox(0, 0, image.width, image.height)
+        val retryFrame = coroutineContext[ComicRetryFrame]
+        val frame = retryFrame?.bounds ?: PixelBox(0, 0, image.width, image.height)
+        val limit = (config.maxEdgeReOcrPerFrame - (retryFrame?.spent ?: 0)).coerceAtLeast(0)
         val boxes = lines.map { it.bounds }
         val items = ArrayList<RecognitionJobItem>(lines.size)
 
@@ -181,15 +196,21 @@ class BatchedCtcComicRecognizer(
             val savings = B2RecognitionScheduler.computePaddingSavingsRatio(items, batches)
             val decoded = execute(batches).toMutableMap()
             var retries = 0
+            fun spendRetry() {
+                check(retries < limit)
+                retries++
+                if (retryFrame != null) retryFrame.spent++
+            }
             // An unanchored input has already used its only pass. Never expand it into artwork.
             val recovered = items.filter { lines[it.id.toInt()].supplementalGlow }.mapTo(mutableSetOf()) { it.id }
             if (script == OcrScript.KOREAN && tier == ThermalTier.NORMAL) {
                 for (item in items) {
-                    if (retries >= minOf(3, config.maxEdgeReOcrPerFrame)) break
+                    if (retries >= minOf(3, limit)) break
                     val line = lines[item.id.toInt()]
                     if (line.supplementalGlow) continue
                     val prepared = line.glowInput ?: continue
                     val old = decoded.getValue(item.id)
+                    if (!old.needsEdgeReOcr && old.meanConfidence >= 0.85f) continue
                     val clean = old.text.all { it in '가'..'힣' || it in "!?…~ " }
                     if (clean && old.text.count { it in '가'..'힣' } >= 2 && old.meanConfidence >= 0.60f) continue
                     checkOcrFrame(isStillValid)
@@ -197,7 +218,7 @@ class BatchedCtcComicRecognizer(
                         height, false, pool)
                     try {
                         val job = RecognitionJobItem(item.id, width, data)
-                        retries++
+                        spendRetry()
                         val next = execute(B2RecognitionScheduler.planBuckets(listOf(job))).getValue(item.id)
                         if (next.meanConfidence >= 0.68f && next.text.length in 2..6 &&
                             next.text.count { it in '가'..'힣' } >= 2 &&
@@ -211,30 +232,36 @@ class BatchedCtcComicRecognizer(
                     }
                 }
             }
-            val candidates = items.filter { it.id !in recovered && decoded.getValue(it.id).needsEdgeReOcr }
-                .sortedBy { decoded.getValue(it.id).meanConfidence }
-                .take((config.maxEdgeReOcrPerFrame - retries).coerceAtLeast(0))
+            val adaptive = config.recognizerOutputIsProbabilities
+            val candidates = items.asSequence().filter { item ->
+                val old = decoded.getValue(item.id)
+                item.id !in recovered && old.glyphs.isNotEmpty() &&
+                    (old.needsEdgeReOcr || adaptive && old.meanConfidence < 0.70f) &&
+                    // A lone digit or Latin fragment on a CJK probe is often an
+                    // icon. Reserve the frame budget for plausible text.
+                    (!adaptive || old.glyphs.size > 1 || old.text.any { it.isLetter() && it.code > 127 })
+            }.sortedBy { decoded.getValue(it.id).meanConfidence }.take(limit - retries)
+            val neighbors = retryFrame?.neighbors?.takeIf { it.isNotEmpty() } ?: boxes
             for (item in candidates) {
                 checkOcrFrame(isStillValid)
                 val original = boxes[item.id.toInt()]
-                val expanded = CtcPostProcessor.computeSafeColumnCrop(original, boxes, null, frame)
-                if (expanded.isEmpty || expanded == original || expanded.intersect(original) != original) continue
+                // Legacy logits packs retain their full-column crop contract.
+                val expanded = if (adaptive) CtcPostProcessor.retryCrop(original, neighbors, frame)
+                    else CtcPostProcessor.computeSafeColumnCrop(original, neighbors, null, frame)
+                if (expanded.isEmpty || expanded.intersect(original) != original || expanded.intersect(frame) != expanded) continue
                 val (width, data) = crop(expanded)
                 try {
+                    if (adaptive) enhanceWeakLine(data)
+                    if (expanded == original && data.contentEquals(item.inputData)) continue
                     val retry = RecognitionJobItem(item.id, width, data)
-                    retries++
+                    spendRetry()
                     val next = execute(B2RecognitionScheduler.planBuckets(listOf(retry))).getValue(item.id)
-                    val old = decoded.getValue(item.id)
-                    if (next.text.isNotBlank() && (next.meanConfidence > old.meanConfidence + 0.03f ||
-                            (next.text.length > old.text.length && next.meanConfidence >= old.meanConfidence - 0.05f))
-                    ) {
-                        decoded[item.id] = next
-                    }
+                    if (CtcPostProcessor.preferRetry(decoded.getValue(item.id), next)) decoded[item.id] = next
                 } finally {
                     pool.release(data)
                 }
             }
-            val remainingSfxBudget = (config.maxEdgeReOcrPerFrame - retries).coerceAtLeast(0)
+            val remainingSfxBudget = limit - retries
             if (script == OcrScript.KOREAN && remainingSfxBudget > 0) {
                 // Each variant spends one retry, including the second view of the same line.
                 val retryLimit = retries + minOf(remainingSfxBudget, 2)
@@ -263,7 +290,7 @@ class BatchedCtcComicRecognizer(
                         val (width, data) = cropAndNormalizeLine(variant, bounds, height, config.rotateVerticalLines, pool)
                         try {
                             val job = RecognitionJobItem(item.id, width, data)
-                            retries++
+                            spendRetry()
                             val next = execute(B2RecognitionScheduler.planBuckets(listOf(job))).getValue(item.id)
                             if (isBetterKoreanSfxResult(best, next)) best = next
                         } finally {

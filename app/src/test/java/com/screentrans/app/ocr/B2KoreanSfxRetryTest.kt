@@ -6,6 +6,8 @@ import com.screentrans.app.model.OcrScript
 import com.screentrans.app.model.PixelBox
 import com.screentrans.app.ocr.comic.BatchedCtcComicRecognizer
 import com.screentrans.app.ocr.comic.ComicPackConfig
+import com.screentrans.app.ocr.comic.ComicRetryFrame
+import kotlinx.coroutines.withContext
 import com.screentrans.app.ocr.comic.CtcDecodeResult
 import com.screentrans.app.ocr.comic.FloatArrayPool
 import com.screentrans.app.ocr.comic.RecognizerTensorOutput
@@ -130,6 +132,32 @@ class B2KoreanSfxRetryTest {
         assertEquals("102", reader.recognizeLine(outline(), inset, korean, lease) { true })
         assertEquals(listOf(true, true), coloredInputs)
         assertEquals(1, reader.lastTelemetry!!.edgeReOcrCount)
+    }
+
+    @Test fun highConfidenceTightBoxAndGlowHintDoNotAllocateARetry() = runBlocking {
+        val hint = DetectorLineHint(PixelBox(6, 3, 58, 29), glowInput = outline())
+        val reader = reader("102" to 0.98f)
+        assertEquals("102", reader.recognizeLine(outline(), hint, korean, lease) { true })
+        assertEquals(0, reader.lastTelemetry!!.edgeReOcrCount)
+        assertEquals(1, coloredInputs.size)
+    }
+
+    @Test fun weakTightLineAcceptsRestoredCharactersWithinOneSharedFrameBudget() = runBlocking {
+        val first = DetectorLineHint(PixelBox(6, 3, 58, 29))
+        val image = outline(color = 0xff000000.toInt())
+        val session = reader("안녕" to 0.55f, "안녕하" to 0.95f, "안녕" to 0.55f,
+            "안녕" to 0.55f, "안녕하" to 0.95f, budget = 1)
+        withContext(ComicRetryFrame(frame)) {
+            assertEquals("안녕하", session.recognizeLine(image, first, korean, lease) { true })
+            assertEquals(1, session.lastTelemetry!!.edgeReOcrCount)
+            assertEquals("안녕", session.recognizeLine(image, first, OcrScript.JAPANESE, lease) { true })
+            assertEquals(0, session.lastTelemetry!!.edgeReOcrCount)
+        }
+        withContext(ComicRetryFrame(frame)) {
+            assertEquals("안녕하", session.recognizeLine(image, first, korean, lease) { true })
+            assertEquals(1, session.lastTelemetry!!.edgeReOcrCount)
+        }
+        assertEquals(5, coloredInputs.size)
     }
 
     @Test fun onlyHangulUpgradesAndMeaningfulImprovementsWin() {
