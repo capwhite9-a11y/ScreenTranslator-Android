@@ -60,6 +60,7 @@ class ConfigurableApiTranslator(
     internal suspend fun translateBatchWithContext(
         request: TranslationRequest,
         config: TranslatorConfig,
+        onExtractedTerms: (List<GlossaryDraftCandidate>) -> Unit = {},
         onAttempt: (AssembledOpenAiPayload) -> Unit
     ): Result<List<String>> {
         if (!config.enabled) {
@@ -84,6 +85,9 @@ class ConfigurableApiTranslator(
                 val key = config.apiKey.trim()
                 if (translated.any { it.isBlank() || (key.isNotEmpty() && it.contains(key)) }) {
                     throw TranslationException.ParseError("接口返回了空白或不安全的译文")
+                }
+                if (config.autoGlossaryExtractEnabled && attempt.extractedTerms.isNotEmpty()) {
+                    onExtractedTerms(attempt.extractedTerms)
                 }
                 val restored = if (sanitized.blockedByIndex.isEmpty()) {
                     translated
@@ -183,7 +187,8 @@ class ConfigurableApiTranslator(
                 config = config,
                 includeVision = includeVision,
                 maxHistoryPagesOverride = maxHistoryPagesOverride,
-                includeResponseFormat = includeResponseFormat
+                includeResponseFormat = includeResponseFormat,
+                autoGlossaryExtractEnabled = config.autoGlossaryExtractEnabled
             )
 
             val payload = JSONObject()
@@ -279,10 +284,12 @@ class ConfigurableApiTranslator(
                 alignedItems = alignedItems
             )
             if (parsedResult.isSuccess) {
+                val parsed = parsedResult.getOrThrow()
                 return DetailedTranslationAttempt(
-                    translations = parsedResult.getOrThrow().translations,
+                    translations = parsed.translations,
                     httpStatus = raw.code,
-                    responseModel = responseModel
+                    responseModel = responseModel,
+                    extractedTerms = parsed.extractedTerms
                 )
             }
 

@@ -110,7 +110,8 @@ internal data class DetailedTranslationAttempt(
     val translations: List<String>? = null,
     val httpStatus: Int? = null,
     val responseModel: String? = null,
-    val error: Throwable? = null
+    val error: Throwable? = null,
+    val extractedTerms: List<GlossaryDraftCandidate> = emptyList()
 )
 
 /**
@@ -427,12 +428,14 @@ object ApiTestClient {
         }
     }
 
-    /** 试译使用合成区域和正式协议；不把真实词表、历史或截图交给未验证的接口。 */
+    /** 试译使用合成区域和正式协议；不把真实词表、历史、术语提取或截图交给未验证的接口。 */
     internal fun sampleConfig(config: TranslatorConfig): TranslatorConfig = config.copy(
         enabled = true,
         glossaryMode = GlossaryInjectMode.OFF,
         glossaryRawText = "",
+        autoGlossaryExtractEnabled = false,
         historyContextEnabled = false,
+        historyChunkedResetEnabled = false,
         visionContextEnabled = false
     )
 

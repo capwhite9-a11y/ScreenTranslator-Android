@@ -33,6 +33,7 @@ import com.screentrans.app.translator.ApiModelsResult
 import com.screentrans.app.translator.ApiTestClient
 import com.screentrans.app.translator.ApiTestErrorCategory
 import com.screentrans.app.translator.ApiTestResult
+import com.screentrans.app.translator.GlossaryDraftEntry
 import com.screentrans.app.translator.TranslationGlossary
 import com.screentrans.app.translator.TranslatorRegistry
 import kotlinx.coroutines.CancellationException
@@ -57,6 +58,7 @@ class ApiConfigActivity : AppCompatActivity() {
     private var activeTestJob: Job? = null
     private var activeModelsJob: Job? = null
     private var modelPickerDialog: AlertDialog? = null
+    private var glossaryDraftDialog: AlertDialog? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -76,11 +78,14 @@ class ApiConfigActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         updateHistoryStatus()
+        updateGlossaryDraftStatus()
     }
 
     override fun onDestroy() {
         modelPickerDialog?.dismiss()
         modelPickerDialog = null
+        glossaryDraftDialog?.dismiss()
+        glossaryDraftDialog = null
         activeTestJob?.cancel()
         activeModelsJob?.cancel()
         super.onDestroy()
@@ -210,6 +215,11 @@ class ApiConfigActivity : AppCompatActivity() {
         testSampleInput.doAfterTextChanged { testSampleLayout.error = null }
         historyContextSwitch.setOnCheckedChangeListener { _, isChecked ->
             historyMaxPagesLayout.isVisible = isChecked
+            chunkedHistoryRow.isVisible = isChecked
+            updateHistoryStatus()
+        }
+        chunkedHistorySwitch.setOnCheckedChangeListener { _, _ ->
+            updateHistoryStatus()
         }
         clearHistoryButton.setOnClickListener {
             TranslatorRegistry.clearTranslationHistory()
@@ -218,6 +228,9 @@ class ApiConfigActivity : AppCompatActivity() {
         }
         glossaryInput.doAfterTextChanged { text ->
             updateGlossaryStatus(text?.toString().orEmpty())
+        }
+        reviewGlossaryDraftsButton.setOnClickListener {
+            showGlossaryDraftsDialog()
         }
 
         fetchModelsButton.setOnClickListener { onFetchModelsClicked() }
@@ -260,6 +273,7 @@ class ApiConfigActivity : AppCompatActivity() {
 
         structuredJsonSwitch.isChecked = saved.structuredJsonOutput
         historyContextSwitch.isChecked = saved.historyContextEnabled
+        chunkedHistorySwitch.isChecked = saved.historyChunkedResetEnabled
         loadedHistoryTokenBudget = saved.historyTokenBudget.takeIf { it > 0 }
             ?: TranslatorConfig.DEFAULT_HISTORY_TOKEN_BUDGET
         selectedHistoryMaxPages = historyOptionFor(saved.historyMaxPages).pages
@@ -267,10 +281,12 @@ class ApiConfigActivity : AppCompatActivity() {
         selectedGlossaryMode = saved.glossaryMode
         glossaryModeMenu.setText(saved.glossaryMode.displayName, false)
         glossaryInput.setText(saved.glossaryRawText)
+        autoGlossarySwitch.isChecked = saved.autoGlossaryExtractEnabled
         visionContextSwitch.isChecked = saved.visionContextEnabled
 
         updateHistoryStatus()
         updateGlossaryStatus(saved.glossaryRawText)
+        updateGlossaryDraftStatus()
         updateFieldVisibility()
         updateHttpWarning()
     }
@@ -304,6 +320,7 @@ class ApiConfigActivity : AppCompatActivity() {
         promptLayout.isVisible = isOpenAi
         onlineEnhancementCard.isVisible = isOpenAi
         historyMaxPagesLayout.isVisible = historyContextSwitch.isChecked
+        chunkedHistoryRow.isVisible = historyContextSwitch.isChecked
         val glossaryEnabled = selectedGlossaryMode != GlossaryInjectMode.OFF
         glossaryInputLayout.isVisible = glossaryEnabled
         glossaryStatusText.isVisible = glossaryEnabled
@@ -311,8 +328,111 @@ class ApiConfigActivity : AppCompatActivity() {
     }
 
     private fun updateHistoryStatus() = with(binding) {
-        val count = TranslatorRegistry.translationHistorySize()
-        historyStatusText.text = getString(R.string.history_status_count, count)
+        if (historyContextSwitch.isChecked && chunkedHistorySwitch.isChecked) {
+            val stats = TranslatorRegistry.translationHistoryStats()
+            historyStatusText.text = getString(
+                R.string.history_status_chunked_count,
+                stats.currentWindowPages,
+                stats.consecutiveStableSnapshots,
+                stats.prefixResetCount
+            )
+        } else {
+            val count = TranslatorRegistry.translationHistorySize()
+            historyStatusText.text = getString(R.string.history_status_count, count)
+        }
+    }
+
+    private fun updateGlossaryDraftStatus() = with(binding) {
+        val pendingCount = TranslatorRegistry.pendingGlossaryDrafts(this@ApiConfigActivity).size
+        glossaryDraftStatusText.text = getString(R.string.glossary_draft_status_count, pendingCount)
+        reviewGlossaryDraftsButton.isEnabled = pendingCount > 0
+    }
+
+    private fun showGlossaryDraftsDialog() {
+        val drafts = TranslatorRegistry.pendingGlossaryDrafts(this)
+        if (drafts.isEmpty()) {
+            Toast.makeText(this, R.string.glossary_draft_empty_toast, Toast.LENGTH_SHORT).show()
+            updateGlossaryDraftStatus()
+            return
+        }
+        val labels = drafts.map { entry ->
+            val noteSuffix = if (entry.note.isBlank()) "" else " # ${entry.note}"
+            "${entry.src} -> ${entry.dst}$noteSuffix（出现 ${entry.seenCount} 次）"
+        }.toTypedArray()
+
+        glossaryDraftDialog?.dismiss()
+        glossaryDraftDialog = MaterialAlertDialogBuilder(this)
+            .setTitle(getString(R.string.glossary_draft_dialog_title, drafts.size))
+            .setItems(labels) { _, which ->
+                showSingleGlossaryDraftActionDialog(drafts[which])
+            }
+            .setNeutralButton("清空待确认") { _, _ ->
+                TranslatorRegistry.clearPendingGlossaryDrafts(this)
+                updateGlossaryDraftStatus()
+                Toast.makeText(this, R.string.glossary_draft_cleared_toast, Toast.LENGTH_SHORT).show()
+            }
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+    }
+
+    private fun showSingleGlossaryDraftActionDialog(entry: GlossaryDraftEntry) {
+        val paddingPx = (20 * resources.displayMetrics.density).toInt()
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(paddingPx, paddingPx / 2, paddingPx, 0)
+        }
+        val dstInput = EditText(this).apply {
+            hint = "译词"
+            setText(entry.dst)
+            setSingleLine(true)
+        }
+        val noteInput = EditText(this).apply {
+            hint = "备注（可选）"
+            setText(entry.note)
+            setSingleLine(true)
+        }
+        container.addView(dstInput)
+        container.addView(noteInput)
+
+        glossaryDraftDialog?.dismiss()
+        glossaryDraftDialog = MaterialAlertDialogBuilder(this)
+            .setTitle("审核术语：${entry.src}")
+            .setMessage("出现 ${entry.seenCount} 次，可修改译词或备注后采纳。")
+            .setView(container)
+            .setPositiveButton("采纳并追加") { _, _ ->
+                val line = TranslatorRegistry.acceptGlossaryDraft(
+                    context = this,
+                    src = entry.src,
+                    editedDst = dstInput.text?.toString(),
+                    editedNote = noteInput.text?.toString()
+                )
+                if (line != null) {
+                    appendGlossaryLine(line)
+                    updateGlossaryDraftStatus()
+                    Toast.makeText(this, R.string.glossary_draft_accepted_toast, Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, R.string.glossary_draft_invalid_toast, Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNeutralButton("忽略") { _, _ ->
+                TranslatorRegistry.ignoreGlossaryDraft(this, entry.src)
+                updateGlossaryDraftStatus()
+                Toast.makeText(this, getString(R.string.glossary_draft_ignored_toast, entry.src), Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun appendGlossaryLine(line: String) = with(binding) {
+        val current = glossaryInput.text?.toString().orEmpty().trimEnd()
+        val updated = if (current.isEmpty()) line else "$current\n$line"
+        glossaryInput.setText(updated)
+        if (selectedGlossaryMode == GlossaryInjectMode.OFF) {
+            selectedGlossaryMode = GlossaryInjectMode.MATCHING_ONLY
+            glossaryModeMenu.setText(selectedGlossaryMode.displayName, false)
+            updateFieldVisibility()
+        }
+        updateGlossaryStatus(updated)
     }
 
     private fun updateGlossaryStatus(rawText: String) = with(binding) {
@@ -469,8 +589,10 @@ class ApiConfigActivity : AppCompatActivity() {
             historyContextEnabled = historyContextSwitch.isChecked,
             historyMaxPages = selectedHistoryMaxPages.coerceIn(0, TranslatorConfig.MAX_HISTORY_PAGES),
             historyTokenBudget = loadedHistoryTokenBudget,
+            historyChunkedResetEnabled = chunkedHistorySwitch.isChecked,
             glossaryMode = selectedGlossaryMode,
             glossaryRawText = glossaryInput.text?.toString().orEmpty(),
+            autoGlossaryExtractEnabled = autoGlossarySwitch.isChecked,
             visionContextEnabled = visionContextSwitch.isChecked
         )
     }
@@ -752,11 +874,15 @@ class ApiConfigActivity : AppCompatActivity() {
         selectedGlossaryMode = defaults.glossaryMode
         structuredJsonSwitch.isChecked = defaults.structuredJsonOutput
         historyContextSwitch.isChecked = defaults.historyContextEnabled
+        chunkedHistorySwitch.isChecked = defaults.historyChunkedResetEnabled
         historyMaxPagesMenu.setText(getString(historyOptionFor(defaults.historyMaxPages).labelRes), false)
         glossaryModeMenu.setText(defaults.glossaryMode.displayName, false)
         glossaryInput.setText(defaults.glossaryRawText)
+        autoGlossarySwitch.isChecked = defaults.autoGlossaryExtractEnabled
         visionContextSwitch.isChecked = defaults.visionContextEnabled
+        updateHistoryStatus()
         updateGlossaryStatus(defaults.glossaryRawText)
+        updateGlossaryDraftStatus()
     }
 
     private fun historyOptionFor(pages: Int): HistoryPageOption =

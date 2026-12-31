@@ -50,6 +50,22 @@ internal fun isBetterKoreanSfxResult(current: CtcDecodeResult, candidate: CtcDec
         (candidate.text.length > current.text.length && candidate.meanConfidence >= current.meanConfidence - 0.04f)
 }
 
+// On white paper with dark strokes, lift mid-tone dots into the background.
+// Only the bounded retry tensor is modified. Leave muted or dark panels alone.
+internal fun reduceScreenTone(data: FloatArray): Boolean {
+    val plane = data.size / 3
+    var paper = 0
+    var ink = 0
+    for (i in 0 until plane) {
+        val y = (data[i] + 2 * data[i + plane] + data[i + plane * 2]) * 0.25f
+        if (y > 0.5f) paper++
+        if (y < -0.35f) ink++
+    }
+    if (paper < plane * 0.6f || ink < plane * 0.005f) return false
+    for (i in data.indices) data[i] = (data[i] * 2.5f + 1f).coerceIn(-1f, 1f)
+    return true
+}
+
 /** The caller owns the returned buffer until it is released to [pool]. */
 internal fun cropAndNormalizeLine(
     image: ArgbImage, box: PixelBox, targetHeight: Int, rotateVertical: Boolean, pool: FloatArrayPool
@@ -102,6 +118,7 @@ internal class ComicRetryFrame(
 ) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<ComicRetryFrame>
     var neighbors: List<PixelBox> = emptyList()
+    val joinedColumns = mutableSetOf<PixelBox>()
     var spent = 0
 }
 
@@ -189,6 +206,8 @@ class BatchedCtcComicRecognizer(
                     if (script != OcrScript.KOREAN || tier != ThermalTier.NORMAL) continue
                     val prepared = line.glowInput ?: continue
                     cropAndNormalizeLine(prepared, PixelBox(0, 0, prepared.width, prepared.height), height, false, pool)
+                } else if (script == OcrScript.JAPANESE && retryFrame?.joinedColumns?.contains(box) == true) {
+                    crop(ComicLineFilter.trimPaper(image, visible))
                 } else crop(visible)
                 items += RecognitionJobItem(index.toString(), width, data)
             }
@@ -251,7 +270,11 @@ class BatchedCtcComicRecognizer(
                 if (expanded.isEmpty || expanded.intersect(original) != original || expanded.intersect(frame) != expanded) continue
                 val (width, data) = crop(expanded)
                 try {
-                    if (adaptive) enhanceWeakLine(data)
+                    if (adaptive) {
+                        val mixedColumn = script == OcrScript.JAPANESE &&
+                            CtcPostProcessor.weakMixedColumn(decoded.getValue(item.id), original)
+                        if (!mixedColumn || !reduceScreenTone(data)) enhanceWeakLine(data)
+                    }
                     if (expanded == original && data.contentEquals(item.inputData)) continue
                     val retry = RecognitionJobItem(item.id, width, data)
                     spendRetry()
@@ -320,6 +343,8 @@ class BatchedCtcComicRecognizer(
             )
             return lines.indices.map { index ->
                 val result = decoded[index.toString()] ?: return@map ""
+                if (adaptive && retryFrame != null &&
+                    ComicLineFilter.isNoise(lines[index], result, minOf(image.width, image.height))) return@map ""
                 if (!lines[index].supplementalGlow) result.text
                 else result.text.takeIf { result.meanConfidence >= 0.80f && it.length in 2..5 &&
                     it.all { ch -> ch in '가'..'힣' } }.orEmpty()

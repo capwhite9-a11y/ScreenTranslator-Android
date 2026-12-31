@@ -174,10 +174,14 @@ data class TranslatorConfig(
     val historyMaxPages: Int = DEFAULT_HISTORY_MAX_PAGES,
     /** 跨页历史估算 Token 预算（默认 4000） */
     val historyTokenBudget: Int = DEFAULT_HISTORY_TOKEN_BUDGET,
+    /** 是否启用分块重置历史窗口（默认关闭以保持逐页滑动；开启后满页时回落低水位以提升 Prompt Cache 命中率） */
+    val historyChunkedResetEnabled: Boolean = false,
     /** 术语表注入模式（默认仅匹配本页词条） */
     val glossaryMode: GlossaryInjectMode = GlossaryInjectMode.MATCHING_ONLY,
     /** 用户在 App 内编辑/粘贴的原始术语表（支持 Sakura / TSV / JSON） */
     val glossaryRawText: String = "",
+    /** 边看边自动攒术语草稿开关：严格默认关闭以保持系统提示词前缀字节不变 */
+    val autoGlossaryExtractEnabled: Boolean = false,
     /** 视觉辅助翻译开关：严格默认关闭，仅用户显式开启后上传裁剪掉状态栏/地址栏后的缩放页图 */
     val visionContextEnabled: Boolean = false
 ) {

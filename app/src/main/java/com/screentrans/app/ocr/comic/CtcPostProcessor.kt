@@ -131,7 +131,9 @@ object CtcPostProcessor {
             for (i in gaps.indices) {
                 val next = glyphs[i + 1].text
                 // Short blank runs can simply separate two copies of the same label.
-                if (gaps[i] >= 3.0 && gaps[i] > threshold && isNotEmpty() && next.isNotEmpty()) {
+                // Quantized CTC positions can jitter by one step even inside a word.
+                if (gaps[i] >= maxOf(3.0, median + 2.0) && gaps[i] > threshold &&
+                    isNotEmpty() && next.isNotEmpty()) {
                     val a = codePointBefore(length)
                     val b = next.codePointAt(0)
                     if (Character.isLetterOrDigit(a) && Character.isLetterOrDigit(b) &&
@@ -150,6 +152,17 @@ object CtcPostProcessor {
         return (sorted[sorted.lastIndex / 2] + sorted[sorted.size / 2]) / 2.0
     }
 
+    private fun Char.isHanOrKana() = when (UnicodeScript.of(code)) {
+        UnicodeScript.HAN, UnicodeScript.HIRAGANA, UnicodeScript.KATAKANA -> true
+        else -> false
+    }
+
+    private fun String.latinCount() = count { UnicodeScript.of(it.code) == UnicodeScript.LATIN }
+
+    internal fun weakMixedColumn(result: CtcDecodeResult, box: PixelBox): Boolean =
+        box.height >= 2f * box.width && result.meanConfidence < 0.40f &&
+            result.text.any { it.isHanOrKana() } && result.text.latinCount() >= 2
+
     /** Compare alternatives from the same recognizer only. Keep confident anchors
      * even if the new crop yields a much more confident, but different, short word. */
     internal fun preferRetry(old: CtcDecodeResult, next: CtcDecodeResult): Boolean {
@@ -157,6 +170,12 @@ object CtcPostProcessor {
         val a = old.glyphs
         val b = next.glyphs
         if (b.size < a.size || b.size > a.size + 2) return false
+        // A sudden switch to mostly Latin letters is not a correction of a
+        // Japanese/Chinese phrase. Keep existing acronyms and single-letter edits.
+        if (old.text.count { it.isHanOrKana() } >= 2 && old.text.latinCount() == 0) {
+            val latin = next.text.latinCount()
+            if (latin >= 2 && latin > next.text.count { it.isHanOrKana() }) return false
+        }
         // A small crop change can swap the last syllable of an otherwise
         // plausible short token. Require weaker evidence for such substitutions.
         if (a.size == b.size && a.size <= 2 && old.meanConfidence >= 0.70f && old.text != next.text) return false

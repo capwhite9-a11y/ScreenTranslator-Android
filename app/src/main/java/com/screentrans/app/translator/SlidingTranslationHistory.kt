@@ -28,7 +28,7 @@ data class HistoryCacheStats(
 class SlidingTranslationHistory @JvmOverloads constructor(
     private val defaultMaxPages: Int = TranslatorConfig.DEFAULT_HISTORY_MAX_PAGES,
     private val defaultTokenBudget: Int = TranslatorConfig.DEFAULT_HISTORY_TOKEN_BUDGET,
-    private val evictionMode: HistoryEvictionMode = HistoryEvictionMode.SLIDING,
+    private var evictionMode: HistoryEvictionMode = HistoryEvictionMode.SLIDING,
     private val chunkedLowWaterPages: Int = DEFAULT_CHUNKED_LOW_WATER_PAGES
 ) {
     private var activeLangPairKey: String? = null
@@ -44,6 +44,11 @@ class SlidingTranslationHistory @JvmOverloads constructor(
     internal fun currentGeneration(): Long = generation
 
     @Synchronized
+    fun setEvictionMode(mode: HistoryEvictionMode) {
+        evictionMode = mode
+    }
+
+    @Synchronized
     fun recordPage(
         langPairKey: String,
         pageSignature: String,
@@ -51,10 +56,13 @@ class SlidingTranslationHistory @JvmOverloads constructor(
         translationsById: Map<String, String>,
         maxPages: Int = defaultMaxPages,
         tokenBudget: Int = defaultTokenBudget,
-        expectedGeneration: Long? = null
+        expectedGeneration: Long? = null,
+        evictionMode: HistoryEvictionMode = this.evictionMode,
+        chunkedLowWaterPages: Int = this.chunkedLowWaterPages
     ) {
         // 与 clear 共用同一把锁。旧请求仍可返回结果，但不能恢复已清空的历史。
         if (expectedGeneration != null && expectedGeneration != generation) return
+        this.evictionMode = evictionMode
         val normalizedLang = langPairKey.trim()
         val normalizedSig = pageSignature.trim()
         if (normalizedLang.isEmpty() || normalizedSig.isEmpty() || items.isEmpty()) return

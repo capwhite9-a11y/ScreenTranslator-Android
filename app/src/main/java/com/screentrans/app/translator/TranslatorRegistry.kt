@@ -35,7 +35,8 @@ data class RegionTranslationOutcome(
     val attemptedVisionContext: Boolean = false,
     val attemptedHistoryPages: Int = 0,
     val requestedInputsById: Map<String, String> = emptyMap(),
-    val blockedRegionIds: Set<String> = emptySet()
+    val blockedRegionIds: Set<String> = emptySet(),
+    val newGlossaryDraftCount: Int = 0
 )
 
 /**
@@ -50,11 +51,14 @@ object TranslatorRegistry {
     const val PROVIDER_ONLINE = ConfigurableApiTranslator.PROVIDER_ID
 
     private const val PREFS = "translator_configs"
+    private const val KEY_GLOSSARY_DRAFTS_JSON = "$PROVIDER_ONLINE.glossaryDraftsJson"
     private val offlineEngine = MlKitOfflineTranslator()
     private val onlineEngine = ConfigurableApiTranslator(defaultParseRetries = 1)
     private val engines = linkedMapOf<String, TranslationEngine>()
     private var memory = TranslationMemoryCache()
     private val slidingHistory = SlidingTranslationHistory()
+    private val glossaryDraftStore = GlossaryDraftStore()
+    private var glossaryDraftsLoaded = false
     private var activeGlossary = emptyMap<String, String>()
 
     init {
@@ -146,10 +150,18 @@ object TranslatorRegistry {
                 .coerceIn(0, TranslatorConfig.MAX_HISTORY_PAGES),
             historyTokenBudget = prefs.getInt("$providerId.historyTokenBudget", defaults.historyTokenBudget)
                 .coerceAtLeast(0),
+            historyChunkedResetEnabled = prefs.getBoolean(
+                "$providerId.historyChunkedResetEnabled",
+                defaults.historyChunkedResetEnabled
+            ),
             glossaryMode = GlossaryInjectMode.fromId(
                 prefs.getString("$providerId.glossaryMode", defaults.glossaryMode.id)
             ),
             glossaryRawText = prefs.getString("$providerId.glossaryRawText", defaults.glossaryRawText).orEmpty(),
+            autoGlossaryExtractEnabled = prefs.getBoolean(
+                "$providerId.autoGlossaryExtractEnabled",
+                defaults.autoGlossaryExtractEnabled
+            ),
             visionContextEnabled = prefs.getBoolean("$providerId.visionContextEnabled", defaults.visionContextEnabled)
         )
     }
@@ -185,12 +197,15 @@ object TranslatorRegistry {
             .putBoolean("$id.historyContextEnabled", config.historyContextEnabled)
             .putInt("$id.historyMaxPages", config.historyMaxPages.coerceIn(0, TranslatorConfig.MAX_HISTORY_PAGES))
             .putInt("$id.historyTokenBudget", config.historyTokenBudget.coerceAtLeast(0))
+            .putBoolean("$id.historyChunkedResetEnabled", config.historyChunkedResetEnabled)
             .putString("$id.glossaryMode", config.glossaryMode.id)
             .putString("$id.glossaryRawText", config.glossaryRawText)
+            .putBoolean("$id.autoGlossaryExtractEnabled", config.autoGlossaryExtractEnabled)
             .putBoolean("$id.visionContextEnabled", config.visionContextEnabled)
             .apply()
         clearCache()
         clearTranslationHistory()
+        slidingHistory.setEvictionMode(evictionModeFor(config))
     }
 
     /**
@@ -199,6 +214,9 @@ object TranslatorRegistry {
     @Synchronized
     fun clearOnlineConfig(context: Context) {
         saveConfig(context, TranslatorConfig(providerId = PROVIDER_ONLINE, enabled = false))
+        glossaryDraftStore.clearAll()
+        glossaryDraftsLoaded = true
+        persistGlossaryDrafts(context)
     }
 
     @Synchronized
@@ -214,6 +232,67 @@ object TranslatorRegistry {
 
     @Synchronized
     fun translationHistorySize(): Int = slidingHistory.size()
+
+    @Synchronized
+    fun translationHistoryStats(): HistoryCacheStats = slidingHistory.cacheStats()
+
+    @Synchronized
+    fun pendingGlossaryDrafts(context: Context): List<GlossaryDraftEntry> =
+        ensureGlossaryDraftsLoaded(context).pendingDrafts()
+
+    @Synchronized
+    fun acceptGlossaryDraft(
+        context: Context,
+        src: String,
+        editedDst: String? = null,
+        editedNote: String? = null
+    ): String? {
+        val store = ensureGlossaryDraftsLoaded(context)
+        val line = store.acceptDraft(src, editedDst, editedNote) ?: return null
+        persistGlossaryDrafts(context)
+        return line
+    }
+
+    @Synchronized
+    fun ignoreGlossaryDraft(context: Context, src: String): Boolean {
+        val store = ensureGlossaryDraftsLoaded(context)
+        val changed = store.ignoreDraft(src)
+        if (changed) persistGlossaryDrafts(context)
+        return changed
+    }
+
+    @Synchronized
+    fun clearPendingGlossaryDrafts(context: Context) {
+        val store = ensureGlossaryDraftsLoaded(context)
+        store.clearPending()
+        persistGlossaryDrafts(context)
+    }
+
+    @Synchronized
+    private fun ensureGlossaryDraftsLoaded(context: Context): GlossaryDraftStore {
+        if (!glossaryDraftsLoaded) {
+            val raw = context.applicationContext
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_GLOSSARY_DRAFTS_JSON, null)
+            if (!raw.isNullOrBlank()) {
+                glossaryDraftStore.restoreFromJson(raw)
+            }
+            glossaryDraftsLoaded = true
+        }
+        return glossaryDraftStore
+    }
+
+    @Synchronized
+    private fun persistGlossaryDrafts(context: Context) {
+        context.applicationContext
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_GLOSSARY_DRAFTS_JSON, glossaryDraftStore.toJson())
+            .apply()
+    }
+
+    private fun evictionModeFor(config: TranslatorConfig): HistoryEvictionMode =
+        if (config.historyChunkedResetEnabled) HistoryEvictionMode.CHUNKED_RESET else HistoryEvictionMode.SLIDING
 
     fun closeOfflineTranslators() {
         offlineEngine.close()
@@ -281,6 +360,9 @@ object TranslatorRegistry {
             }
             memory
         }
+        val draftStore = withContext(Dispatchers.IO) {
+            if (config.autoGlossaryExtractEnabled) ensureGlossaryDraftsLoaded(context) else null
+        }
         return translateRegionsResolved(
             candidates = items,
             sourceLang = sourceLang,
@@ -295,7 +377,9 @@ object TranslatorRegistry {
             pageSignature = pageSignature,
             visionImageDataUrl = visionImageDataUrl,
             history = history,
-            historyGeneration = historyGeneration
+            historyGeneration = historyGeneration,
+            draftStore = draftStore,
+            onDraftsUpdated = { persistGlossaryDrafts(context) }
         )
     }
 
@@ -313,7 +397,8 @@ object TranslatorRegistry {
         isStillValid: () -> Boolean = { true },
         pageSignature: String? = null,
         visionImageDataUrl: String? = null,
-        history: SlidingTranslationHistory = slidingHistory
+        history: SlidingTranslationHistory = slidingHistory,
+        draftStore: GlossaryDraftStore? = null
     ): Result<RegionTranslationOutcome> {
         val historyGeneration = history.currentGeneration()
         val (engine, config) = resolveBuiltInEngine(providerId, onlineConfig, offline, online)
@@ -331,7 +416,8 @@ object TranslatorRegistry {
             pageSignature = pageSignature,
             visionImageDataUrl = visionImageDataUrl,
             history = history,
-            historyGeneration = historyGeneration
+            historyGeneration = historyGeneration,
+            draftStore = draftStore
         )
     }
 
@@ -363,6 +449,7 @@ object TranslatorRegistry {
             field(config.systemPrompt.hashCode().toString())
             field(config.systemPrompt)
             field(config.structuredJsonOutput.toString())
+            field(config.autoGlossaryExtractEnabled.toString())
             field(glossaryMode.id)
             field(glossaryFingerprint)
             glossary.toSortedMap().forEach { (key, value) ->
@@ -419,7 +506,9 @@ object TranslatorRegistry {
         pageSignature: String? = null,
         visionImageDataUrl: String? = null,
         history: SlidingTranslationHistory,
-        historyGeneration: Long
+        historyGeneration: Long,
+        draftStore: GlossaryDraftStore? = null,
+        onDraftsUpdated: () -> Unit = {}
     ): Result<RegionTranslationOutcome> {
         fun checkVersion() {
             if (!isStillValid()) throw CancellationException("stale_translation_version")
@@ -522,6 +611,7 @@ object TranslatorRegistry {
         var usedVision = false
         var usedPages = 0
         var usedTerms = 0
+        var extractedDraftCandidates: List<GlossaryDraftCandidate> = emptyList()
 
         items.forEachIndexed { index, item ->
             val key = normalizedKeys[index]
@@ -554,7 +644,11 @@ object TranslatorRegistry {
             )
             // 只保留每次实际请求的用量，不留存图像或历史正文。成功时最后一次即采用的版本。
             val result = if (engine is ConfigurableApiTranslator) {
-                engine.translateBatchWithContext(pendingRequest, config) { payload ->
+                engine.translateBatchWithContext(
+                    request = pendingRequest,
+                    config = config,
+                    onExtractedTerms = { terms -> extractedDraftCandidates = terms }
+                ) { payload ->
                     attemptedVision = attemptedVision || payload.usedVision
                     attemptedPages = maxOf(attemptedPages, payload.includedHistoryPages)
                     usedVision = payload.usedVision
@@ -634,8 +728,22 @@ object TranslatorRegistry {
                 translationsById = translationsById,
                 maxPages = config.historyMaxPages,
                 tokenBudget = config.historyTokenBudget,
-                expectedGeneration = historyGeneration
+                expectedGeneration = historyGeneration,
+                evictionMode = evictionModeFor(config),
+                chunkedLowWaterPages = 1
             )
+        }
+        val newGlossaryDraftCount = if (
+            isOnlineOpenAi &&
+            config.autoGlossaryExtractEnabled &&
+            draftStore != null &&
+            extractedDraftCandidates.isNotEmpty()
+        ) {
+            val added = draftStore.ingestCandidates(extractedDraftCandidates, mergedGlossaryTerms)
+            if (added > 0) onDraftsUpdated()
+            added
+        } else {
+            0
         }
         checkVersion()
         return Result.success(
@@ -652,7 +760,8 @@ object TranslatorRegistry {
                 attemptedVisionContext = attemptedVision,
                 attemptedHistoryPages = attemptedPages,
                 blockedRegionIds = blockedIds,
-                requestedInputsById = missingByNorm.values.associate { it.regionId to it.text }
+                requestedInputsById = missingByNorm.values.associate { it.regionId to it.text },
+                newGlossaryDraftCount = newGlossaryDraftCount
             )
         )
     }

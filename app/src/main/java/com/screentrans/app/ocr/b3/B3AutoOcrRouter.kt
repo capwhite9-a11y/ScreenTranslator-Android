@@ -14,6 +14,7 @@ import com.screentrans.app.ocr.B2FallbackReason
 import com.screentrans.app.ocr.B2FrameTelemetry
 import com.screentrans.app.ocr.OcrFrameStats
 import com.screentrans.app.ocr.TextBlockMerger
+import com.screentrans.app.ocr.comic.ComicLineFilter
 import com.screentrans.app.ocr.comic.GlowLettering
 import com.screentrans.app.ocr.comic.ReaderViewport
 import com.screentrans.app.ocr.comic.ComicRetryFrame
@@ -453,7 +454,7 @@ class B3AutoOcrRouter(
         val retries = ComicRetryFrame(bounds)
         return withContext(retries) {
             if (b2Families.size == 1) {
-                routeSingleB2Family(image, autoMeta, choice, b2Families.single(), targetLang, config, isStillValid)
+                routeSingleB2Family(image, autoMeta, choice, b2Families.single(), targetLang, config, isStillValid, retries)
             } else {
                 routeDualB2Auto(image, autoMeta, choice, targetLang, config, isStillValid, retries)
             }
@@ -620,7 +621,8 @@ class B3AutoOcrRouter(
         family: OcrModelFamily,
         targetLang: LangCode,
         config: B3RouterConfig,
-        isStillValid: () -> Boolean
+        isStillValid: () -> Boolean,
+        retries: ComicRetryFrame
     ): B3RouteResult {
         val prior = sessionMemory.snapshot()
         val bounds = meta.contentBoundsInFrame.intersect(PixelBox(0, 0, image.width, image.height))
@@ -628,11 +630,12 @@ class B3AutoOcrRouter(
 
         val detection = driver.detect(image, bounds, family, isStillValid)
         checkOcrFrame(isStillValid)
-        val lines = clipDetectedLines(detection.lines, bounds)
+        val lines = ComicLineFilter.joinColumns(clipDetectedLines(detection.lines, bounds), retries)
         if (lines.isEmpty()) {
             return emptyB2Result(choice, family, sharedDetectorUsed = detection.sharedDetector, detection = detection)
         }
 
+        retries.neighbors = lines.map { it.bounds }
         val recOut = driver.recognizeLines(image, lines, family, isStillValid)
         checkOcrFrame(isStillValid)
         check(recOut.texts.size == lines.size) { "B3 OCR batch length mismatch" }
@@ -694,7 +697,7 @@ class B3AutoOcrRouter(
 
         var detection = driver.detect(image, bounds, initialDetectFamily, isStillValid)
         checkOcrFrame(isStillValid)
-        var lines = clipDetectedLines(detection.lines, bounds)
+        var lines = ComicLineFilter.joinColumns(clipDetectedLines(detection.lines, bounds), retries)
         var totalDetectorMs = detection.detectorMs
         val sharedDetectorUsed = detection.sharedDetector || canShareDetector
 
@@ -702,7 +705,7 @@ class B3AutoOcrRouter(
             val altDetection = driver.detect(image, bounds, otherDetectFamily, isStillValid)
             checkOcrFrame(isStillValid)
             totalDetectorMs += altDetection.detectorMs
-            val altLines = clipDetectedLines(altDetection.lines, bounds)
+            val altLines = ComicLineFilter.joinColumns(clipDetectedLines(altDetection.lines, bounds), retries)
             if (altLines.isNotEmpty()) {
                 detection = altDetection
                 lines = altLines
@@ -761,7 +764,7 @@ class B3AutoOcrRouter(
                 val redetect = driver.detect(image, bounds, primaryFamily, isStillValid)
                 checkOcrFrame(isStillValid)
                 totalDetectorMs += redetect.detectorMs
-                val redetectedLines = clipDetectedLines(redetect.lines, bounds)
+                val redetectedLines = ComicLineFilter.joinColumns(clipDetectedLines(redetect.lines, bounds), retries)
                 if (redetectedLines.isNotEmpty()) {
                     detection = redetect
                     lines = redetectedLines
@@ -920,7 +923,7 @@ class B3AutoOcrRouter(
                         val redetect = driver.detect(image, bounds, primaryFamily, isStillValid)
                         checkOcrFrame(isStillValid)
                         totalDetectorMs += redetect.detectorMs
-                        val redetectedLines = clipDetectedLines(redetect.lines, bounds)
+                        val redetectedLines = ComicLineFilter.joinColumns(clipDetectedLines(redetect.lines, bounds), retries)
                         if (redetectedLines.isNotEmpty()) {
                             detection = redetect
                             lines = redetectedLines
@@ -1044,7 +1047,7 @@ class B3AutoOcrRouter(
             image = image,
             meta = meta,
             lines = lines,
-            texts = finalTexts,
+            readings = finalTexts,
             script = primaryFamily.primaryOcrScript(),
             hints = detection.hints,
             isStillValid = isStillValid
@@ -1095,13 +1098,14 @@ class B3AutoOcrRouter(
         image: ArgbImage,
         meta: FrameCaptureMetadata,
         lines: List<DetectorLineHint>,
-        texts: List<String>,
+        readings: List<String>,
         script: OcrScript,
         hints: ComicDetectorHints,
         isStillValid: () -> Boolean
     ): List<TextRegion> {
         checkOcrFrame(isStillValid)
-        val resolved = GlowLettering.resolvedLines(lines, texts)
+        val resolved = GlowLettering.resolvedLines(lines, readings)
+        val texts = ComicLineFilter.deduplicate(resolved, readings)
         val blocks = resolved.mapIndexedNotNull { id, line ->
             checkOcrFrame(isStillValid)
             val text = texts.getOrElse(id) { "" }.trim()
