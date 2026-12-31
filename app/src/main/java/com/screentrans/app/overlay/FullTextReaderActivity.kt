@@ -3,6 +3,7 @@ package com.screentrans.app.overlay
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.DialogInterface
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
@@ -14,6 +15,7 @@ import android.os.Bundle
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.ViewGroup.LayoutParams
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.HorizontalScrollView
@@ -22,11 +24,19 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.core.view.isVisible
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.textfield.TextInputEditText
+import com.google.android.material.textfield.TextInputLayout
+import com.screentrans.app.R
+import com.screentrans.app.translator.GlossaryDraftEntry
+import com.screentrans.app.translator.TranslatorRegistry
 import kotlin.math.roundToInt
 
 /**
@@ -45,6 +55,9 @@ class FullTextReaderActivity : AppCompatActivity() {
     private lateinit var filterCounts: ReaderFilterCounts
     private val filterChips = mutableMapOf<ReaderFilterMode, Button>()
     private lateinit var diagToggleButton: Button
+    private lateinit var draftButton: Button
+    private var draftListDialog: AlertDialog? = null
+    private var draftEditorDialog: AlertDialog? = null
     private lateinit var metaHeaderView: TextView
     private lateinit var cardsContainerView: LinearLayout
     private val density: Float get() = resources.displayMetrics.density
@@ -80,6 +93,10 @@ class FullTextReaderActivity : AppCompatActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // 弹窗有独立的焦点窗口，编辑或浏览期间不触发阅读页的回车 / 菜单关闭快捷键。
+        if (draftListDialog?.isShowing == true || draftEditorDialog?.isShowing == true) {
+            return super.dispatchKeyEvent(event)
+        }
         val action = FullTextReaderKeyPolicy.resolveKeyEvent(
             keyCode = event.keyCode,
             action = event.action,
@@ -116,6 +133,10 @@ class FullTextReaderActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        draftEditorDialog?.dismiss()
+        draftEditorDialog = null
+        draftListDialog?.dismiss()
+        draftListDialog = null
         FullTextReaderBridge.detachActivityFinish(sessionId)
         if (!isChangingConfigurations && !explicitCloseHandled && FullTextReaderBridge.isSessionActive(sessionId)) {
             explicitCloseHandled = true
@@ -270,6 +291,9 @@ class FullTextReaderActivity : AppCompatActivity() {
             showDividers = LinearLayout.SHOW_DIVIDER_MIDDLE
             dividerDrawable = GradientDrawable().apply { setSize(dp(6), 1) }
         }
+        draftButton = compactButton("") { showGlossaryDraftsDialog() }
+        row.addView(draftButton)
+        refreshDraftButton()
         for (mode in ReaderFilterMode.entries) {
             val count = when (mode) {
                 ReaderFilterMode.ALL -> filterCounts.all
@@ -290,6 +314,101 @@ class FullTextReaderActivity : AppCompatActivity() {
         row.addView(compactButton("复制译文") { copyVisibleCards(ReaderCopyFormat.TRANSLATIONS_ONLY) })
         row.addView(compactButton("复制双语") { copyVisibleCards(ReaderCopyFormat.BILINGUAL) })
         return HorizontalScrollView(this).apply { addView(row) }
+    }
+
+    private fun refreshDraftButton(): List<GlossaryDraftEntry> {
+        val drafts = TranslatorRegistry.pendingGlossaryDrafts(this)
+        draftButton.isVisible = drafts.isNotEmpty()
+        draftButton.text = getString(R.string.reader_glossary_drafts, drafts.size)
+        return drafts
+    }
+
+    private fun showGlossaryDraftsDialog() {
+        var drafts = refreshDraftButton()
+        if (drafts.isEmpty() || draftListDialog?.isShowing == true) return
+
+        val builder = MaterialAlertDialogBuilder(this)
+        val labels = mutableListOf<String>()
+        val adapter = ArrayAdapter(builder.context, android.R.layout.simple_list_item_1, labels)
+        val dialog = builder
+            .setAdapter(adapter, null)
+            .setNeutralButton(R.string.reader_glossary_clear) { _, _ ->
+                TranslatorRegistry.clearPendingGlossaryDrafts(this)
+                refreshDraftButton()
+                Toast.makeText(this, R.string.glossary_draft_cleared_toast, Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .create()
+
+        fun bindDrafts() {
+            dialog.setTitle(getString(R.string.glossary_draft_dialog_title, drafts.size))
+            labels.clear()
+            drafts.mapTo(labels) { getString(R.string.reader_glossary_row, it.seenCount, it.src, it.dst) }
+            adapter.notifyDataSetChanged()
+        }
+        bindDrafts()
+        draftListDialog = dialog
+        dialog.setOnDismissListener { if (draftListDialog === it) draftListDialog = null }
+        dialog.show()
+        // 手动处理点击，保留列表及其滚动位置，便于连续审核。
+        dialog.listView.setOnItemClickListener { _, _, position, _ ->
+            val entry = drafts.getOrNull(position) ?: return@setOnItemClickListener
+            showGlossaryDraftEditor(entry) {
+                drafts = refreshDraftButton()
+                if (drafts.isEmpty()) dialog.dismiss() else bindDrafts()
+            }
+        }
+    }
+
+    private fun showGlossaryDraftEditor(entry: GlossaryDraftEntry, onChanged: () -> Unit) {
+        if (draftEditorDialog?.isShowing == true) return
+        val builder = MaterialAlertDialogBuilder(this)
+        val fields = LinearLayout(builder.context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), 0)
+        }
+        fun addField(label: String, value: String): TextInputEditText {
+            val layout = TextInputLayout(builder.context).apply { hint = label }
+            val input = TextInputEditText(layout.context).apply {
+                setSingleLine()
+                setText(value)
+            }
+            layout.addView(input, LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+            fields.addView(layout, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            })
+            return input
+        }
+        val dst = addField(getString(R.string.reader_glossary_target), entry.dst)
+        val note = addField(getString(R.string.reader_glossary_note), entry.note)
+        val dialog = builder
+            .setTitle(getString(R.string.reader_glossary_edit_title, entry.src))
+            .setView(ScrollView(builder.context).apply { addView(fields) })
+            .setPositiveButton(R.string.reader_glossary_accept, null)
+            .setNeutralButton(R.string.reader_glossary_ignore) { _, _ ->
+                if (TranslatorRegistry.ignoreGlossaryDraft(this, entry.src)) {
+                    val message = getString(R.string.glossary_draft_ignored_toast, entry.src)
+                    Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+                }
+                onChanged()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+        draftEditorDialog = dialog
+        dialog.setOnDismissListener { if (draftEditorDialog === it) draftEditorDialog = null }
+        // 校验不通过时保留输入，允许就地修正。
+        dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+            val line = TranslatorRegistry.acceptAndPersistGlossaryDraft(
+                this, entry.src, editedDst = dst.text?.toString(), editedNote = note.text?.toString()
+            )
+            if (line == null) {
+                Toast.makeText(this, R.string.glossary_draft_invalid_toast, Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            dialog.dismiss()
+            onChanged()
+            Toast.makeText(this, R.string.reader_glossary_accepted_toast, Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun compactButton(label: String, action: () -> Unit) = modalActionButton(label, action).apply {

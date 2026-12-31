@@ -641,16 +641,17 @@ class B3AutoOcrRouter(
         check(recOut.texts.size == lines.size) { "B3 OCR batch length mismatch" }
 
         val regions = buildRegions(image, meta, lines, recOut.texts, family.primaryOcrScript(), detection.hints, isStillValid)
-        val (dominant, assessments) = B3LanguageClassifier.classifyPage(
+        val (dominant, assessments, votes) = B3LanguageClassifier.assessPage(
             regions.map { it.mergedSourceText },
             targetLang,
             config.smartSkipTargetEnabled,
-            prior.dominantLanguage
+            prior.dominantLanguage,
+            topBarRegionIndices(regions, topBarLineBoxes(lines, bounds))
         )
         checkOcrFrame(isStillValid)
-        maybeUpdateSessionMemory(family, dominant, assessments, isStillValid)
+        maybeUpdateSessionMemory(family, dominant, votes, isStillValid)
 
-        val isMixed = computeIsMixedPage(dominant, assessments, adoptedSecondaryLines = 0)
+        val isMixed = computeIsMixedPage(dominant, votes, adoptedSecondaryLines = 0)
         val summary = B3PageRouteSummary(
             choice,
             family,
@@ -721,21 +722,27 @@ class B3AutoOcrRouter(
         var primaryFamily: OcrModelFamily
         var sampledLineCount = 0
         var secondaryReOcrCount = 0
-        var adoptedSecondaryLines = 0
+        val adoptedSecondary = mutableSetOf<PixelBox>()
         var switchedThisPage = false
         var finalTexts: MutableList<String>
+
+        // Refine before selecting cold samples so even a small prepared fragment
+        // stays eligible. Supplemental crops have no matching JP detector index.
+        val koreanLines = if (hotPrimary == null && canShareDetector &&
+            !config.lowMemoryMode && detection.thermalLabel == "NORMAL") {
+            GlowLettering.refine(image, bounds, lines, isStillValid)
+        } else lines
+        val topBar = topBarLineBoxes(koreanLines, bounds)
+        val routingIndices = lines.indices.filter { lines[it].bounds !in topBar }
 
         if (hotPrimary == null) {
             // 冷启动：双模型抽样少量清晰且多样的文本行，绝不重复识别已抽样行
             // Original indices remain stable. A supplemental Korean crop is appended
             // and scored against an empty JP result, never against a different line.
-            val koreanLines = if (canShareDetector && !config.lowMemoryMode && detection.thermalLabel == "NORMAL") {
-                GlowLettering.refine(image, bounds, lines, isStillValid)
-            } else lines
             // Prepared joined fragments require a retry to become readable. Include
             // them in the same fixed-size sample before weaker fragments spend the cap.
-            val diverse = selectDiverseSampleIndices(lines, config.sampleLineCount)
-            val joined = lines.indices.filter { koreanLines[it].joinedFragments }
+            val diverse = selectDiverseSampleIndices(lines, routingIndices, config.sampleLineCount)
+            val joined = routingIndices.filter { koreanLines[it].joinedFragments }
             val sampleIndices = if (joined.isEmpty()) diverse else (joined + diverse).distinct().take(diverse.size).sorted()
             sampledLineCount = sampleIndices.size
             val sampledLines = sampleIndices.map { lines[it] }
@@ -822,7 +829,7 @@ class B3AutoOcrRouter(
                         ) {
                             finalTexts[lineIdx] = secText
                             secondaryReOcrCount++
-                            adoptedSecondaryLines++
+                            adoptedSecondary += lines[lineIdx].bounds
                         }
                     }
 
@@ -830,6 +837,7 @@ class B3AutoOcrRouter(
                     if (remainingBudget > 0) {
                         val suspiciousRemaining = remainingIndices
                             .filter { looksSuspiciousForLine(finalTexts[it], primaryFamily, lines[it].bounds) }
+                            .sortedBy { lines[it].bounds in topBar }
                             .take(remainingBudget)
                         if (suspiciousRemaining.isNotEmpty()) {
                             val secOut = driver.recognizeLines(
@@ -846,7 +854,7 @@ class B3AutoOcrRouter(
                                 val secText = secOut.texts[pos]
                                 if (shouldAdoptSecondaryLine(finalTexts[lineIdx], secText, primaryFamily, secondaryFamily)) {
                                     finalTexts[lineIdx] = secText
-                                    adoptedSecondaryLines++
+                                    adoptedSecondary += lines[lineIdx].bounds
                                 }
                             }
                         }
@@ -864,17 +872,20 @@ class B3AutoOcrRouter(
             telemetryAcc.add(priOut)
             finalTexts = priOut.texts.toMutableList()
 
-            val primaryScores = finalTexts.map { scoreCandidateText(it, primaryFamily) }
+            val primaryScores = routingIndices.map { scoreCandidateText(finalTexts[it], primaryFamily) }
             val avgPrimaryScore = primaryScores.average().toFloat()
+            // Local recovery can still read controls, after actual dialogue. They
+            // cannot trigger or suppress a page switch, or veto one after probing.
             val suspiciousIndices = finalTexts.indices.filter {
                 looksSuspiciousForLine(finalTexts[it], primaryFamily, lines[it].bounds)
-            }
-            val suspiciousRatio = suspiciousIndices.size.toFloat() / lines.size.toFloat()
-            val nativeHits = finalTexts.count { hasNativeScriptHit(it, primaryFamily) }
+            }.sortedBy { lines[it].bounds in topBar }
+            val suspiciousBody = suspiciousIndices.count { lines[it].bounds !in topBar }
+            val suspiciousRatio = suspiciousBody.toFloat() / routingIndices.size
+            val nativeHits = routingIndices.count { hasNativeScriptHit(finalTexts[it], primaryFamily) }
 
             val needsSanityProbe = avgPrimaryScore < SANITY_PROBE_MIN_AVG_SCORE ||
-                (suspiciousIndices.size >= 2 && suspiciousRatio >= SANITY_PROBE_SUSPICIOUS_RATIO) ||
-                (lines.size == 1 && suspiciousIndices.isNotEmpty()) ||
+                (suspiciousBody >= 2 && suspiciousRatio >= SANITY_PROBE_SUSPICIOUS_RATIO) ||
+                (routingIndices.size == 1 && suspiciousBody > 0) ||
                 nativeHits == 0
 
             if (needsSanityProbe) {
@@ -887,11 +898,16 @@ class B3AutoOcrRouter(
                 // never with an unrelated JP line. Reuse it on a successful switch.
                 if (probeLines.size != lines.size) retries.neighbors = probeLines.map { it.bounds }
                 val extraIndex = lines.size.takeIf { probeLines.size > lines.size && nativeHits == 0 }
-                val probeIndices = if (extraIndex == null) {
-                    selectProbeLineIndices(lines, finalTexts, primaryFamily, SANITY_PROBE_LINE_LIMIT)
-                } else {
-                    selectProbeLineIndices(lines, finalTexts, primaryFamily, SANITY_PROBE_LINE_LIMIT - 1) + extraIndex
+                // A JP detector's small corner fragment may now have a prepared
+                // Korean crop. Reconsider it before spending the two probe slots.
+                val probeCandidates = if (topBar.isEmpty() || probeLines === lines) routingIndices else {
+                    val probeBar = topBarLineBoxes(probeLines, bounds)
+                    lines.indices.filter { lines[it].bounds !in probeBar }
                 }
+                val probeLimit = if (extraIndex == null) SANITY_PROBE_LINE_LIMIT else SANITY_PROBE_LINE_LIMIT - 1
+                val probeIndices = selectProbeLineIndices(
+                    lines, probeCandidates, finalTexts, primaryFamily, probeLimit
+                ) + listOfNotNull(extraIndex)
                 sampledLineCount = probeIndices.size
                 val probeOut = driver.recognizeLines(
                     image,
@@ -905,6 +921,7 @@ class B3AutoOcrRouter(
 
                 val shouldSwitch = shouldSwitchPrimaryAfterProbe(
                     lines = probeLines,
+                    routingIndices = probeCandidates,
                     probeIndices = probeIndices,
                     primaryTexts = if (extraIndex == null) finalTexts else finalTexts + "",
                     secondaryProbeTexts = probeOut.texts,
@@ -959,7 +976,7 @@ class B3AutoOcrRouter(
                         // 免费复用已跑过的旧主模型结果挽救极少数原语种气泡
                         if (config.mixedScriptEnabled && !config.lowMemoryMode) {
                             val maxBudget = config.maxSecondaryReOcrLines.coerceAtLeast(0)
-                            for (lineIdx in oldPrimaryTexts.indices) {
+                            for (lineIdx in oldPrimaryTexts.indices.sortedBy { lines[it].bounds in topBar }) {
                                 if (secondaryReOcrCount >= maxBudget) break
                                 if ((looksSuspiciousForLine(switchedTexts[lineIdx], primaryFamily, lines[lineIdx].bounds) ||
                                         scoreCandidateText(switchedTexts[lineIdx], primaryFamily) < 0.35f) &&
@@ -972,7 +989,7 @@ class B3AutoOcrRouter(
                                 ) {
                                     switchedTexts[lineIdx] = oldPrimaryTexts[lineIdx]
                                     secondaryReOcrCount++
-                                    adoptedSecondaryLines++
+                                    adoptedSecondary += lines[lineIdx].bounds
                                 }
                             }
                         }
@@ -990,7 +1007,7 @@ class B3AutoOcrRouter(
                             ) {
                                 finalTexts[lineIdx] = secText
                                 secondaryReOcrCount++
-                                adoptedSecondaryLines++
+                                adoptedSecondary += lines[lineIdx].bounds
                             }
                         }
                     }
@@ -1014,7 +1031,7 @@ class B3AutoOcrRouter(
                             val secText = secOut.texts[pos]
                             if (shouldAdoptSecondaryLine(finalTexts[lineIdx], secText, primaryFamily, secondaryFamily)) {
                                 finalTexts[lineIdx] = secText
-                                adoptedSecondaryLines++
+                                adoptedSecondary += lines[lineIdx].bounds
                             }
                         }
                     }
@@ -1036,7 +1053,7 @@ class B3AutoOcrRouter(
                         val secText = secOut.texts[pos]
                         if (shouldAdoptSecondaryLine(finalTexts[lineIdx], secText, primaryFamily, secondaryFamily)) {
                             finalTexts[lineIdx] = secText
-                            adoptedSecondaryLines++
+                            adoptedSecondary += lines[lineIdx].bounds
                         }
                     }
                 }
@@ -1058,18 +1075,21 @@ class B3AutoOcrRouter(
         } else {
             prior.dominantLanguage
         }
-        val (dominant, assessments) = B3LanguageClassifier.classifyPage(
+        // A non-shared detector may have replaced all boxes on a model switch.
+        val finalTopBar = if (lines === koreanLines) topBar else topBarLineBoxes(lines, bounds)
+        val (dominant, assessments, votes) = B3LanguageClassifier.assessPage(
             regions.map { it.mergedSourceText },
             targetLang,
             config.smartSkipTargetEnabled,
-            classifierSessionHint
+            classifierSessionHint,
+            topBarRegionIndices(regions, finalTopBar)
         )
         checkOcrFrame(isStillValid)
 
         // 严禁过期帧写入会话记忆
-        maybeUpdateSessionMemory(primaryFamily, dominant, assessments, isStillValid)
+        maybeUpdateSessionMemory(primaryFamily, dominant, votes, isStillValid)
 
-        val isMixed = computeIsMixedPage(dominant, assessments, adoptedSecondaryLines)
+        val isMixed = computeIsMixedPage(dominant, votes, adoptedSecondary.count { it !in finalTopBar })
         val summary = B3PageRouteSummary(
             choice,
             primaryFamily,
@@ -1224,6 +1244,7 @@ class B3AutoOcrRouter(
 
     private fun shouldSwitchPrimaryAfterProbe(
         lines: List<DetectorLineHint>,
+        routingIndices: List<Int>,
         probeIndices: List<Int>,
         primaryTexts: List<String>,
         secondaryProbeTexts: List<String>,
@@ -1266,20 +1287,20 @@ class B3AutoOcrRouter(
             }
         fun area(i: Int) = lines[i].bounds.run { width.toLong() * height }
         val referenceArea = if (clearKorean) probeIndices.minOf { area(it) } else 0L
-        val primaryNativeHitsOutsideProbe = primaryTexts.indices.count { idx ->
+        val primaryNativeHitsOutsideProbe = routingIndices.count { idx ->
             if (idx in probeSet || !hasNativeScriptHit(primaryTexts[idx], primaryFamily)) return@count false
             if (!clearKorean) return@count true
             val p = analyzeTextProfile(primaryTexts[idx])
             area(idx) * 8 >= referenceArea && (p.kanaCount > 0 ||
                 (p.cjkCount >= 2 && p.cjkCount > 2 * (p.digitCount + p.latinCount)))
         }
-        val primaryNonSuspiciousCount = primaryTexts.indices.count { idx ->
+        val primaryNonSuspiciousCount = routingIndices.count { idx ->
             !looksSuspiciousForLine(primaryTexts[idx], primaryFamily, lines[idx].bounds)
         }
         if (primaryNativeHitsOutsideProbe >= 2 && primaryNativeHitsOutsideProbe >= secNativeHits) {
             return false
         }
-        if (primaryNativeHitsOutsideProbe > secNativeHits && primaryNonSuspiciousCount * 2 >= primaryTexts.size) {
+        if (primaryNativeHitsOutsideProbe > secNativeHits && primaryNonSuspiciousCount * 2 >= routingIndices.size) {
             return false
         }
         return true
@@ -1300,11 +1321,47 @@ class B3AutoOcrRouter(
         return secScore >= 0.60f && secScore >= priScore + ADOPT_MARGIN
     }
 
-    private fun selectDiverseSampleIndices(lines: List<DetectorLineHint>, requestedCount: Int): List<Int> {
-        val limit = requestedCount.coerceAtLeast(1).coerceAtMost(lines.size)
-        if (lines.size <= limit) return lines.indices.toList()
+    // ReaderViewport already removed bars with a visible seam. On an overlay
+    // without a seam, look for short horizontal controls in the outer corners
+    // or on a common row. Never crop pixels or remove a line from recognition.
+    private fun topBarLineBoxes(lines: List<DetectorLineHint>, bounds: PixelBox): Set<PixelBox> {
+        val band = minOf(bounds.height * 0.12f, bounds.width / 5f)
+        val edge = bounds.top + band
+        // An all-top crop or an isolated speck below a title is not body evidence.
+        val bodySpan = lines.asSequence()
+            .filter { !it.supplementalGlow && it.bounds.centerY > edge }
+            .maxOfOrNull { maxOf(it.bounds.width, it.bounds.height) } ?: return emptySet()
+        val candidates = lines.mapNotNull { line ->
+            val b = line.bounds
+            if (line.bubbleId != null || line.glowInput != null || line.glowBounds != null ||
+                line.joinedFragments || line.supplementalGlow || b.centerY > edge ||
+                b.height * 2 > band || b.height * 2 > bodySpan ||
+                b.width <= b.height || b.width > bounds.width / 3) null else b
+        }
+        return candidates.filterTo(mutableSetOf()) { b ->
+            minOf(b.left - bounds.left, bounds.right - b.right) <= 2 * b.height ||
+                candidates.any { other ->
+                    (other.left >= b.right || other.right <= b.left) &&
+                        kotlin.math.abs(other.centerY - b.centerY) <= minOf(other.height, b.height) / 2
+                }
+        }
+    }
 
-        val scored = lines.indices.map { idx ->
+    private fun topBarRegionIndices(regions: List<TextRegion>, topBar: Set<PixelBox>): Set<Int> {
+        if (topBar.isEmpty()) return emptySet()
+        return regions.indices.filterTo(mutableSetOf()) { i ->
+            val boxes = regions[i].sourceLineBoxesInFrame
+            boxes.isNotEmpty() && boxes.all { it in topBar }
+        }
+    }
+
+    private fun selectDiverseSampleIndices(
+        lines: List<DetectorLineHint>, candidates: List<Int>, requestedCount: Int
+    ): List<Int> {
+        val limit = requestedCount.coerceAtLeast(1).coerceAtMost(candidates.size)
+        if (candidates.size <= limit) return candidates
+
+        val scored = candidates.map { idx ->
             val line = lines[idx]
             val area = (line.bounds.width.toLong() * line.bounds.height.toLong()).coerceAtLeast(1L)
             val clarity = line.confidence.coerceIn(0.05f, 1f) * ln(1.0 + area.toDouble()).toFloat()
@@ -1353,16 +1410,17 @@ class B3AutoOcrRouter(
 
     private fun selectProbeLineIndices(
         lines: List<DetectorLineHint>,
+        candidates: List<Int>,
         primaryTexts: List<String>,
         primaryFamily: OcrModelFamily,
         limit: Int
     ): List<Int> {
-        val count = limit.coerceAtLeast(1).coerceAtMost(lines.size)
-        if (lines.size <= count) return lines.indices.toList()
+        val count = limit.coerceAtLeast(1).coerceAtMost(candidates.size)
+        if (candidates.size <= count) return candidates
 
         fun area(i: Int) = lines[i].bounds.run { width.toLong() * height }
-        val largest = lines.indices.maxOf { area(it) }
-        return lines.indices.sortedWith(
+        val largest = candidates.maxOf { area(it) }
+        return candidates.sortedWith(
             // A tiny blank or icon is weak evidence even if its decode is suspicious.
             compareByDescending<Int> { area(it) * 8 >= largest }
                 .thenByDescending { looksSuspiciousForLine(primaryTexts[it], primaryFamily, lines[it].bounds) }

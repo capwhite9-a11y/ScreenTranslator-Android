@@ -2,6 +2,7 @@ package com.screentrans.app.translator
 
 import com.screentrans.app.model.ApiProtocol
 import com.screentrans.app.model.GlossaryInjectMode
+import com.screentrans.app.model.GlossaryTerm
 import com.screentrans.app.model.LangCode
 import com.screentrans.app.model.TranslationItem
 import com.screentrans.app.model.TranslationRequest
@@ -15,6 +16,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -23,7 +25,8 @@ import org.junit.Test
  * P2 端到端接线回归测试：
  * 1. 自动术语草稿默认关闭且系统提示词前缀字节不变；开启后自动入队并过滤已存在正式术语与代词；
  * 2. 试译配置强制关闭 autoGlossaryExtractEnabled 与 historyChunkedResetEnabled，不污染草稿；
- * 3. 分块上下文重置通过 TranslatorRegistry 端到端生效，块内前缀稳定、超限回落低水位。
+ * 3. 分块上下文重置通过 TranslatorRegistry 端到端生效，块内前缀稳定、超限回落低水位；
+ * 4. 阅读页采纳草稿后下一页使用正式词条，清译文缓存时保留跨页历史。
  */
 class P2EnhancementWiringTest {
 
@@ -171,6 +174,143 @@ class P2EnhancementWiringTest {
         assertNotNull(sakuraLine)
         assertEquals("アリス->爱丽丝 # 主角", sakuraLine)
         assertEquals(1, TranslationGlossary.parse(sakuraLine!!).terms.size)
+    }
+
+    @Test
+    fun appendSakuraGlossaryLine_startsEmptyGlossaryWithoutLeadingNewline() {
+        val line = "アリス->爱丽丝 # 主角"
+        assertEquals(line, TranslatorRegistry.appendSakuraGlossaryLine("", line))
+        assertEquals(line, TranslatorRegistry.appendSakuraGlossaryLine(" \r\n\t ", line))
+    }
+
+    @Test
+    fun appendSakuraGlossaryLine_preservesExistingTextAndAddsOneNewline() {
+        val current = "# 地名\r\n王都\t帝都"
+        val line = "アリス->爱丽丝"
+        val updated = TranslatorRegistry.appendSakuraGlossaryLine(current, line)
+        assertEquals("$current\n$line", updated)
+        assertEquals(
+            listOf(GlossaryTerm("王都", "帝都"), GlossaryTerm("アリス", "爱丽丝")),
+            TranslationGlossary.parse(updated).terms
+        )
+    }
+
+    @Test
+    fun appendSakuraGlossaryLine_skipsOnlyExactWholeLinesAnywhere() {
+        val line = "アリス->爱丽丝"
+        val current = "王都->帝都\r\n$line\r\nルナ->露娜"
+        assertEquals(current, TranslatorRegistry.appendSakuraGlossaryLine(current, line))
+        val similar = "$line # 主角"
+        assertEquals("$similar\n$line", TranslatorRegistry.appendSakuraGlossaryLine(similar, line))
+    }
+
+    @Test
+    fun appendSakuraGlossaryLine_trimsTrailingWhitespaceEvenOnDuplicate() {
+        val current = "王都->帝都"
+        val padded = "$current  \r\n \t\n\n"
+        val line = "アリス->爱丽丝"
+        assertEquals("$current\n$line", TranslatorRegistry.appendSakuraGlossaryLine(padded, line))
+        assertEquals(current, TranslatorRegistry.appendSakuraGlossaryLine(padded, current))
+    }
+
+    @Test
+    fun invalidIgnoredAndClearedDraftsCannotProduceFormalLines() {
+        val store = GlossaryDraftStore()
+        val alice = GlossaryDraftCandidate("アリス", "爱丽丝")
+        val luna = GlossaryDraftCandidate("ルナ", "露娜")
+        store.ingestCandidates(listOf(luna, alice, alice))
+        assertEquals(listOf(alice.src, luna.src), store.pendingDrafts().map { it.src })
+        assertNull(store.acceptDraft(alice.src, editedDst = " "))
+        assertNull(store.acceptDraft(alice.src, editedNote = "主角\nルナ->露娜"))
+        assertEquals(2, store.pendingDrafts().size)
+        assertTrue(store.ignoreDraft(luna.src))
+        store.clearPending()
+        assertNull(store.acceptDraft(alice.src))
+        assertNull(store.acceptDraft(luna.src))
+        assertEquals(GlossaryDraftStatus.IGNORED, store.allDrafts().single().status)
+    }
+
+    @Test
+    fun acceptedDraftPreservesEnabledModesAndOtherSettings() {
+        val store = GlossaryDraftStore()
+        store.ingestCandidates(listOf(GlossaryDraftCandidate("アリス", "爱丽丝", "旧备注")))
+        val line = requireNotNull(store.acceptDraft("アリス", editedNote = ""))
+        assertEquals("アリス->爱丽丝", line)
+        val cfg = baseConfig(autoGlossaryExtractEnabled = true, historyChunkedResetEnabled = true)
+        for (mode in listOf(GlossaryInjectMode.MATCHING_ONLY, GlossaryInjectMode.FULL)) {
+            val current = cfg.copy(glossaryMode = mode)
+            val updated = TranslatorRegistry.withAcceptedGlossaryLine(current, line)
+            assertEquals(current.copy(glossaryRawText = line), updated)
+            assertEquals(updated, TranslatorRegistry.withAcceptedGlossaryLine(updated, line))
+        }
+    }
+
+    @Test
+    fun acceptedDraftRemainsReadableInExistingJsonGlossaries() {
+        val store = GlossaryDraftStore()
+        store.ingestCandidates(listOf(GlossaryDraftCandidate("アリス", "爱丽丝", "主角 \"Alice\"")))
+        val line = requireNotNull(store.acceptDraft("アリス"))
+        val existing = """{"source":"王都","target":"帝都","info":"地名","extra":42}"""
+        val config = baseConfig(glossaryRawText = "[\n  $existing\n]\n")
+        val updated = TranslatorRegistry.withAcceptedGlossaryLine(config, line)
+        assertTrue(updated.glossaryRawText.contains(existing))
+        val alice = GlossaryTerm("アリス", "爱丽丝", "主角 \"Alice\"")
+        assertEquals(
+            listOf(GlossaryTerm("王都", "帝都", "地名"), alice),
+            TranslationGlossary.parse(updated.glossaryRawText).terms
+        )
+        assertEquals(updated, TranslatorRegistry.withAcceptedGlossaryLine(updated, line))
+        val empty = TranslatorRegistry.withAcceptedGlossaryLine(config.copy(glossaryRawText = "[ ]"), line)
+        assertEquals(listOf(alice), TranslationGlossary.parse(empty.glossaryRawText).terms)
+    }
+
+    @Test
+    fun acceptedDraftEnablesMatchingOnNextPageAndCacheClearKeepsHistory() = runBlocking {
+        val store = GlossaryDraftStore()
+        val online = ConfigurableApiTranslator(defaultParseRetries = 0)
+        val cfg = baseConfig(autoGlossaryExtractEnabled = true, glossaryRawText = "王都->帝都\n")
+            .copy(glossaryMode = GlossaryInjectMode.OFF)
+        suspend fun translatePage(id: String, text: String, config: TranslatorConfig) =
+            TranslatorRegistry.translateRegionsWithCache(
+                items = listOf(TranslationItem(id, text)),
+                sourceLang = LangCode.JA,
+                targetLang = LangCode.ZH_CN,
+                onlineConfig = config,
+                offline = dummyOffline,
+                online = online,
+                pageSignature = id,
+                draftStore = store
+            ).getOrThrow()
+
+        server.enqueue(openAiOkResponse(
+            """{"translations":[{"id":"p1","translation":"爱丽丝来了"}],
+                "new_terms":[{"src":"アリス","dst":"爱丽丝"}]}"""
+        ))
+        server.enqueue(openAiOkResponse("""{"translations":[{"id":"p2","translation":"艾莉丝，等一下！"}]}"""))
+        TranslatorRegistry.clearTranslationHistory()
+        try {
+            assertEquals(1, translatePage("p1", "アリスが来た", cfg).newGlossaryDraftCount)
+            server.takeRequest()
+            val line = requireNotNull(store.acceptDraft("アリス", " 艾莉丝 ", " 主角 "))
+            val updated = TranslatorRegistry.withAcceptedGlossaryLine(cfg, line)
+            assertEquals(GlossaryInjectMode.MATCHING_ONLY, updated.glossaryMode)
+            assertEquals("王都->帝都\nアリス->艾莉丝 # 主角", updated.glossaryRawText)
+            assertTrue(store.pendingDrafts().isEmpty())
+            assertEquals(GlossaryDraftStatus.ACCEPTED, store.allDrafts().single().status)
+            assertNull(store.acceptDraft("アリス"))
+
+            TranslatorRegistry.clearCache()
+            assertEquals(1, TranslatorRegistry.translationHistorySize())
+            val next = translatePage("p2", "アリス、待って！", updated)
+            assertEquals(1, next.historyPagesUsed)
+            assertEquals(1, next.matchedGlossaryCount)
+            val messages = JSONObject(server.takeRequest().body.readUtf8()).getJSONArray("messages")
+            val last = messages.getJSONObject(messages.length() - 1).getString("content")
+            assertTrue(last.contains("アリス -> 艾莉丝 (主角)"))
+            assertFalse(last.contains("王都"))
+        } finally {
+            TranslatorRegistry.clearTranslationHistory()
+        }
     }
 
     @Test

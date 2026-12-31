@@ -1,9 +1,10 @@
 # ScreenTranslator-Android 后续优化路线图
 
-## 1. 边看边自动攒术语表（零额外请求 · 半自动草稿确认）
+## 1. 边看边自动攒术语表（零额外请求 · 半自动草稿确认）— 已完成接线与 MuMu 实拍
+- **状态**：✅ 核心协议、草稿箱持久化、API 配置页与全文阅读页快捷审核弹窗已全部落地（`618/618` 全量单测 + MuMu 实拍通过）；待真机/在线付费 API 连续翻页实测真实模型产出词条质量。
 - **目标**：在不增加额外 API 调用次数的前提下，阅读长篇日/韩漫时自动沉淀角色名、地名、组织名与固定称谓，配合 `2–3` 页短滑动历史替代高成本长历史窗口。
 - **协议设计（兼容现有结构化 JSON）**：
-  - 在 `OnlineTranslationContract.buildSystemContract()` 中增加可选开关 `autoGlossaryExtractEnabled`（默认关闭，保持原静态 Prompt Cache 前缀稳定）。
+  - 在 `OnlineTranslationContract.buildSystemContract()` 中增加可选开关 `autoGlossaryExtractEnabled`（默认关闭，保持原静态 Prompt Cache 前缀稳定），并由 `ApiTestClient.sampleConfig()` 强制在试译中关闭。
   - 开启时允许模型在原 JSON 响应中附带可选数组：
     ```json
     {
@@ -14,11 +15,12 @@
   - 缺失或非法的 `new_terms` 不影响主译文解析，严格做到向后兼容。
 - **客户端去噪与交互**：
   - 自动过滤已有术语、单字通用词、纯标点/数字、以及高频代词；
-  - 新候选写入本地「待确认术语草稿箱」（不直接静默覆盖用户正式术语表）；
-  - 用户在全文页或 API 设置页一键「采纳 / 忽略 / 改译名」，采纳后自动追加为 Sakura 格式并刷新缓存。
+  - 新候选写入本地「待确认术语草稿箱」（`GlossaryDraftStore` + `SharedPreferences` 持久化，不直接静默覆盖用户正式术语表）；
+  - 用户可在 API 设置页或全文阅读页（`FullTextReaderActivity` 横滑工具栏「术语草稿 (N)」）一键「采纳 / 改译名 / 忽略 / 清空待确认」；全文页采纳后直接持久化为 Sakura（或兼容既有 JSON）正式词条并自动启用 `MATCHING_ONLY`，同时保留当前跨页对话历史不中断上下文。
 
-## 2. 分块重置上下文窗口（提升长篇 Prompt Cache 命中率）
-- 将当前的每页滑动淘汰改为「攒到 `highWater`（如 5 页）后一次性截断回最近 `lowWater`（如 2 页）」，使连续 3 页内的历史消息前缀保持字节级一致，进一步降低在线 LLM 跨页输入成本。
+## 2. 分块重置上下文窗口（提升长篇 Prompt Cache 命中率）— 已完成接线与 MuMu 实拍
+- **状态**：✅ `SlidingTranslationHistory` 分块模式（`CHUNKED_RESET`）、`TranslatorRegistry` 接线（在线路径满页后回落至低水位 `1` 页）及 `ApiConfigActivity` 开关与命中统计展示均已落地并验收；待真实在线网关实测 `cached_tokens` 命中率。
+- 将当前的每页滑动淘汰改为「攒到 `maxPages` 后一次性截断回低水位」，使块内历史消息前缀保持字节级一致，进一步降低在线 LLM 跨页输入成本。
 
 ## 3. 端侧 B2 漫画 OCR 持续精调
 
@@ -41,11 +43,22 @@
 - **P2 模型选择与内存改造基线（保留原结论）**：
   - FullDebug 本地 ZIP 优先选择、重开与卸载恢复已验证通过（阶段基线 482 项单测）；MuMu 两轮 6 组热识别测试仅支持 Java 堆已用量下降，识别耗时与进程峰值内存（PSS/VmHWM）存在波动，仍待实体手机复核。
 
+### 阶段验收记录（2026-12-31 晚间最新进度）
+
+- **最新基线**：FullDebug 全量单测 **53 个套件、618/618 项通过**（0 失败 / 0 错误 / 0 跳过），原始 `.ort` 模型权重保持不变。
+- **已完成并验收（JVM 单测 + MuMu 12 实拍）**：
+  - **V5 OCR 后处理修复**：合入 `ComicLineFilter` 与 `B3AutoOcrRouter` / `BatchedCtcComicRecognizer` / `CtcPostProcessor` 精调（新增 10 项 `V5PostFilterTest`，保持基线 `.ort` 权重）；另定位并修复日文窄竖列单端受限时复识扩框跨过旋转纵横比导致丢弃留白的边界问题（新增 4 项 `ComicPreprocessorPaddingTest`）。
+  - **顶栏遮挡语种路由防护**：`B3AutoOcrRouter` / `B3LanguageClassifier` 在有效画幅顶部 ~12% 候选带识别疑似系统/图库工具栏并排除其对主语种采样、切换否决、页面投票与会话记忆的干扰，同时保护纯顶部页面、气泡正文与大号/Glow 效果字（新增 9 项 `B3TopBarLanguageRoutingTest`，MuMu 韩漫顶栏显露场景实测稳定命中 `KO_EN`）。
+  - **全文返回保护与阅读体验**：完成 `FullTextReturnGuard` 返回防误清层与 `FullTextReaderActivity` 筛选/一键复制/「术语草稿 (N)」快捷两级审核与采纳直存生效，MuMu 实拍 0 崩溃、0 `WindowLeaked`。
+  - **可选在线 OCR API 与暗色模式优化**：完成 `OnlineOcrCoordinator` / `OcrApiConfigActivity`（默认离线关闭）与 `res/values-night/colors.xml` 夜间对比度优化（MuMu 实测状态胶囊与术语解析绿字对比度达 `8.15:1`–`12.20:1`）。
+
 ### 下一阶段待办与持续精调项
 
+- [x] **图库顶栏遮挡导致语种误判**：已在 `B3AutoOcrRouter` / `B3LanguageClassifier` 落地顶栏排除与路由降权（9 项单测 + MuMu 韩漫顶栏显露实测命中 `KO_EN`），后续仍需在更多实体机型/图库 App 下补充复核。
+- [x] **全文返回后的悬浮层恢复**：已完成 `FullTextReturnGuard`（13 项单测 + MuMu 实测保留全部 3 处译文且翻页 `0.80 ms` 极速清屏）。
+- [x] **自动术语草稿箱 & 分块上下文重置全链路与 UI**：已完成模型、持久化、设置页与全文页双入口审核及 MuMu 实拍验收（12 项 `P2EnhancementWiringTest` + 11 项 `SlidingTranslationHistoryChunkedTest`）。
+- [ ] **真实在线 LLM 连续翻页端到端实测**：在真机/模拟器配置在线 API Key 后连续翻 5–6 页，验证真实模型产出的 `new_terms` 过滤质量与分块重置下的实际 `cached_tokens` 命中表现。
 - [ ] **实体 ARM64 手机验证**：在实体手机上实测原生推理性能、内存峰值、温升及持续翻页表现（MuMu 为 `x86_64` 转译，不代表实体手机验收完成）。
-- [ ] **图库顶栏遮挡导致语种误判**：排查顶部操作栏遮挡原图时 `AUTO` 沿用日文模型（`JP_ZH_EN`）的问题（见 `gallery_toolbar.png`、日志任务 5）。
-- [ ] **全文返回后的悬浮层恢复**：排查从横排全文返回阅读界面时图库操作栏重现触发清层、旧译文未自动恢复的问题（见 `restored.png`）。
-- [ ] **原包名同签名覆盖升级**：使用与旧版一致的签名对 `com.screentrans.app` 完成覆盖安装，核验既有设置、已下载模型与权限保留。
-- [ ] **扩展样本与在线 API 端到端验证**：覆盖更多画风、复杂网点底、密排拟声词、长条漫、多屏幕密度场景，以及真实在线 API 端到端流程。
-- [ ] **端侧检测/后处理与包体演进**：结合更多实拍样本调优 `DbNetBoxDecoder` 阈值（`dbNetThreshold` / `scoreThreshold`）与韩语 MAD 空格恢复；视真实样张反馈评估双输出头 `comic-text-detector`（显式气泡框 + 像素级字形分割掩膜）以及可选移除 ML Kit CJK OCR 以进一步压低 APK 体积至 ~20 MiB。
+- [ ] **原包名同签名覆盖升级（用户真机）**：在用户实体手机上使用与既有安装版一致的签名覆盖升级 `com.screentrans.app`，核验既有设置、已下载模型与权限保留。
+- [ ] **扩展样本与跨画风验证**：覆盖更多画风、复杂网点底、密排拟声词、长条漫、多屏幕密度场景，以及数据扩充后的日漫小字/促音微调门禁评估。
+- [ ] **端侧检测/后处理与包体演进**：结合更多实拍样本调优 `DbNetBoxDecoder` 阈值（`dbNetThreshold` / `scoreThreshold`）与韩语 MAD 空格恢复；视真机反馈评估双输出头 `comic-text-detector` 以及可选移除 ML Kit CJK OCR 以进一步压低 APK 体积至 ~20 MiB。

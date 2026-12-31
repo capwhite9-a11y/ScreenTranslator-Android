@@ -185,6 +185,15 @@
     <string name="glossary_draft_invalid_toast">译词格式无效，无法生成合法 Sakura 词条</string>
     <string name="glossary_draft_ignored_toast">已忽略术语「%1$s」</string>
     <string name="glossary_draft_cleared_toast">已清空待确认术语草稿</string>
+    <string name="reader_glossary_drafts">术语草稿 (%1$d)</string>
+    <string name="reader_glossary_row">%1$d 次 · %2$s → %3$s</string>
+    <string name="reader_glossary_edit_title">审核术语「%1$s」</string>
+    <string name="reader_glossary_target">译词</string>
+    <string name="reader_glossary_note">备注（可选）</string>
+    <string name="reader_glossary_accept">采纳并生效</string>
+    <string name="reader_glossary_ignore">忽略</string>
+    <string name="reader_glossary_clear">清空待确认</string>
+    <string name="reader_glossary_accepted_toast">已写入正式术语表，后续翻译自动生效</string>
 
     <string name="vision_context_title">视觉辅助翻译（实验性）</string>
     <string name="vision_privacy_hint">默认关闭。开启后，正式在线翻译会尝试发送裁剪并缩放的阅读区图片，可能产生额外费用。会排除系统栏和识别到的地址栏，无法确定裁剪范围时仅发送文字。图片仍可能包含未识别的界面内容，请避免在敏感页面开启。</string>

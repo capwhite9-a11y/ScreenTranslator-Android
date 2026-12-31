@@ -366,7 +366,28 @@ object B3LanguageClassifier {
         smartSkipTarget: Boolean = true,
         sessionDominant: DetectedRegionLanguage = DetectedRegionLanguage.UNKNOWN
     ): Pair<DetectedRegionLanguage, List<RegionLanguageAssessment>> {
-        val pageContext = buildPageContext(texts, sessionDominant)
+        val page = assessPage(texts, targetLang, smartSkipTarget, sessionDominant, emptySet())
+        return page.dominant to page.assessments
+    }
+
+    internal data class PageAssessment(
+        val dominant: DetectedRegionLanguage,
+        val assessments: List<RegionLanguageAssessment>,
+        val votes: List<RegionLanguageAssessment>
+    )
+
+    // Keep every region in input order for translation. A toolbar must not supply
+    // simplified-Chinese context for ambiguous body text such as 「先生」 either.
+    internal fun assessPage(
+        texts: List<String>,
+        targetLang: LangCode,
+        smartSkipTarget: Boolean,
+        sessionDominant: DetectedRegionLanguage,
+        excludedFromPage: Set<Int>
+    ): PageAssessment {
+        fun <T> votesOf(items: List<T>) = if (excludedFromPage.isEmpty()) items
+            else items.filterIndexed { index, _ -> index !in excludedFromPage }
+        val pageContext = buildPageContext(votesOf(texts), sessionDominant)
         val assessments = texts.map { text ->
             classifyRegion(
                 text = text,
@@ -375,8 +396,8 @@ object B3LanguageClassifier {
                 smartSkipTarget = smartSkipTarget
             )
         }
-        val dominant = resolvePageDominantLanguage(assessments)
-        return dominant to assessments
+        val votes = votesOf(assessments)
+        return PageAssessment(resolvePageDominantLanguage(votes), assessments, votes)
     }
 
     private fun resolvePageDominantLanguage(

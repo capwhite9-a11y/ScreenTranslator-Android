@@ -265,8 +265,10 @@ class BatchedCtcComicRecognizer(
                 checkOcrFrame(isStillValid)
                 val original = boxes[item.id.toInt()]
                 // Legacy logits packs retain their full-column crop contract.
-                val expanded = if (adaptive) CtcPostProcessor.retryCrop(original, neighbors, frame)
-                    else CtcPostProcessor.computeSafeColumnCrop(original, neighbors, null, frame)
+                val expanded = if (adaptive) {
+                    CtcPostProcessor.retryCrop(original, neighbors, frame,
+                        preserveVerticalEnds = script == OcrScript.JAPANESE && config.rotateVerticalLines)
+                } else CtcPostProcessor.computeSafeColumnCrop(original, neighbors, null, frame)
                 if (expanded.isEmpty || expanded.intersect(original) != original || expanded.intersect(frame) != expanded) continue
                 val (width, data) = crop(expanded)
                 try {

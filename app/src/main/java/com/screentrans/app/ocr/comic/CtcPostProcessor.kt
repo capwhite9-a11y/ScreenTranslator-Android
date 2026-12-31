@@ -202,7 +202,10 @@ object CtcPostProcessor {
 
     /** Small, scale-relative retry. Preserve the original 90-degree orientation
      * and respect the halfway mark in both row and column gaps. */
-    internal fun retryCrop(box: PixelBox, neighbors: List<PixelBox>, frame: PixelBox): PixelBox {
+    internal fun retryCrop(
+        box: PixelBox, neighbors: List<PixelBox>, frame: PixelBox,
+        preserveVerticalEnds: Boolean = false
+    ): PixelBox {
         val short = minOf(box.width, box.height)
         val pad = (short * 0.05f + 0.5f).toInt().coerceIn(1, 16)
         val vertical = box.height > box.width * 1.45f
@@ -215,8 +218,14 @@ object CtcPostProcessor {
             if (other.bottom <= box.top) crop = crop.copy(top = maxOf(crop.top, box.top - (box.top - other.bottom) / 2))
             if (other.top >= box.bottom) crop = crop.copy(bottom = minOf(crop.bottom, box.bottom + (other.top - box.bottom) / 2))
         }
-        if (vertical != (crop.height > crop.width * 1.45f)) return box
-        return crop
+        if (vertical == (crop.height > crop.width * 1.45f)) return crop
+        // At a frame edge or row midpoint a 12x18 column may only grow to
+        // 14x20, which would disable rotation. Keep the safe end margin at
+        // the original glyph scale. This subset cannot cross a neighbor.
+        if (preserveVerticalEnds && vertical && crop.intersect(box) == box) {
+            return crop.copy(left = box.left, right = box.right)
+        }
+        return box
     }
 
     /** An empty box means there is no safe crop retaining the visible column. */

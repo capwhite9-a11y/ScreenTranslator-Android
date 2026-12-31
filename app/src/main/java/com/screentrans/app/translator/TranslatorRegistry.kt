@@ -253,6 +253,52 @@ object TranslatorRegistry {
         return line
     }
 
+    internal fun appendSakuraGlossaryLine(existingRaw: String, sakuraLine: String): String {
+        val current = existingRaw.trimEnd()
+        if (sakuraLine.isBlank() || current.lineSequence().any { it == sakuraLine }) return current
+        return if (current.isEmpty()) sakuraLine else "$current\n$sakuraLine"
+    }
+
+    private fun appendAcceptedTerm(raw: String, sakuraLine: String): String {
+        val text = raw.removePrefix("\uFEFF").trim()
+        if (!text.startsWith('[') || !text.endsWith(']')) return appendSakuraGlossaryLine(raw, sakuraLine)
+
+        // JSON 解析器不会读取数组外的 Sakura 行。保留原数组中的字段和排版，只插入新词条。
+        val term = TranslationGlossary.parse(sakuraLine).terms.single()
+        if (term in TranslationGlossary.parse(raw).terms) return raw
+        val item = JSONObject().put("src", term.source).put("dst", term.target).put("note", term.note)
+        val prefix = raw.trimEnd().dropLast(1).trimEnd()
+        val separator = if (prefix.endsWith('[')) "" else ","
+        return "$prefix$separator$item]"
+    }
+
+    internal fun withAcceptedGlossaryLine(config: TranslatorConfig, sakuraLine: String): TranslatorConfig =
+        config.copy(
+            glossaryRawText = appendAcceptedTerm(config.glossaryRawText, sakuraLine),
+            glossaryMode = when (config.glossaryMode) {
+                GlossaryInjectMode.OFF -> GlossaryInjectMode.MATCHING_ONLY
+                else -> config.glossaryMode
+            }
+        )
+
+    @Synchronized
+    fun acceptAndPersistGlossaryDraft(
+        context: Context,
+        src: String,
+        editedDst: String? = null,
+        editedNote: String? = null
+    ): String? {
+        val line = acceptGlossaryDraft(context, src, editedDst, editedNote) ?: return null
+        val updated = withAcceptedGlossaryLine(loadConfig(context, PROVIDER_ONLINE), line)
+        // 只让译文缓存失效。完整的 saveConfig 还会清掉阅读中的跨页对话。
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString("$PROVIDER_ONLINE.glossaryRawText", updated.glossaryRawText)
+            .putString("$PROVIDER_ONLINE.glossaryMode", updated.glossaryMode.id)
+            .apply()
+        clearCache()
+        return line
+    }
+
     @Synchronized
     fun ignoreGlossaryDraft(context: Context, src: String): Boolean {
         val store = ensureGlossaryDraftsLoaded(context)
