@@ -782,6 +782,131 @@ class MangaInPlaceEngineTest {
     }
 
     @Test
+    fun openBottomAndRightDoNotPullTypesettingDownOntoPanelArt() {
+        val ink = 0xff101010.toInt()
+        val image = blankImage(240, 2100, ink)
+        val source = PixelBox(54, 1670, 120, 1886)
+        // 白底在下方接入页面白边，同时触及 ROI 底边与右边，泄漏率约 19%。
+        fillRect(image, 16, 1666, 196, 2100, -1)
+        fillRect(image, 190, 1950, 240, 2100, -1)
+        val art = PixelBox(75, 1956, 107, 2036)
+        fillRect(image, art.left, art.top, art.right, art.bottom, ink)
+        val safe = renderLeakingBubble(image, source, "面对第二天（我想", art)
+        assertTrue(safe.bottom <= source.bottom + 48)
+        assertTrue(safe.right <= source.right + 24)
+        assertTrue("闭合左边应保留", safe.left < source.left - 24)
+    }
+
+    @Test
+    fun singleTopLeakAlsoLimitsOversizedInkyRightFlank() {
+        val ink = 0xff101010.toInt()
+        val image = blankImage(800, 900, ink)
+        val source = PixelBox(616, 591, 681, 745)
+        // 只有顶部连通 ROI，右侧吞入的画作还未碰到 ROI 边界。
+        fillRect(image, 610, 440, 676, 570, -1)
+        fillRect(image, 590, 560, 750, 785, -1)
+        val art = PixelBox(712, 614, 742, 654)
+        fillRect(image, art.left, art.top, art.right, art.bottom, ink)
+        val safe = renderLeakingBubble(image, source, "不是 n。", art)
+        assertTrue(safe.top >= source.top - 43)
+        assertTrue(safe.right <= source.right + 24)
+    }
+
+    @Test
+    fun oversizedClosedContourWithRemoteInkKeepsCleanSideIntact() {
+        val ink = 0xff101010.toInt()
+        val image = blankImage(460, 380, ink)
+        val source = PixelBox(122, 112, 232, 262)
+        fillRect(image, 54, 80, 354, 292, -1)
+        val art = PixelBox(296, 134, 338, 196)
+        fillRect(image, art.left, art.top, art.right, art.bottom, ink)
+        val safe = renderLeakingBubble(image, source, "别过去！", art)
+        assertTrue(safe.right <= source.right + 31)
+        assertTrue("无异常墨迹的闭合边应保留", safe.left < source.left - 31)
+    }
+
+    private fun renderLeakingBubble(image: ArgbImage, source: PixelBox, text: String, art: PixelBox): PixelBox {
+        val column = source.copy(left = source.centerX - 12, right = source.centerX + 12)
+        val glyphs = drawSyntheticGlyphColumn(image, column, 0xff101010.toInt())
+        val region = makeRegion("leak", source, listOf(source), TextOrientation.VERTICAL, text)
+        val bubble = BubbleMaskDetector.detect(image, region)
+        val mask = requireNotNull(bubble.erodedMask) { bubble.reason + bubble.boundaryEvidence }
+        for (y in source.top until source.bottom) for (x in source.left until source.right) {
+            assertTrue("原文区 ($x,$y) 不应被裁掉", mask.isInside(x, y))
+        }
+        val item = renderSynthetic(image, region, false)
+        assertEquals(item.region.fallbackReason, RegionStatus.TYPESET_READY, item.region.status)
+        val typeset = requireNotNull(item.region.typesetBoundsInFrame)
+        assertEquals(mask.bounds, item.region.bubbleMask?.bounds)
+        assertEquals(typeset, typeset.intersect(mask.bounds))
+        assertNull(bubble.boundaryEvidence, art.intersect(mask.bounds))
+        assertNull(art.intersect(typeset))
+        val patch = requireNotNull(item.patchArgb)
+        val bounds = requireNotNull(item.patchScreenBox)
+        assertNull(art.intersect(bounds))
+        for ((x, y) in glyphs) assertEquals(-1, patch.getPixel(x - bounds.left, y - bounds.top))
+        return mask.bounds
+    }
+
+    @Test
+    fun unchangedShortNonCjkFragmentsNeverEraseOrTypeset() {
+        val image = blankImage(280, 240, 0xff101010.toInt())
+        val box = PixelBox(98, 96, 182, 144)
+        drawSyntheticHorizontalGlyphs(image, box, -1)
+        val original = image.pixels.copyOf()
+        for ((source, translation) in listOf("mc" to "mc", "X" to "x", " OK! " to "ok。", "ABC" to "abc", "×" to "×")) {
+            val region = makeRegion("icon", box, listOf(box), TextOrientation.HORIZONTAL, translation)
+                .copy(rawOcrText = source, mergedSourceText = source)
+            val item = renderSynthetic(image, region, false)
+            assertEquals(source, RegionStatus.FALLBACK_UNRELIABLE_TEXT, item.region.status)
+            assertNull(item.patchArgb)
+            assertNull(item.patchScreenBox)
+            assertNull(item.region.glyphMask)
+            assertNull(item.region.typesetBoundsInFrame)
+            assertTrue(item.lines.isEmpty())
+            assertTrue(original.contentEquals(image.pixels))
+        }
+    }
+
+    @Test
+    fun threeKoreanCaptionsStillRenderAlongsideAnUnchangedWatermark() {
+        val image = blankImage(480, 800, -1)
+        val effects = listOf("두근" to "扑通", "갸웃?" to "歪头？", "쿵" to "咚")
+        val regions = (effects + ("mc" to "mc")).mapIndexed { i, (source, translation) ->
+            val top = 100 + i * 180
+            val box = PixelBox(165, top, 315, top + 72)
+            drawSyntheticHorizontalGlyphs(image, box, 0xff101010.toInt())
+            makeRegion("sfx$i", box, listOf(box), TextOrientation.HORIZONTAL, translation, RegionRole.SFX_OR_DISPLAY)
+                .copy(rawOcrText = source, mergedSourceText = source)
+        }
+        val items = MangaInPlaceEngine.buildRenderFrameFromArgb(
+            image, defaultMeta(image.width, image.height), regions, "offline", DisplayMode.MANGA_INPLACE,
+            false, 1.5f, ::measureWidth, ::lineHeight
+        ).items
+        val captions = items.filter { it.region.status == RegionStatus.SFX_CAPTION }
+        assertEquals(effects.map { it.second }, captions.map { it.lines.single().text })
+        assertTrue(items.all { it.patchArgb == null })
+        assertEquals(RegionStatus.FALLBACK_UNRELIABLE_TEXT, items.last().region.status)
+        assertTrue(items.last().lines.isEmpty())
+    }
+
+    @Test
+    fun cjkNamesAndChangedShortTranslationsStillTypeset() {
+        val image = blankImage(320, 260, 0xff101010.toInt())
+        drawOval(image, 160, 130, 104, 72, -1)
+        val box = PixelBox(108, 110, 212, 150)
+        drawSyntheticHorizontalGlyphs(image, box, 0xff101010.toInt())
+        for ((source, translation) in listOf("好" to "好", "かな" to "かな", "쿵" to "쿵",
+                "Luna" to "Luna", "ok" to "好", "X" to "Y")) {
+            val region = makeRegion("text", box, listOf(box), TextOrientation.HORIZONTAL, translation)
+                .copy(rawOcrText = source, mergedSourceText = source)
+            val item = renderSynthetic(image, region, false)
+            assertEquals(source, RegionStatus.TYPESET_READY, item.region.status)
+            assertNotNull(item.patchArgb)
+        }
+    }
+
+    @Test
     fun glyphGrazingBubbleInnerEdgeStillErasesCleanlyWithoutDamagingBlackOutline() {
         val w = 240
         val h = 240

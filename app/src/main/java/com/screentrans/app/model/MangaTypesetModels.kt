@@ -195,16 +195,26 @@ class Mask2D(
     fun widestHorizontalSpanAt(globalY: Int, threshold: Int = 128): IntRange? {
         val ly = globalY - originY
         if (ly !in 0 until height) return null
-        val rowOffset = ly * width
+        return widestSpan(ly * width, 1, width, originX, threshold)
+    }
+
+    /** 指定全局横坐标处最长的连续垂直区间，返回包含两端的全局 y 坐标。 */
+    fun widestVerticalSpanAt(globalX: Int, threshold: Int = 128): IntRange? {
+        val lx = globalX - originX
+        if (lx !in 0 until width) return null
+        return widestSpan(lx, width, height, originY, threshold)
+    }
+
+    private fun widestSpan(offset: Int, stride: Int, length: Int, origin: Int, threshold: Int): IntRange? {
         var bestStart = -1
         var bestLen = 0
         var runStart = -1
-        for (lx in 0 until width) {
-            val inside = (alpha[rowOffset + lx].toInt() and 0xFF) >= threshold
+        for (i in 0 until length) {
+            val inside = (alpha[offset + i * stride].toInt() and 0xFF) >= threshold
             if (inside) {
-                if (runStart < 0) runStart = lx
+                if (runStart < 0) runStart = i
             } else if (runStart >= 0) {
-                val len = lx - runStart
+                val len = i - runStart
                 if (len > bestLen) {
                     bestLen = len
                     bestStart = runStart
@@ -213,13 +223,13 @@ class Mask2D(
             }
         }
         if (runStart >= 0) {
-            val len = width - runStart
+            val len = length - runStart
             if (len > bestLen) {
                 bestLen = len
                 bestStart = runStart
             }
         }
-        return if (bestLen > 0) (originX + bestStart)..(originX + bestStart + bestLen - 1) else null
+        return if (bestLen > 0) (origin + bestStart) until (origin + bestStart + bestLen) else null
     }
 }
 
@@ -324,13 +334,15 @@ data class TextRegion(
 )
 
 /**
- * 单行已排版的中文文本（屏幕坐标系）
+ * 屏幕坐标系下的一行或一列。x 始终为左边缘，竖排时基线属于首字，widthPx 为列宽。
  */
 data class TypesetLine(
     val text: String,
     val xInScreen: Float,
     val baselineYInScreen: Float,
-    val widthPx: Float
+    val widthPx: Float,
+    val isVertical: Boolean = false,
+    val charStepPx: Float = 0f
 )
 
 /**

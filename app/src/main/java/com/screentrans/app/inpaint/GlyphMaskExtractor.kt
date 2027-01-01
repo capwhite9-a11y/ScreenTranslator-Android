@@ -19,6 +19,10 @@ object GlyphMaskExtractor {
     private const val CANDIDATE: Byte = 2
     private const val CONNECTED: Byte = 3
 
+    private const val NO_INK: Byte = 0
+    private const val INK: Byte = 1
+    private const val FAINT_INK: Byte = 2
+
     fun extract(
         image: ArgbImage,
         region: TextRegion,
@@ -170,24 +174,31 @@ object GlyphMaskExtractor {
                 }
             }
         }
-        val weak = BooleanArray(roiSize) { i ->
-            insideEroded[i] && when (detectorState?.get(i)) {
-                STRONG, CONNECTED -> true
-                CANDIDATE -> false
-                else -> pixelContrast[i] >= edgeThreshold || pixelColorDiff[i] >= edgeThreshold + 1
+        // 纯色底上单独跟踪极浅的灰边。不能用低对比度噪声把字芯与独立线稿连在一起。
+        val inkClasses = ByteArray(roiSize) { i ->
+            if (!insideEroded[i]) NO_INK else when (detectorState?.get(i)) {
+                STRONG, CONNECTED -> INK
+                CANDIDATE -> NO_INK
+                else -> when {
+                    pixelContrast[i] >= edgeThreshold || pixelColorDiff[i] >= edgeThreshold + 1 -> INK
+                    solid && pixelColorDiff[i] >= 3 -> FAINT_INK
+                    else -> NO_INK
+                }
             }
         }
+        val markPad = (1.5f * density).roundToInt().coerceIn(3, 6)
         val visited = BooleanArray(roiSize)
         val keptGlyph = BooleanArray(roiSize)
         for (start in seedMask.indices) {
-            if (!seedMask[start] || !weak[start] || visited[start]) continue
+            val inkKind = inkClasses[start]
+            if (!seedMask[start] || inkKind == NO_INK || visited[start]) continue
             var head = 0
             var tail = 0
             var borderContactCount = 0
             var outsideSeedCount = 0
             var insideSeedCount = 0
             var hasCore = false
-            var hasStrong = false
+            var strongCount = 0
             var touchesText = false
             var left = roiW
             var top = roiH
@@ -207,7 +218,7 @@ object GlyphMaskExtractor {
                     touchesText = isInsideAnyBox(roi.left + x, roi.top + y, rawLineBoxes)
                 }
                 if (!seedMask[i]) outsideSeedCount++ else insideSeedCount++
-                if (detectorState?.get(i) == STRONG) hasStrong = true
+                if (detectorState?.get(i) == STRONG) strongCount++
                 if (pixelContrast[i] >= coreThreshold || pixelColorDiff[i] >= coreThreshold + 2) {
                     hasCore = true
                 }
@@ -218,7 +229,7 @@ object GlyphMaskExtractor {
                     val next = ny * roiW + nx
                     if (nx !in 0 until roiW || ny !in 0 until roiH || !insideEroded[next]) {
                         pixelTouchesBorder = true
-                    } else if (weak[next] && !visited[next]) {
+                    } else if (inkClasses[next] == inkKind && !visited[next]) {
                         visited[next] = true
                         queue[tail++] = next
                     }
@@ -244,13 +255,27 @@ object GlyphMaskExtractor {
             val detachedMark = longSide <= estimatedGlyphSize && tail >= 2 && (
                 longSide <= shortSide * 6 || (tightNearLine && longSide <= shortSide * 12)
             )
-            if (!isExternalBorderLine && (touchesText || detachedMark) &&
-                (solid || hasCore || hasStrong || tail > 1)
-            ) {
+            // 跨出行邻域的长线始终受保护。行内细竖笔可能比字宽长，需结合检测器强前景占比。
+            val longRule = solid && longSide > estimatedGlyphSize && longSide > shortSide * 6 &&
+                (outsideSeedCount > 0 || (shortSide <= 3 && strongCount * 2 < tail))
+            // 单像素浊点、框外半字和低对比度笔画只在行框近邻放行，不能接触安全边界。
+            val nearbyMark = solid && borderContactCount == 0 && nearLineDist < markPad && (
+                (longSide <= estimatedGlyphSize && longSide <= shortSide * 12) ||
+                    (longSide <= estimatedGlyphSize + markPad && longSide <= shortSide * 3)
+            )
+            val keep = when {
+                isExternalBorderLine || longRule -> false
+                inkKind == FAINT_INK -> nearbyMark
+                else -> nearbyMark || ((touchesText || detachedMark) && (solid || hasCore || strongCount > 0 || tail > 1))
+            }
+            if (keep) {
                 for (j in 0 until tail) {
                     val px = queue[j]
                     if (insideEroded[px]) keptGlyph[px] = true
                 }
+            } else if (inkKind == FAINT_INK && (longRule || isExternalBorderLine)) {
+                // 即便只有极淡的装饰线，也禁止随周围字形膨胀被擦除。
+                for (j in 0 until tail) inkClasses[queue[j]] = INK
             }
         }
 
@@ -306,7 +331,7 @@ object GlyphMaskExtractor {
                     if (nx in 0 until workW && ny in 0 until workH) {
                         val wIdx = ny * workW + nx
                         // 严格限制在 erodedMask 安全内区（保护黑框与人物线稿），完整覆盖笔画外围抗锯齿灰边
-                        if (insideEroded[wIdx] && (!weak[wIdx] || keptGlyph[wIdx])) {
+                        if (insideEroded[wIdx] && (inkClasses[wIdx] != INK || keptGlyph[wIdx])) {
                             dilatedCore[wIdx] = true
                         }
                     }

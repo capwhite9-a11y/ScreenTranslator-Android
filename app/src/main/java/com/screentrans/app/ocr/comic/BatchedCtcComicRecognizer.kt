@@ -50,6 +50,38 @@ internal fun isBetterKoreanSfxResult(current: CtcDecodeResult, candidate: CtcDec
         (candidate.text.length > current.text.length && candidate.meanConfidence >= current.meanConfidence - 0.04f)
 }
 
+// The first-pass tensor has no bucket padding yet. Bright green at all four
+// corners rules out ordinary dark panels without scanning or copying the ROI.
+private fun RecognitionJobItem.hasLightCorners(): Boolean {
+    val plane = inputData.size / 3
+    return inputData[plane] > 0.5f && inputData[plane + normalizedWidthPx - 1] > 0.5f &&
+        inputData[2 * plane - normalizedWidthPx] > 0.5f && inputData[2 * plane - 1] > 0.5f
+}
+
+private fun String.hasOcrArtifacts() = any { it in "\uFFFD□■◇◆↑↓|_#@" || it.isISOControl() }
+
+private fun preferInvertedRead(old: CtcDecodeResult, next: CtcDecodeResult, script: OcrScript): Boolean {
+    val text = next.text
+    if (next.meanConfidence < 0.70f || text.hasOcrArtifacts() || text.none(Char::isLetter)) return false
+    if (script == OcrScript.KOREAN && !KoreanSfxPreprocessor.containsHangul(text)) return false
+    if (script == OcrScript.JAPANESE || script == OcrScript.CHINESE) {
+        val cjk = text.count { it in '\u3041'..'\u30ff' || it in '\u3400'..'\u9fff' }
+        if (cjk == 0 || cjk < text.count { it in 'a'..'z' || it in 'A'..'Z' }) return false
+    }
+    if (text.length >= 3 && text.all { it == text.first() }) return false
+    if (old.text.isBlank()) return true
+    // Inversion can restore an entire phrase from one spurious glyph. Normal
+    // edge retries only allow one missing glyph at either end of a stable line.
+    if (old.text.hasOcrArtifacts()) {
+        return text.count(Char::isLetter) >= old.text.count(Char::isLetter) &&
+            next.meanConfidence >= old.meanConfidence - 0.03f
+    }
+    if (old.glyphs.size > 1) return CtcPostProcessor.preferRetry(old, next)
+    if (old.meanConfidence >= 0.70f && old.text !in text) return false
+    return next.meanConfidence >= old.meanConfidence + 0.08f ||
+        (old.meanConfidence < 0.70f && text.count(Char::isLetter) >= 2 && next.meanConfidence >= 0.75f)
+}
+
 // On white paper with dark strokes, lift mid-tone dots into the background.
 // Only the bounded retry tensor is modified. Leave muted or dark panels alone.
 internal fun reduceScreenTone(data: FloatArray): Boolean {
@@ -252,36 +284,54 @@ class BatchedCtcComicRecognizer(
                 }
             }
             val adaptive = config.recognizerOutputIsProbabilities
-            val candidates = items.asSequence().filter { item ->
+            val candidates = if (retries >= limit) emptyList() else items.mapNotNull { item ->
+                if (item.id in recovered) return@mapNotNull null
                 val old = decoded.getValue(item.id)
-                item.id !in recovered && old.glyphs.isNotEmpty() &&
+                val edgeRetry = old.glyphs.isNotEmpty() &&
                     (old.needsEdgeReOcr || adaptive && old.meanConfidence < 0.70f) &&
                     // A lone digit or Latin fragment on a CJK probe is often an
                     // icon. Reserve the frame budget for plausible text.
                     (!adaptive || old.glyphs.size > 1 || old.text.any { it.isLetter() && it.code > 127 })
-            }.sortedBy { decoded.getValue(it.id).meanConfidence }.take(limit - retries)
+                val line = lines[item.id.toInt()]
+                val darkBox = if (adaptive && line.glowInput == null && line.glowBounds == null &&
+                    !line.joinedFragments && !item.hasLightCorners() &&
+                    (old.meanConfidence < 0.70f || old.glyphs.size <= 1 || old.text.isBlank() || old.text.hasOcrArtifacts())
+                ) {
+                    checkOcrFrame(isStillValid)
+                    line.bounds.intersect(frame)?.takeIf { isDarkBackgroundLightTextCrop(image, it) }
+                } else null
+                if (!edgeRetry && darkBox == null) null else item to darkBox
+            }.sortedBy { decoded.getValue(it.first.id).meanConfidence }.take(limit - retries)
             val neighbors = retryFrame?.neighbors?.takeIf { it.isNotEmpty() } ?: boxes
-            for (item in candidates) {
+            for ((item, darkBox) in candidates) {
                 checkOcrFrame(isStillValid)
                 val original = boxes[item.id.toInt()]
-                // Legacy logits packs retain their full-column crop contract.
-                val expanded = if (adaptive) {
+                // Spend one shared retry on the original, inverted line OR an edge crop.
+                val expanded = darkBox ?: if (adaptive) {
                     CtcPostProcessor.retryCrop(original, neighbors, frame,
                         preserveVerticalEnds = script == OcrScript.JAPANESE && config.rotateVerticalLines)
                 } else CtcPostProcessor.computeSafeColumnCrop(original, neighbors, null, frame)
-                if (expanded.isEmpty || expanded.intersect(original) != original || expanded.intersect(frame) != expanded) continue
-                val (width, data) = crop(expanded)
+                if (darkBox == null && (expanded.isEmpty || expanded.intersect(original) != original ||
+                        expanded.intersect(frame) != expanded)) continue
+                val (width, data) = if (darkBox != null) {
+                    val inverted = invertCropToLightBackground(image, darkBox)
+                    cropAndNormalizeLine(inverted, PixelBox(0, 0, inverted.width, inverted.height),
+                        height, config.rotateVerticalLines, pool)
+                } else crop(expanded)
                 try {
-                    if (adaptive) {
+                    val old = decoded.getValue(item.id)
+                    if (adaptive && darkBox == null) {
                         val mixedColumn = script == OcrScript.JAPANESE &&
-                            CtcPostProcessor.weakMixedColumn(decoded.getValue(item.id), original)
+                            CtcPostProcessor.weakMixedColumn(old, original)
                         if (!mixedColumn || !reduceScreenTone(data)) enhanceWeakLine(data)
                     }
                     if (expanded == original && data.contentEquals(item.inputData)) continue
                     val retry = RecognitionJobItem(item.id, width, data)
                     spendRetry()
                     val next = execute(B2RecognitionScheduler.planBuckets(listOf(retry))).getValue(item.id)
-                    if (CtcPostProcessor.preferRetry(decoded.getValue(item.id), next)) decoded[item.id] = next
+                    val better = if (darkBox != null) preferInvertedRead(old, next, script)
+                        else CtcPostProcessor.preferRetry(old, next)
+                    if (better) decoded[item.id] = next
                 } finally {
                     pool.release(data)
                 }

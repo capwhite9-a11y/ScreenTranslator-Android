@@ -26,6 +26,8 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import com.screentrans.app.capture.FrameCoordinateMapper
+import com.screentrans.app.inpaint.BubbleTypesetter
 import com.screentrans.app.model.DebugPreviewStage
 import com.screentrans.app.model.DisplayMode
 import com.screentrans.app.model.InPlaceRenderFrame
@@ -35,6 +37,7 @@ import com.screentrans.app.model.Point2i
 import com.screentrans.app.model.RegionStatus
 import com.screentrans.app.model.TranslatedOverlayBlock
 import com.screentrans.app.translator.TranslationContentFilter
+import java.util.IdentityHashMap
 import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.hypot
@@ -43,7 +46,7 @@ import kotlin.math.roundToInt
 /**
  * 三窗口协同覆盖层（零阻断漫画阅读交互）：
  * 1. 主渲染层（本 View 自身）：全屏透传（FLAG_NOT_TOUCHABLE），单次 onDraw 以同一窗口原点原子绘制局部修复补丁、中文原位嵌字与同帧调试图层；
- * 2. 紧凑可点击顶部控制条窗口：独立 WRAP_CONTENT 窗口贴顶部安全区居中，仅控制条本身消费点击；
+ * 2. 紧凑可点击控制条窗口：默认贴顶部安全区居中，自动避让嵌字与旁注，仅控制条本身消费点击；
  * 3. 可滚动「横排全文」逐段原文对照模态窗口：仅用户主动点开时挂载，关闭即卸载不拦截任何阅读手势。
  */
 class TranslationOverlayView(
@@ -121,6 +124,7 @@ class TranslationOverlayView(
     private var mainWindowParams: WindowManager.LayoutParams? = null
     private var mainAttached = false
     private var toolbarAttached = false
+    private var pendingToolbarBox: PixelBox? = null
     private var readerAttached = false
     private var lastInsets: WindowInsets? = null
     private val bubbleSlicePool = mutableListOf<BubbleSliceHost>()
@@ -131,6 +135,7 @@ class TranslationOverlayView(
     private var pendingLegacyContent: LegacyContent? = null
     private var activePatches: List<CachedBitmap> = emptyList()
     private var activePatchesByItemIndex: Map<Int, CachedBitmap> = emptyMap()
+    private var textMaskClips: Map<InPlaceRenderItem, Path> = emptyMap()
     private var debugOriginalRoiBitmaps: List<CachedBitmap> = emptyList()
     private var debugGlyphMaskBitmaps: List<CachedBitmap> = emptyList()
 
@@ -356,7 +361,13 @@ class TranslationOverlayView(
 
     init {
         this.alpha = 1f
+        // With tight bubble windows the main view can be GONE during a rotation.
+        toolbarWindow.setOnApplyWindowInsetsListener { view, insets ->
+            updateToolbarPosition(syncLayout = true)
+            view.onApplyWindowInsets(insets)
+        }
         toolbarWindow.viewTreeObserver.addOnPreDrawListener {
+            pendingToolbarBox = null
             onOccupiedScreenBoxesChanged?.invoke()
             true
         }
@@ -463,6 +474,7 @@ class TranslationOverlayView(
         visibility = GONE
         hideAllSliceWindows(clearSpecs = true)
         toolbarWindow.visibility = GONE
+        pendingToolbarBox = null
         readerWindow.visibility = GONE
         windowManager?.let(::detachReaderWindow)
         readerCards.removeAllViews()
@@ -502,9 +514,9 @@ class TranslationOverlayView(
             toolbarWindow.visibility = GONE
             readerWindow.visibility = VISIBLE
         } else {
+            updatePeekToggleUi()
             updateToolbarPosition(syncLayout = true)
             toolbarWindow.visibility = VISIBLE
-            updatePeekToggleUi()
             if (peekHidden) {
                 visibility = GONE
                 hideAllSliceWindows(clearSpecs = false)
@@ -554,8 +566,12 @@ class TranslationOverlayView(
         return Point2i(screenLocation[0], screenLocation[1])
     }
 
+    // WindowManager commits the move asynchronously. Exclude the target immediately,
+    // then use the actual screen coordinates from the toolbar's next pre-draw.
+    private fun toolbarBoxOnScreen(): PixelBox = pendingToolbarBox ?: viewBoxOnScreen(toolbarWindow)
+
     /**
-     * 仅返回自有 UI 控件（顶部控制条、调试 HUD），不包含漫画气泡译文框。
+     * 仅返回自有 UI 控件（控制条、调试 HUD），不包含漫画气泡译文框。
      * 用于纯净截图后的内容过滤，避免二次点击翻译时把已恢复显示的旧译文气泡误过滤为自有浮层。
      */
     fun getChromeScreenBoxes(): List<PixelBox> {
@@ -565,7 +581,7 @@ class TranslationOverlayView(
         }
         return buildList {
             if (toolbarAttached && toolbarWindow.visibility == VISIBLE) {
-                viewBoxOnScreen(toolbarWindow).takeUnless { it.isEmpty }?.let(::add)
+                toolbarBoxOnScreen().takeUnless { it.isEmpty }?.let(::add)
             }
             if (currentFrame?.debugEnabled == true) {
                 lastDebugHudBox?.takeUnless { it.isEmpty }?.let(::add)
@@ -580,7 +596,7 @@ class TranslationOverlayView(
         }
         return buildList {
             if (toolbarAttached && toolbarWindow.visibility == VISIBLE) {
-                viewBoxOnScreen(toolbarWindow).takeUnless { it.isEmpty }?.let(::add)
+                toolbarBoxOnScreen().takeUnless { it.isEmpty }?.let(::add)
             }
             val frame = currentFrame
             if (frame != null && frame.displayMode == DisplayMode.MANGA_INPLACE) {
@@ -750,6 +766,8 @@ class TranslationOverlayView(
     private fun replaceCachedBitmaps(frame: InPlaceRenderFrame) {
         val patches = mutableListOf<CachedBitmap>()
         val patchesByIndex = mutableMapOf<Int, CachedBitmap>()
+        val clips = IdentityHashMap<InPlaceRenderItem, Path>()
+        val mapper = FrameCoordinateMapper(frame.meta)
         val rois = mutableListOf<CachedBitmap>()
         val masks = mutableListOf<CachedBitmap>()
         try {
@@ -763,6 +781,7 @@ class TranslationOverlayView(
                         val cached = CachedBitmap(patchBox, patch.toAndroidBitmap())
                         patches.add(cached)
                         patchesByIndex[index] = cached
+                        buildTextMaskClip(item, mapper)?.let { clips[item] = it }
                     }
                     if (frame.debugEnabled) {
                         val roi = item.debugOriginalRoiArgb
@@ -785,6 +804,7 @@ class TranslationOverlayView(
         recycleCachedBitmaps()
         activePatches = patches
         activePatchesByItemIndex = patchesByIndex
+        textMaskClips = clips
         debugOriginalRoiBitmaps = rois
         debugGlyphMaskBitmaps = masks
     }
@@ -793,6 +813,7 @@ class TranslationOverlayView(
         recycleBitmaps(activePatches, debugOriginalRoiBitmaps, debugGlyphMaskBitmaps)
         activePatches = emptyList()
         activePatchesByItemIndex = emptyMap()
+        textMaskClips = emptyMap()
         debugOriginalRoiBitmaps = emptyList()
         debugGlyphMaskBitmaps = emptyList()
         debugOpaqueControlBitmap?.takeUnless { it.isRecycled }?.recycle()
@@ -840,18 +861,54 @@ class TranslationOverlayView(
         drawSingleInPlaceText(canvas, item)
     }
 
+    // 字体的实际墨迹和反色描边可能伸出测量框。每帧只为排版框附近建立一次裁剪路径，
+    // 保留遮罩内部的孔洞和分镜线，连续完整行合成一个矩形。
+    private fun buildTextMaskClip(item: InPlaceRenderItem, mapper: FrameCoordinateMapper): Path? {
+        val mask = item.region.bubbleMask ?: return null
+        val bounds = item.region.typesetBoundsInFrame ?: return null
+        val margin = ceil(minOf(bounds.width, bounds.height) * 0.2f).toInt().coerceAtLeast(1)
+        val box = bounds.expand(margin, margin).intersect(mask.bounds) ?: return null
+        val path = Path()
+        fun addRun(left: Int, top: Int, right: Int, bottom: Int) {
+            val (l, t) = mapper.rawFramePointToScreen(left.toFloat(), top.toFloat())
+            val (r, b) = mapper.rawFramePointToScreen(right.toFloat(), bottom.toFloat())
+            path.addRect(l, t, r, b, Path.Direction.CW)
+        }
+        var fullStart = box.top
+        for (y in box.top until box.bottom) {
+            var x = box.left
+            while (x < box.right && mask.isInside(x, y)) x++
+            if (x == box.right) continue
+            if (fullStart < y) addRun(box.left, fullStart, box.right, y)
+            fullStart = y + 1
+            if (x > box.left) addRun(box.left, y, x, y + 1)
+            while (x < box.right) {
+                while (x < box.right && !mask.isInside(x, y)) x++
+                val start = x
+                while (x < box.right && mask.isInside(x, y)) x++
+                if (x > start) addRun(start, y, x, y + 1)
+            }
+        }
+        if (fullStart < box.bottom) addRun(box.left, fullStart, box.right, box.bottom)
+        return path
+    }
+
     private fun drawSingleInPlaceText(canvas: Canvas, item: InPlaceRenderItem) {
         if (item.lines.isEmpty() || (item.region.status != RegionStatus.TYPESET_READY &&
                 item.region.status != RegionStatus.SFX_CAPTION)) return
         inPlaceTextPaint.clearShadowLayer()
-        inPlaceTextPaint.textAlign = Paint.Align.LEFT
         inPlaceTextPaint.textSize = item.fontSizePx
+        val metrics = if (item.lines.any { it.isVertical }) inPlaceTextPaint.fontMetrics else null
         val strokeColor = item.textStrokeColor
         val strokeWidth = item.textStrokeWidthPx
         val clipBox = (if (item.region.status == RegionStatus.SFX_CAPTION) {
             item.screenTypesetBox
         } else item.screenBubbleBounds)?.takeUnless { it.isEmpty }
-        if (clipBox != null) {
+        val maskClip = textMaskClips[item]
+        if (maskClip != null) {
+            canvas.save()
+            canvas.clipPath(maskClip)
+        } else if (clipBox != null) {
             canvas.save()
             canvas.clipRect(
                 (clipBox.left - 2).toFloat(),
@@ -861,18 +918,37 @@ class TranslationOverlayView(
             )
         }
         for (line in item.lines) {
+            val glyphs = if (line.isVertical) BubbleTypesetter.graphemes(line.text) else null
+            inPlaceTextPaint.textAlign = if (line.isVertical) Paint.Align.CENTER else Paint.Align.LEFT
+            // CENTER 由 Paint 按每个字形的实际宽度对齐，不能再减去半个 measureText。
+            val centerX = line.xInScreen + line.widthPx * 0.5f
+            val firstBaseline = if (line.isVertical && metrics != null) {
+                BubbleTypesetter.centeredVerticalBaseline(
+                    line.baselineYInScreen, line.charStepPx, metrics.ascent, metrics.descent
+                )
+            } else line.baselineYInScreen
+            fun drawLine() {
+                if (glyphs == null) {
+                    canvas.drawText(line.text, line.xInScreen, firstBaseline, inPlaceTextPaint)
+                    return
+                }
+                glyphs.forEachIndexed { index, glyph ->
+                    val baseline = firstBaseline + index * line.charStepPx
+                    canvas.drawText(glyph, centerX, baseline, inPlaceTextPaint)
+                }
+            }
             if (strokeColor != null && strokeWidth > 0f) {
                 inPlaceTextPaint.style = Paint.Style.STROKE
                 inPlaceTextPaint.strokeWidth = strokeWidth
                 inPlaceTextPaint.strokeJoin = Paint.Join.ROUND
                 inPlaceTextPaint.color = strokeColor
-                canvas.drawText(line.text, line.xInScreen, line.baselineYInScreen, inPlaceTextPaint)
+                drawLine()
             }
             inPlaceTextPaint.style = Paint.Style.FILL
             inPlaceTextPaint.color = item.textColor
-            canvas.drawText(line.text, line.xInScreen, line.baselineYInScreen, inPlaceTextPaint)
+            drawLine()
         }
-        if (clipBox != null) {
+        if (maskClip != null || clipBox != null) {
             canvas.restore()
         }
     }
@@ -1236,7 +1312,7 @@ class TranslationOverlayView(
         )
         val safe = safeScreenBounds(fullScreenBounds())
         val toolbarBox = if (toolbarAttached && toolbarWindow.visibility == VISIBLE) {
-            viewBoxOnScreen(toolbarWindow)
+            toolbarBoxOnScreen()
         } else {
             PixelBox(0, 0, 0, 0)
         }
@@ -1251,7 +1327,7 @@ class TranslationOverlayView(
             (safe.left + dp(6)).toFloat(),
             (safe.right - hudW - dp(6)).coerceAtLeast((safe.left + dp(6)).toFloat())
         )
-        val hudTop = if (!toolbarBox.isEmpty) {
+        val hudTop = if (!toolbarBox.isEmpty && toolbarBox.centerY <= safe.centerY) {
             (toolbarBox.bottom + dp(6)).toFloat()
         } else {
             (safe.top + dp(52)).toFloat()
@@ -1301,13 +1377,16 @@ class TranslationOverlayView(
         val full = fullScreenBounds()
         val safe = safeScreenBounds(full)
         val toolbarBox = if (toolbarAttached && toolbarWindow.visibility == VISIBLE) {
-            viewBoxOnScreen(toolbarWindow)
+            toolbarBoxOnScreen()
         } else {
             PixelBox(0, 0, 0, 0)
         }
-        val barBottom = if (!toolbarBox.isEmpty) toolbarBox.bottom else safe.top + dp(46)
-        val textTop = (barBottom + dp(6)).coerceIn(safe.top, safe.bottom)
-        val layoutBounds = PixelBox(safe.left, textTop, safe.right, safe.bottom)
+        val layoutBounds = if (!toolbarBox.isEmpty && toolbarBox.centerY > safe.centerY) {
+            safe.copy(bottom = (toolbarBox.top - dp(6)).coerceIn(safe.top, safe.bottom))
+        } else {
+            val barBottom = if (!toolbarBox.isEmpty) toolbarBox.bottom else safe.top + dp(46)
+            safe.copy(top = (barBottom + dp(6)).coerceIn(safe.top, safe.bottom))
+        }
         if (layoutBounds == plannedBounds && density == plannedDensity && planned.isNotEmpty()) return
         plannedBounds = layoutBounds
         plannedDensity = density
@@ -1412,36 +1491,70 @@ class TranslationOverlayView(
         }
     }
 
-    private fun updateToolbarPosition(syncLayout: Boolean) {
-        val safe = safeScreenBounds(fullScreenBounds())
-        val nextY = safe.top + dp(6)
-        // In landscape the centered toolbar may obscure the source effect itself.
-        val frame = currentFrame
-        val affected = frame?.items.orEmpty().filter {
-            it.region.status == RegionStatus.SFX_CAPTION && it.screenSourceBox.top < nextY + dp(42)
-        }
-        var nextX = 0
-        if (affected.isNotEmpty() && safe.width > safe.height) {
-            val unspecified = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
-            toolbarWindow.measure(unspecified, unspecified)
-            val half = (toolbarWindow.measuredWidth + 1) / 2
-            val center = fullScreenBounds().centerX
-            val positions = listOf(center, safe.left + half + dp(6), safe.right - half - dp(6))
-            val chosen = positions.firstOrNull { cx ->
-                val box = PixelBox(cx - half, nextY, cx + half, nextY + toolbarWindow.measuredHeight)
-                box.intersect(safe) == box && frame?.items.orEmpty().none {
-                    it.screenSourceBox.intersect(box) != null || it.screenTypesetBox?.intersect(box) != null
-                }
+    private fun toolbarTextBoxes(landscape: Boolean): List<PixelBox> {
+        val frame = currentFrame ?: return emptyList()
+        val inPlace = frame.displayMode == DisplayMode.MANGA_INPLACE
+        val stage = if (frame.debugEnabled) frame.debugPreviewStage else DebugPreviewStage.FINAL_TYPESET
+        if (peekHidden || stage == DebugPreviewStage.ERASE_ONLY ||
+            (inPlace && stage != DebugPreviewStage.FINAL_TYPESET)) return emptyList()
+        return buildList {
+            for (item in frame.items) {
+                if (item.lines.isEmpty()) continue
+                val caption = item.region.status == RegionStatus.SFX_CAPTION
+                if (!caption && (!inPlace || item.region.status != RegionStatus.TYPESET_READY)) continue
+                val text = item.screenTypesetBox?.takeUnless { it.isEmpty }
+                    ?: item.screenBubbleBounds?.takeUnless { it.isEmpty } ?: item.screenSourceBox
+                add(text)
+                // Preserve the landscape protection for the original effect beside its caption.
+                if (caption && landscape && item.screenSourceBox != text) add(item.screenSourceBox)
             }
-            if (chosen != null) nextX = chosen - center
         }
-        if (toolbarParams.y == nextY && toolbarParams.x == nextX) return
+    }
+
+    private fun updateToolbarPosition(syncLayout: Boolean) {
+        if (!hasRenderableContent()) return
+        val full = fullScreenBounds()
+        val safe = safeScreenBounds(full)
+        if (safe.isEmpty) return
+        toolbarWindow.measure(
+            MeasureSpec.makeMeasureSpec(safe.width, MeasureSpec.AT_MOST),
+            MeasureSpec.makeMeasureSpec(safe.height, MeasureSpec.AT_MOST)
+        )
+        val topMargin = minOf(dp(6), safe.height - toolbarWindow.measuredHeight)
+        val target = OverlayToolbarPlacement.chooseBounds(
+            safe.copy(top = safe.top + topMargin),
+            toolbarWindow.measuredWidth, toolbarWindow.measuredHeight,
+            toolbarTextBoxes(safe.width > safe.height)
+        )
+        // Gravity.TOP | CENTER_HORIZONTAL uses offsets relative to the full window.
+        val nextX = target.left - (full.left + (full.width - target.width) / 2)
+        val nextY = target.top - full.top
+        val nextWidth = if (target.width == safe.width) safe.width else WindowManager.LayoutParams.WRAP_CONTENT
+        val oldX = toolbarParams.x
+        val oldY = toolbarParams.y
+        val oldWidth = toolbarParams.width
+        if (oldY == nextY && oldX == nextX && oldWidth == nextWidth) {
+            // A WRAP_CONTENT badge can resize in place between two frames.
+            if (pendingToolbarBox != null || toolbarWindow.width != target.width || toolbarWindow.height != target.height) {
+                pendingToolbarBox = target
+            }
+            return
+        }
         toolbarParams.x = nextX
         toolbarParams.y = nextY
-        if (syncLayout && toolbarAttached && toolbarWindow.isAttachedToWindow) {
-            windowManager?.let { wm ->
-                runCatching { wm.updateViewLayout(toolbarWindow, toolbarParams) }
+        toolbarParams.width = nextWidth
+        if (syncLayout && toolbarAttached) {
+            val wm = windowManager ?: return
+            try {
+                wm.updateViewLayout(toolbarWindow, toolbarParams)
+            } catch (_: RuntimeException) {
+                toolbarParams.x = oldX
+                toolbarParams.y = oldY
+                toolbarParams.width = oldWidth
+                return
             }
+            pendingToolbarBox = target
+            onOccupiedScreenBoxesChanged?.invoke()
         }
     }
 
@@ -1636,7 +1749,8 @@ class TranslationOverlayView(
                 append("\n裁剪原因：$it")
             }
             if (d != null && d.perLineAvailableWidthsPx.isNotEmpty()) {
-                append("\n逐行可用宽(px)：${d.perLineAvailableWidthsPx.joinToString(",")}")
+                val label = if (item.lines.firstOrNull()?.isVertical == true) "逐列可用高" else "逐行可用宽"
+                append("\n${label}(px)：${d.perLineAvailableWidthsPx.joinToString(",")}")
             }
             if (d != null && d.rawRecognizerLineCount > 0) {
                 append("\n原始识别行数：${d.rawRecognizerLineCount}")

@@ -48,6 +48,10 @@ object BubbleMaskDetector {
     private const val MIN_ROI_PAD = 80
     private const val ROI_PAD_X_FACTOR = 1.2f
     private const val ROI_PAD_Y_FACTOR = 0.8f
+    private const val LEFT = 1
+    private const val RIGHT = 2
+    private const val TOP = 4
+    private const val BOTTOM = 8
 
     private const val STEP_MAX_CHANNEL_TOL = 20
     private const val STEP_RGB_L1_TOL = 46
@@ -62,6 +66,10 @@ object BubbleMaskDetector {
     private const val CONTOUR_EDGE_RGB_DIST_SQ = 625 // 25^2
 
     private const val DARK_BG_LUMINANCE_THRESHOLD = 0.20
+    private const val MIN_INK_PIXELS = 24
+
+    private fun isInk(luma: Int, bg: Int, darkBackground: Boolean): Boolean =
+        (if (darkBackground) luma - bg else bg - luma) >= 36
 
     fun computeUnrecognizedInkRatio(
         image: ArgbImage,
@@ -77,12 +85,11 @@ object BubbleMaskDetector {
         var outside = 0
         for (y in bounds.top until bounds.bottom) for (x in bounds.left until bounds.right) {
             if (!erodedMask.isInside(x, y)) continue
-            val delta = fastLuma(image.getPixel(x, y)) - bg
-            if ((if (isDarkBackground) delta else -delta) < 36) continue
+            if (!isInk(fastLuma(image.getPixel(x, y)), bg, isDarkBackground)) continue
             total++
             if (boxes.none { x in it.left until it.right && y in it.top until it.bottom }) outside++
         }
-        return if (total < 24) 0f else outside.toFloat() / total
+        return if (total < MIN_INK_PIXELS) 0f else outside.toFloat() / total
     }
 
     fun detect(
@@ -222,19 +229,19 @@ object BubbleMaskDetector {
                 }
                 var onBorder = false
                 if (lx == 0) {
-                    sidesMask = sidesMask or 1
+                    sidesMask = sidesMask or LEFT
                     onBorder = true
                 }
                 if (lx == roiW - 1) {
-                    sidesMask = sidesMask or 2
+                    sidesMask = sidesMask or RIGHT
                     onBorder = true
                 }
                 if (ly == 0) {
-                    sidesMask = sidesMask or 4
+                    sidesMask = sidesMask or TOP
                     onBorder = true
                 }
                 if (ly == roiH - 1) {
-                    sidesMask = sidesMask or 8
+                    sidesMask = sidesMask or BOTTOM
                     onBorder = true
                 }
                 if (onBorder) borderPixels++
@@ -450,6 +457,14 @@ object BubbleMaskDetector {
                     }
                 }
                 ownedInterior = keepComponentsOverlapping(partitioned, roiW, roiH, srcLeft, srcTop, srcRight, srcBottom)
+            } else {
+                // 邻框中心在气泡外也可能有部分文字伸入。腐蚀前剔除交叠区，避免补丁和排版侵入邻框。
+                for (other in activeOtherBoxes) {
+                    for (gy in other.top until other.bottom) {
+                        val row = (gy - roi.top) * roiW
+                        ownedInterior.fill(false, row + other.left - roi.left, row + other.right - roi.left)
+                    }
+                }
             }
         }
 
@@ -461,23 +476,63 @@ object BubbleMaskDetector {
         val leakedSides = chosen.touchedSidesMask.countOneBits()
         val leakRatio = chosen.borderPixels.toDouble() / roiPerimeter
         var effectiveInterior = ownedInterior
-        val isOpenOrLeaked = leakedSides >= 3 || leakRatio > 0.22
+        val hasSevereLeak = leakedSides >= 3 || leakRatio > 0.22
         val cropNotes = ArrayList<String>(4)
         if (activeOtherBoxes.isNotEmpty() && ownedInterior !== filledInterior) {
             cropNotes.add("voronoi_partition")
         }
-        if (isOpenOrLeaked) {
-            if (region.role == RegionRole.SFX_OR_DISPLAY) {
-                return unsafe(
-                    finalBgColor = seedColor,
-                    isDark = isDarkBg,
-                    reason = "complex_bg:sfx_boundary_leak",
-                    boundaryEvidence = "contour=open_leaked,sides=$leakedSides,leak=${"%.2f".format(leakRatio)},coloredHits=$coloredContourHits"
-                )
+        if (hasSevereLeak && region.role == RegionRole.SFX_OR_DISPLAY) {
+            return unsafe(
+                finalBgColor = seedColor,
+                isDark = isDarkBg,
+                reason = "complex_bg:sfx_boundary_leak",
+                boundaryEvidence = "contour=open_leaked,sides=$leakedSides,leak=${"%.2f".format(leakRatio)},coloredHits=$coloredContourHits"
+            )
+        }
+
+        // 任一侧碰到 ROI 就限制该侧。严重泄漏阈值只用于背景分类，不能拿来判断排版边界。
+        val clampPadX = (sourceBox.width * 0.28f).roundToInt().coerceIn(24, 48)
+        val clampPadY = (sourceBox.height * 0.28f).roundToInt().coerceIn(24, 48)
+        var clampSides = chosen.touchedSidesMask
+        if (leakedSides < 4 && region.role != RegionRole.SFX_OR_DISPLAY) {
+            // 开口可能拐入邻侧画作。完全闭合时留出双倍探测距离，避免把紧邻的漏识列当作画作。
+            val distance = if (leakedSides == 0) 2 else 1
+            val near = sourceBox.expand(clampPadX * distance, clampPadY * distance)
+            val bg = fastLuma(seedColor)
+            var sourceInk = 0
+            var leftInk = 0
+            var rightInk = 0
+            var topInk = 0
+            var bottomInk = 0
+            for (idx in ownedInterior.indices) {
+                if (!ownedInterior[idx] || bgVisited[idx]) continue
+                if (!isInk(roiLuma[idx], bg, isDarkBg)) continue
+                val x = roi.left + idx % roiW
+                val y = roi.top + idx / roiW
+                if (x in sourceBox.left until sourceBox.right && y in sourceBox.top until sourceBox.bottom) {
+                    sourceInk++
+                } else if (!textZone[idx]) {
+                    if (x < near.left) leftInk++
+                    if (x >= near.right) rightInk++
+                    if (y < near.top) topInk++
+                    if (y >= near.bottom) bottomInk++
+                }
             }
-            val clampPadX = minOf(68, maxOf(22, (sourceBox.width * 0.60).roundToInt()))
-            val clampPadY = minOf(56, maxOf(18, (sourceBox.height * 0.45).roundToInt()))
-            val clampBox = sourceBox.expand(clampPadX, clampPadY).intersect(roi) ?: sourceBox
+            // 该侧远端墨迹至少占它与原文字墨迹之和的四分之一，同时排除零星噪点。
+            val minInk = maxOf(MIN_INK_PIXELS, (sourceInk + 2) / 3)
+            if (leftInk >= minInk) clampSides = clampSides or LEFT
+            if (rightInk >= minInk) clampSides = clampSides or RIGHT
+            if (topInk >= minInk) clampSides = clampSides or TOP
+            if (bottomInk >= minInk) clampSides = clampSides or BOTTOM
+        }
+        if (clampSides != 0) {
+            val padded = sourceBox.expand(clampPadX, clampPadY)
+            val clampBox = PixelBox(
+                if (clampSides and LEFT != 0) padded.left else roi.left,
+                if (clampSides and TOP != 0) padded.top else roi.top,
+                if (clampSides and RIGHT != 0) padded.right else roi.right,
+                if (clampSides and BOTTOM != 0) padded.bottom else roi.bottom
+            )
             val clamped = BooleanArray(roiSize) { idx ->
                 if (!ownedInterior[idx]) return@BooleanArray false
                 val gx = roi.left + (idx % roiW)
@@ -485,11 +540,11 @@ object BubbleMaskDetector {
                 gx in clampBox.left until clampBox.right && gy in clampBox.top until clampBox.bottom
             }
             effectiveInterior = keepComponentsOverlapping(clamped, roiW, roiH, srcLeft, srcTop, srcRight, srcBottom)
-            cropNotes.add("open_clamp[pad=${clampPadX}x${clampPadY}]")
+            cropNotes.add("open_clamp[pad=${clampPadX}x${clampPadY},sideMask=$clampSides]")
         }
 
         val contourType = when {
-            isOpenOrLeaked -> "open_or_connected"
+            hasSevereLeak -> "open_or_connected"
             coloredContourHits >= maxOf(20, darkContourHits / 2) -> "colored_contour"
             darkContourHits >= 12 -> "dark_outline"
             else -> "soft_boundary"
@@ -719,7 +774,7 @@ object BubbleMaskDetector {
             outerEdgeDensity <= 0.075 &&
             outerHoleRatio <= 0.08
 
-        if (isOpenOrLeaked) {
+        if (hasSevereLeak) {
             if (!localSolidSafe && !localGradientSafe) {
                 tryCrossPanelFallback()?.let { return it }
                 return reject("complex_bg:unframed_boundary_leak")
@@ -740,12 +795,12 @@ object BubbleMaskDetector {
             lumaSpan <= 16 &&
             lumaStdDev <= 6.5 &&
             dominantColorRatio >= 0.88f
-        val isSolid = if (isOpenOrLeaked) {
+        val isSolid = if (hasSevereLeak) {
             localSolidSafe && strictUniformSolid
         } else {
             strictUniformSolid
         }
-        val isLightGradient = !isSolid && (localGradientSafe || (isOpenOrLeaked && localSolidSafe))
+        val isLightGradient = !isSolid && (localGradientSafe || (hasSevereLeak && localSolidSafe))
 
         if (region.role == RegionRole.SFX_OR_DISPLAY) {
             val closedSolid = isSolid &&
@@ -764,7 +819,7 @@ object BubbleMaskDetector {
             else -> return reject("complex_bg:non_uniform_background")
         }
 
-        if (isOpenOrLeaked) {
+        if (hasSevereLeak) {
             // An open field has no outline separating enclosed artwork from glyphs.
             // Remove entire non-background components extending beyond our text zone.
             var head = 0
@@ -814,8 +869,8 @@ object BubbleMaskDetector {
         }
 
         val okReason = when {
-            isOpenOrLeaked && isSolid -> "ok:solid_open_or_connected"
-            isOpenOrLeaked && isLightGradient -> "ok:light_gradient_open_or_connected"
+            hasSevereLeak && isSolid -> "ok:solid_open_or_connected"
+            hasSevereLeak && isLightGradient -> "ok:light_gradient_open_or_connected"
             else -> "ok:${backgroundKind.name.lowercase()}"
         }
 

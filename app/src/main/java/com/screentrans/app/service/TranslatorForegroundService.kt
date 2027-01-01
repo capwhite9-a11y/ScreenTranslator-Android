@@ -91,6 +91,7 @@ import com.screentrans.app.translator.ContentFilterResult
 import com.screentrans.app.translator.RegionTranslationOutcome
 import com.screentrans.app.translator.TranslationContentFilter
 import com.screentrans.app.translator.TranslationException
+import com.screentrans.app.translator.TranslationFeedback
 import com.screentrans.app.translator.TranslationMemoryCache
 import com.screentrans.app.translator.TranslatorRegistry
 import com.screentrans.app.translator.VisionContextEncoder
@@ -150,7 +151,6 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
 
         private const val CHANNEL_ID = "screen_translation"
         private const val NOTIFICATION_ID = 1001
-        private const val CAPTURE_FAILED = "截屏失败，请稍后重试"
         private const val TRANSLATION_FAILED = "翻译失败，请检查翻译接口"
         private const val PIPELINE_FAILED = "识别或翻译失败，请稍后重试"
     }
@@ -1211,6 +1211,9 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
                 throw cancelled
             } catch (_: TranslationException.NotConfigured) {
                 throw IllegalStateException(getString(R.string.engine_not_ready))
+            } catch (error: TranslationException.NetworkError) {
+                val safe = error.message?.takeIf(TranslationFeedback::isSafe)
+                throw IllegalStateException(safe ?: TranslationFeedback.NETWORK_FAILED)
             } catch (_: Exception) {
                 throw IllegalStateException(TRANSLATION_FAILED)
             }
@@ -1353,8 +1356,8 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
 
     override fun notifyError(message: String, automatic: Boolean) {
         toast(when (message) {
-            CAPTURE_FAILED, TRANSLATION_FAILED, getString(R.string.engine_not_ready) -> message
-            else -> PIPELINE_FAILED
+            AutoTranslateCoordinator.CAPTURE_FAILED, TRANSLATION_FAILED, getString(R.string.engine_not_ready) -> message
+            else -> if (TranslationFeedback.isSafe(message)) message else PIPELINE_FAILED
         })
     }
 
@@ -1376,6 +1379,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     private fun stopSession() {
         detachRegionSelector()
         FullTextReaderBridge.closeExternally()
+        scheduler.cancelFrame()
         scope.cancel()
         stopSelf()
     }
@@ -1385,6 +1389,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         FullTextReaderBridge.closeExternally()
         if (::capture.isInitialized) capture.setFastFrameListener(listener = null)
         pendingFastProbe.set(null)
+        scheduler.cancelFrame()
         scope.cancel()
         lastRenderFrame = null
         if (::capture.isInitialized) capture.release()

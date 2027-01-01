@@ -9,7 +9,23 @@
 
 ---
 
-## v0.3.3（当前版本，`versionCode = 7`）
+## v0.3.4（当前版本，`versionCode = 8`）
+
+- **Release 包端侧 B2 OCR 保活与防卡死加固**：
+  - 在 `app/proguard-rules.pro` 新增 `-keep class ai.onnxruntime.** { *; }`，彻底修复 Release 混淆剥离 `OrtEnvironment` 反射方法导致回退 ML Kit OCR 的问题（已通过 R8 `mapping.txt` 与 MuMu 12 Release 实测确认全程命中 B2 漫画 OCR）。
+  - 为 `MlKitOfflineTranslator` 增加本地模型检查（2s）、按需下载（8s）与批量翻译（20s）超时上限，修复在线异常回退离线下载死等阻塞调度锁的问题；补齐点按悬浮球即时反馈、手动翻译抖动保护与双端失败中文提示。
+- **漫画气泡自适应竖排嵌字与零残影擦除**：
+  - `BubbleTypesetter` 支持动态字号下探（最低 `6.5dp` 硬底线）与自右向左中文竖排自适应排版（含压缩列距与防末列孤字均衡）；`LocalBackgroundInpainter` / `GlyphMaskExtractor` 对纯色气泡启用安全内区不透明擦除，消除白底原字残影同时保护外围线稿。
+  - 新增 `OverlayToolbarPlacement` 悬浮工具栏智能避让，避开页首/目标气泡并同步快速翻页排除区；补充常见漫站水印（`jmcomic`/`18comic`/`copymanga`/`manhuagui`）与孤立笔画噪声过滤。
+- **真机反馈 + MuMu 实测定位的 4 项精度修复**：
+  - **同气泡竖排重叠列合并**：`TextBlockMerger` 在两列中心距明显分离时放宽水平重叠上限（`0.30 → 0.55`）并改用两列中心间连续贯穿黑框检测，修复 DBNet unclip 导致的同气泡多列拆裂与 `voronoi_partition` 误分区。
+  - **开放/漏边气泡防外溢**：`BubbleMaskDetector` 对开口侧及远端高未识墨迹侧收紧 `erodedMask` 外扩上限，防止中文嵌字越出气泡压到漫画画面。
+  - **极短未译碎片免擦画 & 视口边缘截断过滤 & 黑底白字反色复识**：`MangaInPlaceEngine` 跳过 `mc → mc`、`X → x` 等长度 ≤ 3 的等价非 CJK 碎片保留原画；`TranslationContentFilter` 新增视口顶/底边缘未完整显示对白过滤（`EDGE_CLIPPED_INCOMPLETE`，加固 1–3px 贴边横笔误判）；`ComicPreprocessor` / `BatchedCtcComicRecognizer` 新增暗底亮字反色复识。
+- **当前验证边界**：FullDebug 全量单元测试 **59 个套件、695 项通过**（0 失败/错误/跳过），本地签名 Release APK（V2+V3）构建与 R8 保活核查通过；原始 `.ort` 模型权重未改动。第一轮 MuMu 12 Release 离线实测验证了 B2 漫画 OCR 生效并定位上述 4 项根因，第二轮修复已通过全量单测、MuMu 坐标回放与合成像素回归，**v0.3.4 新版 APK 的第二轮 MuMu/实体 ARM64 手机实拍及真实在线 API 连续翻页验证待后续完成**（详见 [docs/ROADMAP.md](docs/ROADMAP.md)）。
+
+---
+
+## v0.3.3（`versionCode = 7`）
 
 - **端侧 B2 漫画 OCR 与多风味模型打包**：集成 `arm64-v8a` ONNX Runtime 1.20.0（XNNPACK 加速 + 消除线程池自旋告警），内置 PP-OCRv5 DBNet + FP32 识别器离线模型（支持 `full` / `standard` / `lite` 多构建风味），支持本地 `.zip` 模型包导入优先加载、重启保持与卸载回退；同时复用 ORT 堆数组并约束预处理缓冲池。
 - **B3 自动语种路由与日/韩漫识别增强**：支持 `AUTO` 自动识别并在 `JP_ZH_EN` / `KO_EN` 间切换；新增韩漫发光效果字笔画提取、跨分镜线候选补框、不擦原画的旁注渲染（嵌字/卡片共用位置）以及 40 条离线简中效果词表（`app/src/main/assets/ko_sfx_zh_cn.tsv`，保留原始机翻字段）。

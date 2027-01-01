@@ -21,6 +21,36 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+private const val MODEL_CHECK_TIMEOUT_MS = 2_000L
+private const val MODEL_DOWNLOAD_TIMEOUT_MS = 8_000L
+private const val OFFLINE_BATCH_TIMEOUT_MS = 20_000L
+private const val PRELOAD_TIMEOUT_MS = 120_000L
+
+/** 仅把本层的超时转成可展示的错误。翻页、停止服务或上层超时仍按协程取消传播。 */
+internal suspend fun prepareOfflineModels(
+    isDownloaded: suspend () -> Boolean,
+    download: suspend () -> Unit
+) {
+    val ready = try {
+        withTimeoutOrNull(MODEL_CHECK_TIMEOUT_MS) { isDownloaded() }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        false // 本地查询不可用时仍可尝试有时限的按需下载。
+    } ?: throw TranslationException.NetworkError(TranslationFeedback.MODEL_CHECK_TIMEOUT)
+    if (ready) return
+
+    val completed = try {
+        withTimeoutOrNull(MODEL_DOWNLOAD_TIMEOUT_MS) { download() }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        throw TranslationException.NetworkError(TranslationFeedback.MODEL_UNAVAILABLE)
+    }
+    if (completed == null) throw TranslationException.NetworkError(TranslationFeedback.MODEL_DOWNLOAD_TIMEOUT)
+}
 
 /**
  * 基于 Google ML Kit On-Device Translation 的本机离线神经机器翻译引擎。
@@ -43,6 +73,12 @@ class MlKitOfflineTranslator : TranslationEngine {
         config: TranslatorConfig
     ): Result<List<String>> {
         if (request.texts.isEmpty()) return Result.success(emptyList())
+        // 整批共用上限，避免多语种、多气泡的识别或翻译回调逐条累积等待。
+        return withTimeoutOrNull(OFFLINE_BATCH_TIMEOUT_MS) { translateOffline(request) }
+            ?: Result.failure(TranslationException.NetworkError(TranslationFeedback.OFFLINE_TIMEOUT))
+    }
+
+    private suspend fun translateOffline(request: TranslationRequest): Result<List<String>> {
         return withContext(Dispatchers.Default) {
             try {
                 val targetCode = toMlKitLanguage(request.targetLang)
@@ -57,6 +93,7 @@ class MlKitOfflineTranslator : TranslationEngine {
                 }
 
                 val outputs = ArrayList<String>(request.texts.size)
+                val preparedSources = mutableSetOf<String>()
                 for (rawText in request.texts) {
                     ensureActive()
                     val text = applyGlossary(rawText, request.glossary)
@@ -72,17 +109,19 @@ class MlKitOfflineTranslator : TranslationEngine {
                     }
 
                     val translator = getOrCreateTranslator(sourceCode, targetCode)
-                    try {
-                        translator.downloadModelIfNeeded(DownloadConditions.Builder().build()).awaitResult()
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        return@withContext Result.failure(
-                            TranslationException.NetworkError(
-                                "离线语言包（${labelForCode(sourceCode)}→${labelForCode(targetCode)}）尚未就绪，" +
-                                    "首次使用需联网下载约 30MB，也可在主界面点击「下载离线语言包」预先准备",
-                                e
-                            )
+                    if (preparedSources.add(sourceCode)) {
+                        prepareOfflineModels(
+                            isDownloaded = {
+                                val manager = RemoteModelManager.getInstance()
+                                listOf(sourceCode, targetCode).all { code ->
+                                    val model = TranslateRemoteModel.Builder(code).build()
+                                    manager.isModelDownloaded(model).awaitResult()
+                                }
+                            },
+                            download = {
+                                translator.downloadModelIfNeeded(DownloadConditions.Builder().build()).awaitResult()
+                                Unit // ML Kit 的 Task<Void> 成功时 result 为 null。
+                            }
                         )
                     }
 
@@ -95,10 +134,8 @@ class MlKitOfflineTranslator : TranslationEngine {
                 throw e
             } catch (e: TranslationException) {
                 Result.failure(e)
-            } catch (e: Exception) {
-                Result.failure(
-                    TranslationException.NetworkError("离线机翻执行失败：${e.localizedMessage ?: "未知错误"}", e)
-                )
+            } catch (_: Exception) {
+                Result.failure(TranslationException.NetworkError(TranslationFeedback.OFFLINE_FAILED))
             }
         }
     }
@@ -126,22 +163,25 @@ class MlKitOfflineTranslator : TranslationEngine {
                 }
 
                 val conditions = DownloadConditions.Builder().build()
-                if (sourceCodes.isEmpty()) {
-                    val model = TranslateRemoteModel.Builder(targetCode).build()
-                    RemoteModelManager.getInstance().download(model, conditions).awaitResult()
-                } else {
-                    for (src in sourceCodes) {
-                        ensureActive()
-                        val translator = getOrCreateTranslator(src, targetCode)
-                        translator.downloadModelIfNeeded(conditions).awaitResult()
+                // 主界面主动预下载不占用截屏流水线，允许在慢速网络上等待更久。
+                withTimeoutOrNull(PRELOAD_TIMEOUT_MS) {
+                    if (sourceCodes.isEmpty()) {
+                        val model = TranslateRemoteModel.Builder(targetCode).build()
+                        RemoteModelManager.getInstance().download(model, conditions).awaitResult()
+                    } else {
+                        for (src in sourceCodes) {
+                            ensureActive()
+                            val translator = getOrCreateTranslator(src, targetCode)
+                            translator.downloadModelIfNeeded(conditions).awaitResult()
+                        }
                     }
-                }
-                Result.success(Unit)
+                    Result.success(Unit)
+                } ?: Result.failure(TranslationException.NetworkError("离线语言包下载超时，请检查网络后重试"))
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 Result.failure(
-                    TranslationException.NetworkError("离线语言包下载失败，请检查网络连接（需能访问 Google ML Kit 模型服务）", e)
+                    TranslationException.NetworkError("离线语言包下载失败，请检查网络连接（需能访问 Google ML Kit 模型服务）")
                 )
             }
         }
@@ -151,10 +191,12 @@ class MlKitOfflineTranslator : TranslationEngine {
      */
     suspend fun getDownloadedLanguageCodes(): Set<String> = withContext(Dispatchers.IO) {
         try {
-            val models = RemoteModelManager.getInstance()
-                .getDownloadedModels(TranslateRemoteModel::class.java)
-                .awaitResult()
-            models.map { it.language }.toSet()
+            withTimeoutOrNull(MODEL_CHECK_TIMEOUT_MS) {
+                RemoteModelManager.getInstance()
+                    .getDownloadedModels(TranslateRemoteModel::class.java)
+                    .awaitResult()
+                    .map { it.language }.toSet()
+            }.orEmpty()
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -189,9 +231,15 @@ class MlKitOfflineTranslator : TranslationEngine {
     }
 
     private suspend fun detectSourceLanguage(text: String, fallbackTarget: String): String {
-        val detected = runCatching {
-            getOrCreateIdentifier().identifyLanguage(text).awaitResult()
-        }.getOrNull()
+        val detected = try {
+            withTimeoutOrNull(MODEL_CHECK_TIMEOUT_MS) {
+                getOrCreateIdentifier().identifyLanguage(text).awaitResult()
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
 
         if (!detected.isNullOrBlank() && detected != "und") {
             val normalized = when {
@@ -235,7 +283,8 @@ class MlKitOfflineTranslator : TranslationEngine {
         addOnCompleteListener(directExecutor) { task ->
             if (!cont.isActive) return@addOnCompleteListener
             when {
-                task.isCanceled -> cont.cancel()
+                // SDK 自行取消与用户取消不同，前者要报告失败。后者由 cont.isActive 排除。
+                task.isCanceled -> cont.resumeWithException(IllegalStateException("ML Kit 任务已取消"))
                 task.isSuccessful -> cont.resume(task.result)
                 else -> cont.resumeWithException(
                     task.exception ?: IllegalStateException("ML Kit 任务执行失败")

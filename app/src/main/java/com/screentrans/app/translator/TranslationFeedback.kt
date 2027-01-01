@@ -1,0 +1,50 @@
+package com.screentrans.app.translator
+
+/** 协调器与 Toast 之间只传递固定文案，第三方异常的 message、cause 都不能拼入提示。 */
+internal object TranslationFeedback {
+    const val MODEL_CHECK_TIMEOUT = "离线语言包检查超时，请重试"
+    const val MODEL_DOWNLOAD_TIMEOUT = "离线语言包下载超时，请在主界面预下载"
+    const val MODEL_UNAVAILABLE = "离线语言包未就绪，请在主界面下载"
+    const val OFFLINE_TIMEOUT = "离线翻译超时，请重试"
+    const val OFFLINE_FAILED = "离线翻译失败，请检查语言包"
+    const val NETWORK_FAILED = "翻译请求失败，请检查网络和接口设置"
+    const val ONLINE_TIMEOUT = "在线 API 请求超时，请检查网络或增大超时时间"
+
+    private enum class OnlineFailure(val label: String) {
+        TIMEOUT("在线翻译超时"),
+        NETWORK("在线翻译网络连接失败"),
+        PARSE("在线译文解析失败"),
+        AUTH("在线接口认证失败"),
+        OTHER("在线翻译失败")
+    }
+
+    private val offlineMessages = setOf(
+        MODEL_CHECK_TIMEOUT, MODEL_DOWNLOAD_TIMEOUT, MODEL_UNAVAILABLE, OFFLINE_TIMEOUT, OFFLINE_FAILED
+    )
+    private val allowed = buildSet {
+        add(NETWORK_FAILED)
+        add(ONLINE_TIMEOUT)
+        addAll(offlineMessages)
+        for (failure in OnlineFailure.entries) {
+            for (offline in offlineMessages) add("${failure.label}，$offline")
+        }
+    }
+
+    fun isSafe(message: String): Boolean = message in allowed
+
+    fun fallbackFailure(online: Throwable?, offline: Throwable): TranslationException.NetworkError {
+        val failure = when (online) {
+            null, is TranslationException.ParseError -> OnlineFailure.PARSE // 包括条数不匹配
+            is TranslationException.NetworkError ->
+                if (online.message == ONLINE_TIMEOUT) OnlineFailure.TIMEOUT else OnlineFailure.NETWORK
+            is TranslationException.ApiError -> when (online.httpCode) {
+                401, 403 -> OnlineFailure.AUTH
+                408, 504 -> OnlineFailure.TIMEOUT
+                else -> OnlineFailure.OTHER
+            }
+            else -> OnlineFailure.OTHER
+        }
+        val reason = offline.message?.takeIf { it in offlineMessages } ?: OFFLINE_FAILED
+        return TranslationException.NetworkError("${failure.label}，$reason")
+    }
+}

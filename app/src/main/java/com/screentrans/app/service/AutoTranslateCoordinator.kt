@@ -83,7 +83,11 @@ class AutoTranslateCoordinator<Frame, Item>(
     private var pendingClearCallback: Version? = null
     private var dismissedProbe: Probe? = null
     private var settlingVersion: Long? = null
-    private var manualCaptureVersion: Long? = null
+    private var manualRequest: ManualRequest? = null
+
+    internal class ManualRequest(val generation: Long, val taskId: Long) {
+        var captured = false
+    }
 
     private data class Version(val content: Long, val geometry: Long, val frame: Long)
     private data class Probe(val sample: GrayscaleSample, val bounds: PixelBox, val excluded: List<PixelBox>)
@@ -111,7 +115,6 @@ class AutoTranslateCoordinator<Frame, Item>(
     internal fun invalidatePendingWork(reason: String): Long = synchronized(stateLock) {
         pendingChange?.let { record(EVT_IDLE_COUNTDOWN_CANCELLED, it.version, reason) }
         pendingChange = null
-        manualCaptureVersion = null
         diffEngine.clearPendingProbe()
         contentVersion.incrementAndGet()
     }
@@ -185,7 +188,6 @@ class AutoTranslateCoordinator<Frame, Item>(
             pendingChange?.let { record(EVT_IDLE_COUNTDOWN_CANCELLED, it.version, reason) }
             pendingChange = null
             dismissedProbe = null
-            manualCaptureVersion = null
             diffEngine.reset()
             val current = version()
             record(EVT_VERSION_INVALIDATED, current, reason, activeTaskId, overlayVisible = false)
@@ -264,10 +266,19 @@ class AutoTranslateCoordinator<Frame, Item>(
         capturedNanos: Long = System.nanoTime(),
         scheduleFollowUp: Boolean = true
     ): Boolean = synchronized(stateLock) {
-        if (leftTargetAppSuppressed || host.isUserInteractingWithBall() || manualCaptureVersion == currentContentVersion()) {
+        if (leftTargetAppSuppressed || host.isUserInteractingWithBall()) {
             return false
         }
         if (frameId > 0 && frameId <= currentFrameId()) return false
+        val manual = manualRequest?.takeIf { it.generation == currentContentVersion() }
+        if (manual != null && !host.isOverlayShowing()) {
+            // 排队或抓帧时还没有本次基准。抓帧后只让正文的大幅变化打断首译，
+            // 忽略共享胶囊、局部动画与轻微抖动。已有译文仍按原阈值立即清层。
+            if (!manual.captured) return false
+            val core = computeCoreReadingBounds(sample.width, sample.height, contentBounds)
+            val coreDiff = diffEngine.probeAgainstBaseline(sample, core, excludedBoxes, changeThreshold)
+            if (!coreDiff.changed || coreDiff.mad < changeThreshold * 2) return false
+        }
         val probe = Probe(sample, contentBounds, excludedBoxes)
         // During settling the clean baseline is still the previous page. Repeated samples of
         // the candidate must not restart the delay. A return to the clean baseline still changes it.
@@ -371,7 +382,8 @@ class AutoTranslateCoordinator<Frame, Item>(
                 record(EVT_PROBE_SKIP, version(), "ball_interacting")
                 return
             }
-            if (manualCaptureVersion == currentContentVersion()) return
+            val manual = manualRequest?.takeIf { it.generation == currentContentVersion() }
+            if (manual != null && (!manual.captured || !host.isOverlayShowing())) return
             pending = pendingChange
             // Preserve immediate legacy startup. Smart Idle presets start at 500 ms.
             initial = pending == null && !dismissedCurrentPage && !diffEngine.hasBaseline() && idleDelayMs < 500L
@@ -495,34 +507,58 @@ class AutoTranslateCoordinator<Frame, Item>(
         }
     }
 
-    suspend fun onManualTrigger() {
-        val expected = synchronized(stateLock) {
-            pendingChange?.let { record(EVT_IDLE_COUNTDOWN_CANCELLED, it.version, "manual_override") }
-            contentVersion.incrementAndGet()
-            manualCaptureVersion = currentContentVersion()
-            dismissedCurrentPage = false
-            leftTargetAppSuppressed = false
-            pendingChange = null
-            dismissedProbe = null
-            diffEngine.clearPendingProbe()
-            version()
-        }
-        try {
-            executeCleanPipeline(false, "manual_tap", expected)
-        } finally {
-            synchronized(stateLock) {
-                if (manualCaptureVersion == expected.content) manualCaptureVersion = null
+    // 点击时就换代并占有忙态。即使上一帧仍在释放位图，也不能提交旧结果或关闭新忙态。
+    internal fun prepareManualTrigger(): ManualRequest = synchronized(stateLock) {
+        pendingChange?.let { record(EVT_IDLE_COUNTDOWN_CANCELLED, it.version, "manual_override") }
+        val request = ManualRequest(contentVersion.incrementAndGet(), taskSeq.incrementAndGet())
+        manualRequest = request
+        activeTaskId = request.taskId
+        dismissedCurrentPage = false
+        leftTargetAppSuppressed = false
+        pendingChange = null
+        dismissedProbe = null
+        diffEngine.clearPendingProbe()
+        host.setBusy(true)
+        request
+    }
+
+    internal fun finishManualTrigger(request: ManualRequest) {
+        synchronized(stateLock) {
+            if (manualRequest !== request) return
+            manualRequest = null
+            if (activeTaskId == request.taskId) {
+                activeTaskId = 0L
+                host.setBusy(false)
             }
         }
+    }
+
+    suspend fun onManualTrigger() {
+        val request = prepareManualTrigger()
+        try {
+            runManualTrigger(request)
+        } finally {
+            finishManualTrigger(request)
+        }
+    }
+
+    internal suspend fun runManualTrigger(request: ManualRequest) {
+        val expected = synchronized(stateLock) {
+            if (manualRequest !== request || request.generation != currentContentVersion()) return
+            version()
+        }
+        executeCleanPipeline(false, "manual_tap", expected)
     }
 
     private suspend fun executeCleanPipeline(automatic: Boolean, triggerReason: String, expected: Version) {
         val taskId = synchronized(stateLock) {
             if (!validate(expected, "stale_before_clean_capture")) return
             if (automatic && host.isUserInteractingWithBall()) return
-            val id = taskSeq.incrementAndGet()
-            host.setBusy(true)
-            activeTaskId = id
+            if (automatic) {
+                activeTaskId = taskSeq.incrementAndGet()
+                host.setBusy(true)
+            }
+            val id = activeTaskId
             record(EVT_CLEAN_CAPTURE_START, expected, triggerReason, id)
             id
         }
@@ -531,7 +567,7 @@ class AutoTranslateCoordinator<Frame, Item>(
             if (cleanFrame == null) {
                 synchronized(stateLock) {
                     if (validate(expected, "stale_after_clean_capture", taskId)) {
-                        reportError("截屏失败，请稍后重试", automatic, taskId, expected)
+                        reportError(CAPTURE_FAILED, automatic, taskId, expected)
                     }
                 }
                 return
@@ -553,7 +589,7 @@ class AutoTranslateCoordinator<Frame, Item>(
                         record(EVT_OVERLAY_HIDE, expected, "clean_capture_page_change", taskId, overlayVisible = false)
                     }
                     diffEngine.commitBaseline(cleanSample)
-                    manualCaptureVersion = null
+                    if (!automatic) manualRequest?.captured = true
                     pendingChange = null
                     dismissedProbe = null
                 }
@@ -583,7 +619,7 @@ class AutoTranslateCoordinator<Frame, Item>(
             }
         } finally {
             synchronized(stateLock) {
-                if (activeTaskId == taskId) {
+                if (automatic && activeTaskId == taskId) {
                     activeTaskId = 0L
                     host.setBusy(false)
                 }
@@ -628,6 +664,7 @@ class AutoTranslateCoordinator<Frame, Item>(
     }
 
     companion object {
+        internal const val CAPTURE_FAILED = "截屏失败，请稍后重试"
         const val DEFAULT_STABILIZE_DELAY_MS = 350L
         const val DEFAULT_SMART_IDLE_DELAY_MS = 1_500L
         const val EVT_IDLE_COUNTDOWN_START = "IDLE_COUNTDOWN_START"

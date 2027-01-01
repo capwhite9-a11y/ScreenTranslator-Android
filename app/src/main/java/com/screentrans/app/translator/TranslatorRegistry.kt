@@ -726,6 +726,10 @@ object TranslatorRegistry {
                     historyGeneration = historyGeneration
                 )
                 checkVersion()
+                fallback.exceptionOrNull()?.let { offlineError ->
+                    if (offlineError is CancellationException) throw offlineError
+                    return Result.failure(TranslationFeedback.fallbackFailure(error, offlineError))
+                }
                 return fallback.map {
                     it.copy(
                         engineLabel = "$engineLabel 失败，已回退至 ${it.engineLabel}",

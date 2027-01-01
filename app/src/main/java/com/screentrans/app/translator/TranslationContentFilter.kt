@@ -32,9 +32,17 @@ enum class ContentFilterCategory(val code: String, val displayName: String) {
     UNCERTAIN_UI_ADDRESS("uncertain_ui_address", "疑似 UI 地址（保守拦截）"),
     STANDALONE_DOORPLATE_OR_SIGN_NUMBER("standalone_doorplate_or_sign_number", "独立背景门牌/编号"),
     READER_PAGE_NUMBER("reader_page_number", "阅读器页码/进度"),
-    WATERMARK_OR_CHROME_NOISE("watermark_or_chrome_noise", "水印或界面噪声");
+    WATERMARK_OR_CHROME_NOISE("watermark_or_chrome_noise", "水印或界面噪声"),
+    EDGE_CLIPPED_INCOMPLETE("edge_clipped_incomplete", "视口边缘未显示完整");
 
     val isFiltered: Boolean get() = this != KEEP
+
+    val requiresVisionExclusion: Boolean get() = when (this) {
+        ADDRESS_BAR_OR_BROWSER_CHROME, SYSTEM_BAR_OR_NAV_CONTROL,
+        UI_URL_OR_DOMAIN, UNCERTAIN_UI_ADDRESS -> true
+        KEEP, APP_OWN_UI, STANDALONE_DOORPLATE_OR_SIGN_NUMBER, READER_PAGE_NUMBER,
+        WATERMARK_OR_CHROME_NOISE, EDGE_CLIPPED_INCOMPLETE -> false
+    }
 }
 
 /**
@@ -65,7 +73,7 @@ data class ContentFilterResult(
     val filteredEntries: List<FilteredRegionEntry>,
     val effectiveReadingBoundsInFrame: PixelBox,
     val allRegionsForDisplay: List<TextRegion>,
-    /** 只有这个边界可供视觉请求使用。无法隔离非正文时只发文字。 */
+    /** 只有这个边界可供视觉请求使用。无法隔离地址或系统栏时只发文字。 */
     val visionReadingBoundsInFrame: PixelBox? = null
 ) {
     val translatableIds: Set<String> get() = translatableRegions.mapTo(LinkedHashSet()) { it.regionId }
@@ -132,6 +140,7 @@ object TranslationContentFilter {
     private const val OUTSIDE_SAFE_BOUNDS_RATIO = 0.55f
     private const val DOORPLATE_MAX_HEIGHT_RATIO = 0.065f
     private const val DOORPLATE_MAX_WIDTH_RATIO = 0.14f
+    private const val TIGHT_EDGE_GAP_PX = 3
 
     // 常见真实顶级域名（小写匹配）
     private val KNOWN_TLDS = hashSetOf(
@@ -235,6 +244,8 @@ object TranslationContentFilter {
         """(?i)^(?=.*\b\d{1,2}:\d{2}\b)(?=.*(?:\b\d{1,3}%|\b(?:5g|4g|lte|wi-?fi|volte|hd|vpn)\b))[\p{L}\p{N}\s:.%+/|•·-]{3,40}$"""
     )
     private val STANDALONE_DIGITS_REGEX = Regex("""^\d{1,3}$""")
+    // 限定整框为一个易由笔画误识的字和点状标点，避免泛化到感叹、疑问或拟声词。
+    private val STROKE_FRAGMENT = Regex("""[一二三四五六七八九十〇口0-9]\s*[、､，,。.｡・·]+""")
     private val RATIO_PAGE_COUNTER_REGEX = Regex("""^(\d{1,4})\s*/\s*(\d{1,4})$""")
     private val EXPLICIT_PAGE_LABEL_REGEX = Regex(
         """(?i)^(?:(?:p|pg|page)\.?\s*\d{1,4}(?:\s*/\s*\d{1,4})?|第\s*\d{1,4}\s*[页頁](?:\s*/\s*\d{1,4})?|\d{1,4}\s*[页頁](?:\s*/\s*\d{1,4})?)$"""
@@ -244,6 +255,10 @@ object TranslationContentFilter {
     private val WATERMARK_COPYRIGHT_REGEX = Regex(
         """(?i)^(?:©|copyright\s+\d{4}|all\s+rights\s+reserved|版权所有|仅供学习交流|严禁商用|严禁转载).*"""
     )
+    // 只匹配整条站标或已确认的 OCR 误识，不匹配对白中提及的站名。
+    private val COMIC_WATERMARK = Regex("""(?i)(?:jm\s*comic|18comic|copymanga|manhuagui|irnc\s*参\s*mic)""")
+    // j/i、m/rn、i/l/1 混淆时仍要求保留站标两端的特征，不能泛化为任意拉丁字母夹汉字。
+    private val COMIC_WATERMARK_FRAGMENT = Regex("""(?i)(?:[ji](?:m|rn)c|18c)\s*[\u3400-\u9fff]\s*m[il1]c""")
     private val CHROME_ICON_ONLY_REGEX = Regex(
         """^[\s×✕✖✗↻↺⟳⋮⋯≡☰←→↑↓‹›«»⌂🔒🔓ⓘℹ⊕⊞□▢▣◉◎•·|/\\+]+$"""
     )
@@ -292,7 +307,7 @@ object TranslationContentFilter {
         val filtered = ArrayList<FilteredRegionEntry>()
         val displayList = ArrayList<TextRegion>(regions.size)
 
-        for (region in regions) {
+        val decisions = regions.map { region ->
             val spatialDecision = classifyRegion(
                 region = region,
                 meta = meta,
@@ -302,11 +317,23 @@ object TranslationContentFilter {
                 allRegions = regions
             )
             // 保证文字与视觉边界使用同一组非正文判定。只有页码可以由气泡证据推翻。
-            val decision = if (spatialDecision.keepForTranslation && isOnlineTarget) {
+            if (spatialDecision.keepForTranslation && isOnlineTarget) {
                 val text = region.mergedSourceText.ifBlank { region.rawOcrText }
                 val fallback = classifyTextOnly(text)
                 if (fallback.category == ContentFilterCategory.READER_PAGE_NUMBER) spatialDecision else fallback
             } else spatialDecision
+        }
+
+        // 仅正文参与整页保护。若全页都贴边，仅拦截有明确断笔的框，不能靠一片白底清空整页。
+        val edges = regions.mapIndexed { index, region ->
+            if (decisions[index].keepForTranslation) edgeEvidence(region, readingBounds, image) else null
+        }
+        val hasCompleteBody = EdgeEvidence.CLEAR in edges
+        for ((index, region) in regions.withIndex()) {
+            val edge = edges[index]
+            val decision = if (edge == EdgeEvidence.CUT_INK || (edge == EdgeEvidence.POSSIBLE && hasCompleteBody)) {
+                ContentFilterDecision(ContentFilterCategory.EDGE_CLIPPED_INCOMPLETE, "视口边缘未显示完整，暂不翻译")
+            } else decisions[index]
             if (decision.keepForTranslation) {
                 translatable.add(region)
                 displayList.add(region)
@@ -330,7 +357,9 @@ object TranslationContentFilter {
                     glyphMask = null,
                     typesetBoundsInFrame = null,
                     status = RegionStatus.FILTERED_NON_BODY,
-                    fallbackReason = "${decision.category.displayName}（${decision.reason}）",
+                    fallbackReason = if (decision.category == ContentFilterCategory.EDGE_CLIPPED_INCOMPLETE) {
+                        decision.reason
+                    } else "${decision.category.displayName}（${decision.reason}）",
                     diagnostics = updatedDiag
                 )
                 filtered.add(FilteredRegionEntry(marked, decision.category, decision.reason))
@@ -347,6 +376,82 @@ object TranslationContentFilter {
                 visionBounds(meta, translatable, filtered)
             } else null
         )
+    }
+
+    private enum class EdgeEvidence { CLEAR, POSSIBLE, CUT_INK }
+
+    private fun edgeEvidence(region: TextRegion, viewport: PixelBox, image: ArgbImage?): EdgeEvidence {
+        val box = region.sourceBoundsInFrame.intersect(viewport) ?: return EdgeEvidence.CLEAR
+        val topGap = box.top - viewport.top
+        val bottomGap = viewport.bottom - box.bottom
+        if (min(topGap, bottomGap) > 24) return EdgeEvidence.CLEAR
+        // 缺少有效像素时，极窄间隙仅作弱证据，仍需同页存在其他完整正文。
+        if (image == null || viewport.intersect(PixelBox(0, 0, image.width, image.height)) != viewport) {
+            return if (min(topGap, bottomGap) <= TIGHT_EDGE_GAP_PX) EdgeEvidence.POSSIBLE else EdgeEvidence.CLEAR
+        }
+
+        // 竖排列框优先，sourceLineBoxesInFrame 默认可能只有合并后的大框。
+        val thicknesses = region.columnBoxesInOrder.ifEmpty { region.sourceLineBoxesInFrame }
+            .filterNot { it.isEmpty }.map { min(it.width, it.height) }.sorted()
+        val lineThickness = thicknesses.getOrNull(thicknesses.size / 2) ?: min(box.width, box.height)
+        val edgeTol = max(6, (lineThickness * 0.35f).roundToInt()).coerceAtMost(24)
+        val top = if (topGap <= edgeTol) {
+            probeEdge(image, box, viewport.top, 1, topGap)
+        } else EdgeEvidence.CLEAR
+        val bottom = if (bottomGap <= edgeTol) {
+            probeEdge(image, box, viewport.bottom - 1, -1, bottomGap)
+        } else EdgeEvidence.CLEAR
+        return maxOf(top, bottom)
+    }
+
+    /** 从视口边缘向内扫描。gap 是字框外的像素行数，底边坐标已转为闭区间。 */
+    private fun probeEdge(image: ArgbImage, box: PixelBox, edgeY: Int, inward: Int, gap: Int): EdgeEvidence {
+        fun brightness(x: Int, y: Int): Int {
+            val p = image.getPixel(x, y)
+            return ((p ushr 16 and 255) * 77 + (p ushr 8 and 255) * 150 + (p and 255) * 29) ushr 8
+        }
+
+        // 字框内部稀疏采样取中位数，避免把框外分镜或气泡边线当成文字底色。
+        val samples = IntArray(9 * 5) { i ->
+            val x = box.left + (2 * (i % 9) + 1) * box.width / 18
+            val y = box.top + (2 * (i / 9) + 1) * box.height / 10
+            brightness(x, y)
+        }
+        samples.sort()
+        val background = samples[samples.size / 2]
+        // 只剩 1–3 行时，单字的一横就能占满中央半幅，需跨过大部分字框才算闭合边。
+        val inset = if (gap <= TIGHT_EDGE_GAP_PX) 0 else box.width / 4
+        val bandWidth = box.width - 2 * inset
+        var uniformColumns = 0
+        var borderRun = 0
+        for (x in box.left + inset until box.right - inset) {
+            var maxContrast = 0
+            for (offset in 0 until max(1, gap)) {
+                maxContrast = max(maxContrast, abs(brightness(x, edgeY + inward * offset) - background))
+            }
+            // 连续多列都穿过边线即可，允许弧形轮廓落在不同的行。闭合优先于边缘墨迹。
+            borderRun = if (maxContrast >= 90) borderRun + 1 else 0
+            if (gap > 0 && borderRun >= bandWidth * 0.8f) return EdgeEvidence.CLEAR
+            if (maxContrast <= 32) uniformColumns++
+        }
+
+        // 只在最外侧 1–3 行找断笔，排除孤立坏点和留有空隙时字框内的正常笔画。
+        val rimRows = min(3, if (gap > 0) gap else box.height)
+        for (offset in 0 until rimRows) {
+            val y = edgeY + inward * offset
+            var previousInk = false
+            for (x in box.left until box.right) {
+                val ink = abs(brightness(x, y) - background) >= 90
+                if (ink && (previousInk || (offset > 0 && abs(brightness(x, y - inward) - background) >= 90))) {
+                    return EdgeEvidence.CUT_INK
+                }
+                previousInk = ink
+            }
+        }
+        if (gap <= TIGHT_EDGE_GAP_PX) return EdgeEvidence.POSSIBLE
+        return if ((background >= 205 || background <= 45) && uniformColumns >= bandWidth * 0.85f) {
+            EdgeEvidence.POSSIBLE
+        } else EdgeEvidence.CLEAR
     }
 
     private fun visionBounds(
@@ -379,6 +484,7 @@ object TranslationContentFilter {
         var top = max(bounds.top, first - margin)
         var bottom = min(bounds.bottom, last + margin)
         for (entry in filtered) {
+            if (!entry.category.requiresVisionExclusion) continue
             val box = entry.region.sourceBoundsInFrame
             if (box.isEmpty) return null
             if (box.intersect(bounds) == null) continue
@@ -471,6 +577,18 @@ object TranslationContentFilter {
             return pageDecision
         }
 
+        if (COMIC_WATERMARK.matches(text)) {
+            return ContentFilterDecision(ContentFilterCategory.WATERMARK_OR_CHROME_NOISE, "独立漫站水印")
+        }
+        if (COMIC_WATERMARK_FRAGMENT.matches(text) && !box.isEmpty &&
+            box.width >= box.height && box.width <= frameW * 0.36f && box.height <= frameH * 0.055f &&
+            (inAnyEdgeBand || box.left <= readingBounds.left + frameW * SIDE_MARGIN_RATIO ||
+                box.right >= readingBounds.right - frameW * SIDE_MARGIN_RATIO || nearPanelBorder(image, box)) &&
+            !hasBubbleContext(region, image)
+        ) {
+            return ContentFilterDecision(ContentFilterCategory.WATERMARK_OR_CHROME_NOISE, "分镜边缘的漫站水印误识")
+        }
+
         // 5. 网址、域名、浏览器地址栏与保守的疑似地址判定
         val urlDecision = classifyUrlOrAddress(
             text = text,
@@ -503,7 +621,16 @@ object TranslationContentFilter {
             )
         }
 
-        // 8. 独立背景门牌 / 房间编号（绝不全局按数字过滤！）
+        // 8. 拟声词旁独立成框的笔画碎片。无图时只处理极小框，不对纯文本请求应用此规则。
+        if (STROKE_FRAGMENT.matches(text) && !box.isEmpty &&
+            region.sourceLineBoxesInFrame.size <= 1 && region.columnBoxesInOrder.size <= 1 &&
+            (image != null || (box.width <= frameW * 0.03f && box.height <= frameH * 0.02f)) &&
+            !hasBubbleContext(region, image)
+        ) {
+            return ContentFilterDecision(ContentFilterCategory.WATERMARK_OR_CHROME_NOISE, "气泡外孤立笔画误识")
+        }
+
+        // 9. 独立背景门牌 / 房间编号（绝不全局按数字过滤！）
         if (isStandaloneDoorplateCandidate(region, text, box, frameW, frameH, image, allRegions)) {
             return ContentFilterDecision(
                 ContentFilterCategory.STANDALONE_DOORPLATE_OR_SIGN_NUMBER,
@@ -534,6 +661,9 @@ object TranslationContentFilter {
         }
         if (COMPOSITE_STATUS_BAR_REGEX.matches(normalized)) {
             return ContentFilterDecision(ContentFilterCategory.SYSTEM_BAR_OR_NAV_CONTROL, "复合系统状态栏文本")
+        }
+        if (COMIC_WATERMARK.matches(normalized)) {
+            return ContentFilterDecision(ContentFilterCategory.WATERMARK_OR_CHROME_NOISE, "独立漫站水印")
         }
         val urlDecision = classifyUrlOrAddress(
             text = normalized,
@@ -993,6 +1123,29 @@ object TranslationContentFilter {
         }
 
         return true
+    }
+
+    // 内部分镜的右/下框线：在一行字高内，沿线多数采样点应同时出现黑白跃变。
+    private fun nearPanelBorder(image: ArgbImage?, box: PixelBox): Boolean {
+        if (image == null || box.intersect(PixelBox(0, 0, image.width, image.height)) != box) return false
+        fun gray(x: Int, y: Int): Int {
+            val p = image.getPixel(x, y)
+            return ((p ushr 16 and 255) + (p ushr 8 and 255) + (p and 255)) / 3
+        }
+        for (offset in 0 until box.height) {
+            val x = box.right + offset
+            val y = box.bottom + offset
+            var horizontal = 0
+            var vertical = 0
+            for (i in 0 until 12) {
+                val sx = box.left + i * box.width / 12
+                val sy = box.top + i * box.height / 12
+                if (y + 1 < image.height && abs(gray(sx, y) - gray(sx, y + 1)) >= 150) horizontal++
+                if (x + 1 < image.width && abs(gray(x, sy) - gray(x + 1, sy)) >= 150) vertical++
+            }
+            if (horizontal >= 10 || vertical >= 10) return true
+        }
+        return false
     }
 
     private fun hasBubbleContext(region: TextRegion, image: ArgbImage?): Boolean {

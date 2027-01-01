@@ -12,7 +12,7 @@ import kotlin.math.floor
 import kotlin.math.roundToInt
 
 /**
- * 帧坐标系下的单行排版几何结果（供引擎通过 FrameCoordinateMapper 统一映射至物理屏幕坐标系）。
+ * 帧坐标系下的一行或一列。x 为左边缘，竖排基线指首字，宽度以屏幕像素计。
  */
 data class FrameTypesetLine(
     val text: String,
@@ -21,12 +21,14 @@ data class FrameTypesetLine(
     val bottomInFrame: Float,
     val baselineYInFrame: Float,
     val widthPx: Float,
-    val availableWidthPx: Float
+    val availableWidthPx: Float,
+    val isVertical: Boolean = false,
+    val charStepInFrame: Float = 0f
 )
 
 /**
  * 气泡不规则轮廓内中文排版结果。
- * 若 [fit] == false，表示在最小可读字号（11.5dp）下仍无法在气泡内部完整放下，
+ * 若 [fit] == false，表示在该气泡的可读字号范围内无法完整放下，
  * 调用方必须降级保留原文，绝不无限缩字、静默截断或移出气泡。
  */
 data class BubbleTypesetResult(
@@ -39,14 +41,14 @@ data class BubbleTypesetResult(
     val reason: String,
     val perLineAvailableWidthsPx: List<Int> = emptyList(),
     val minFontSizePx: Float = 0f,
+    // 横排检查末行，竖排检查所有自动换出的单字列。
     val hasTrailingOrphan: Boolean = false
 )
 
 /**
- * 不规则气泡内部中文横排排版器：
- * 1. 严格以 `erodedMask.widestHorizontalSpanAt(y)` 逐行求顶部到底部的交集安全水平跨度，
- *    绝不以矩形外框代替椭圆/不规则气泡内区；
- * 2. 字号从 20dp 搜索至 11.5dp，优先舒适行距 1.22，其次紧凑行距 1.12，并在气泡竖直空间内居中及上下小幅微调；
+ * 不规则气泡内部中文排版器：
+ * 1. 每行（列）覆盖的全部扫描线求交集，绝不以矩形外框代替椭圆/不规则气泡内区；
+ * 2. 先在舒适字号范围内比较横竖排，仅当均放不下时才为小气泡尝试紧凑字号；
  * 3. 强制遵守中文标点避头尾（行首禁 `，。！？、；：）》」』】…—,.!?;:`，行尾禁 `（《「『【([`）、
  *    英文单词不断词以及每行测量宽度 <= 该行气泡轮廓内可用宽度；
  * 4. 按 W3C 相对亮度自动选取高对比度深灰或纯白字色。
@@ -54,16 +56,26 @@ data class BubbleTypesetResult(
 object BubbleTypesetter {
     const val MAX_FONT_DP = 20f
     const val MIN_READABLE_DP = 11.5f
+    const val MIN_COMPACT_READABLE_DP = 6.5f
+    private const val VERTICAL_ASPECT = 1.35f
+    private const val VERTICAL_CHAR_STEP = 1.08f
+    private const val VERTICAL_BASELINE_FRACTION = 0.80f
+    private const val COMFORTABLE_COLUMN_STEP = 1.24f
+    private const val COMPACT_COLUMN_STEP = 1.15f
+    private const val NARROW_COLUMN_STEP = 1.10f
+    private const val FONT_ADVANTAGE = 1.08f
     const val COMFORTABLE_LINE_SPACING = 1.22f
     const val COMPACT_LINE_SPACING = 1.12f
 
     const val DARK_TEXT_COLOR: Int = 0xFF1A1A1A.toInt()
     const val LIGHT_TEXT_COLOR: Int = 0xFFFFFFFF.toInt()
 
-    private const val NO_LINE_START_CHARS = "，。！？、；：）》」』】…—·,.!?:;)]}”’"
-    private const val NO_LINE_END_CHARS = "（《「『【([“‘{"
+    private const val NO_LINE_START_CHARS = "，。！？、；：）》」』】〉〕…—·,.!?:;)]}”’"
+    private const val NO_LINE_END_CHARS = "（《「『【〈〔([“‘{"
     private const val MAX_CANDIDATE_LINES = 24
     private const val ORPHAN_PENALTY = 16.0
+    private const val SINGLE_GLYPH_COLUMN_PENALTY = 128.0
+    private const val COLUMN_VARIANCE_WEIGHT = 0.08
     private const val WORD_SPLIT_PENALTY = 32.0
     private const val ORPHAN_MERGE_WIDTH_TOLERANCE = 1.08f
 
@@ -122,7 +134,7 @@ object BubbleTypesetter {
     }
 
     /**
-     * 在 [erodedMask] 内部为 [translatedText] 排布中文横排。
+     * 在 [erodedMask] 内部为 [translatedText] 排版。[sourceGlyphSizePx] 为原字的屏幕像素估计。
      * [scaleX] / [scaleY] 为帧像素到屏幕像素的缩放因子（默认 1f），确保 [measureWidth] / [lineHeight]
      * 的屏幕像素度量与气泡内部实际屏幕跨度严格一致。
      */
@@ -134,7 +146,10 @@ object BubbleTypesetter {
         measureWidth: (String, Float) -> Float,
         lineHeight: (Float) -> Float = { it * COMFORTABLE_LINE_SPACING },
         scaleX: Float = 1f,
-        scaleY: Float = 1f
+        scaleY: Float = 1f,
+        sourceGlyphSizePx: Float = 0f,
+        preferVertical: Boolean = false,
+        allowCompactAdaptiveMin: Boolean = true
     ): BubbleTypesetResult {
         val textColor = selectHighContrastTextColor(bgColor)
         val normalized = translatedText.trim()
@@ -153,124 +168,207 @@ object BubbleTypesetter {
         val safeScaleX = scaleX.coerceAtLeast(0.01f)
         val safeScaleY = scaleY.coerceAtLeast(0.01f)
         val safeDensity = density.coerceAtLeast(0.5f)
-        val minFontPx = maxOf(MIN_READABLE_DP * safeDensity, MIN_READABLE_DP)
-        val maxFontPx = maxOf(MAX_FONT_DP * safeDensity, minFontPx)
-
-        // 预计算每行纵坐标对应的最宽连续水平跨度（O(height * width) 一次完成）
-        val maskOriginY = erodedMask.originY
-        val maskH = erodedMask.height
-        val rowSpans = arrayOfNulls<IntRange>(maskH)
-        var minValidY = Int.MAX_VALUE
-        var maxValidY = Int.MIN_VALUE
-        var weightedYSum = 0.0
-        var weightSum = 0.0
-
-        for (ly in 0 until maskH) {
-            val gy = maskOriginY + ly
-            val span = erodedMask.widestHorizontalSpanAt(gy)
-            rowSpans[ly] = span
-            if (span != null) {
-                if (gy < minValidY) minValidY = gy
-                if (gy > maxValidY) maxValidY = gy
-                val w = (span.last - span.first + 1).toDouble()
-                weightedYSum += gy * w
-                weightSum += w
-            }
-        }
-
-        if (minValidY > maxValidY || weightSum <= 0.0) {
-            return BubbleTypesetResult(
-                fit = false,
-                fontSizePx = minFontPx,
-                lineSpacingFactor = COMPACT_LINE_SPACING,
-                textColor = textColor,
-                typesetBoundsInFrame = null,
-                lines = emptyList(),
-                reason = "empty_mask_spans"
+        val standardMin = maxOf(MIN_READABLE_DP * safeDensity, MIN_READABLE_DP)
+        val fullMax = maxOf(MAX_FONT_DP * safeDensity, standardMin)
+        val rows = scanBands(erodedMask.originY, erodedMask.height) { erodedMask.widestHorizontalSpanAt(it) }
+            ?: return BubbleTypesetResult(
+                false, standardMin, COMPACT_LINE_SPACING, textColor, null, emptyList(),
+                reason = "empty_mask_spans", minFontSizePx = standardMin
             )
+
+        // 以有效扫描线计算屏幕尺寸，忽略遮罩周围的透明 ROI 留白。
+        val screenWidth = rows.spanExtent * safeScaleX
+        val screenHeight = (rows.last - rows.first + 1) * safeScaleY
+        val shortSide = minOf(screenWidth, screenHeight)
+        val tall = screenHeight >= screenWidth * VERTICAL_ASPECT
+        val smallOrSlim = shortSide <= 5f * standardMin || maxOf(screenWidth, screenHeight) >= 1.8f * shortSide
+        val narrow = shortSide < 4f * standardMin
+        val sourcePx = sourceGlyphSizePx.takeIf { it.isFinite() && it > 0f }
+        // 宽裕气泡可达 20dp。小气泡限制原字的放大倍数，但始终允许尝试标准字号。
+        val adaptiveMax = if (sourcePx == null) fullMax else {
+            maxOf(sourcePx * 1.55f, shortSide * 0.25f).coerceIn(standardMin, fullMax)
         }
 
-        val centroidY = (weightedYSum / weightSum).toFloat()
         val paragraphs = buildKinsokuParagraphs(normalized)
-
-        fun tryFit(units: List<List<AtomicUnit>>, fontSizePx: Float, spacingFactor: Float): BubbleTypesetResult? {
-            return tryLayoutAtFont(
-                paragraphs = units,
-                fontSizePx = fontSizePx,
-                spacingFactor = spacingFactor,
-                lineHeightFn = lineHeight,
-                measureWidth = measureWidth,
-                rowSpans = rowSpans,
-                maskOriginY = maskOriginY,
-                minValidY = minValidY,
-                maxValidY = maxValidY,
-                centroidY = centroidY,
-                density = safeDensity,
-                scaleX = safeScaleX,
-                scaleY = safeScaleY,
-                textColor = textColor
-            )
+        val split by lazy(LazyThreadSafetyMode.NONE) { splitHanWords(paragraphs) }
+        // 竖排的扫描线从右往左。沿列方向使用实际 y 坐标，跨列方向以右边缘为原点。
+        val right = erodedMask.originX + erodedMask.width
+        val columns = if ((tall || preferVertical) && isCjkDominant(normalized)) {
+            scanBands(0, erodedMask.width) { erodedMask.widestVerticalSpanAt(right - 1 - it) }
+        } else null
+        val verticalGlyphs = if (columns == null) emptyList() else {
+            graphemes(mapVerticalPunctuation(normalized)).filterNot { it.isBlank() }.distinct()
         }
+        val glyphCounts = HashMap<String, Int>()
+        fun countGlyphs(s: String) = glyphCounts.getOrPut(s) { graphemes(s).size }
 
-        // Exhaust whole-word layouts before permitting any breaks within Han words.
-        fun findFit(units: List<List<AtomicUnit>>): BubbleTypesetResult? {
-            var orphanFit: BubbleTypesetResult? = null
-            for (spacing in listOf(COMFORTABLE_LINE_SPACING, COMPACT_LINE_SPACING)) {
-                val floorFit = tryFit(units, minFontPx, spacing) ?: continue
-                var best = floorFit
-                var low = minFontPx
-                var high = maxFontPx
-                val largest = tryFit(units, high, spacing)
-                if (largest != null && !largest.hasTrailingOrphan) return largest
-                if (orphanFit == null) orphanFit = largest ?: floorFit
-                repeat(7) {
-                    val mid = (low + high) / 2f
-                    val fit = tryFit(units, mid, spacing)
-                    if (fit != null && (!fit.hasTrailingOrphan || best.hasTrailingOrphan)) {
-                        best = fit
-                        low = mid
+        fun search(minPx: Float, maxPx: Float): BubbleTypesetResult? {
+            val narrowPadding = minPx < standardMin || narrow
+            val columnSteps = if (screenWidth < 4f * minPx) {
+                floatArrayOf(COMFORTABLE_COLUMN_STEP, COMPACT_COLUMN_STEP, NARROW_COLUMN_STEP)
+            } else floatArrayOf(COMFORTABLE_COLUMN_STEP, COMPACT_COLUMN_STEP)
+            val rowSteps = floatArrayOf(COMFORTABLE_LINE_SPACING, COMPACT_LINE_SPACING)
+            fun layout(vertical: Boolean, units: List<List<AtomicUnit>>): BubbleTypesetResult? =
+                findFit(minPx, maxPx, if (vertical) columnSteps else rowSteps) { font, spacing ->
+                    if (vertical) {
+                        tryVerticalLayoutAtFont(
+                            units, font, spacing, requireNotNull(columns), right, verticalGlyphs,
+                            ::countGlyphs, measureWidth, safeDensity, safeScaleX, safeScaleY, textColor
+                        )
                     } else {
-                        high = mid
+                        val lineStep = maxOf(font * spacing, lineHeight(font) * (spacing / 1.25f))
+                        tryLayoutAtFont(
+                            units, font, spacing, lineStep, measureWidth, rows, safeDensity,
+                            safeScaleX, safeScaleY, textColor, narrowPadding
+                        )
                     }
                 }
-                if (!best.hasTrailingOrphan) return best
-                if (best.fontSizePx > orphanFit.fontSizePx) orphanFit = best
+
+            // 两个方向都优先完整词。拆汉字时继续保留标点黏合、英文词和显式分段。
+            fun direction(vertical: Boolean): BubbleTypesetResult? {
+                val whole = layout(vertical, paragraphs)
+                if (whole != null && (!vertical || !whole.hasTrailingOrphan)) return whole
+                if (split == paragraphs) return whole
+                // 保词只能排出孤列时，允许在汉字之间重选断点，标点黏合和显式换行不变。
+                val alternative = layout(vertical, split)
+                return if (whole == null || alternative?.hasTrailingOrphan == false) alternative else whole
             }
-            return orphanFit
+
+            val horizontal = direction(false)
+            val vertical = if (columns != null) direction(true) else null
+            val best = when {
+                horizontal == null -> vertical
+                vertical == null -> horizontal
+                horizontal.fontSizePx > vertical.fontSizePx * FONT_ADVANTAGE -> horizontal
+                vertical.fontSizePx > horizontal.fontSizePx * FONT_ADVANTAGE -> vertical
+                horizontal.hasTrailingOrphan != vertical.hasTrailingOrphan ->
+                    if (horizontal.hasTrailingOrphan) vertical else horizontal
+                (tall || (preferVertical && screenHeight > screenWidth)) && !vertical.hasTrailingOrphan -> vertical
+                else -> horizontal
+            }
+            return best?.copy(minFontSizePx = minPx)
         }
 
-        return findFit(paragraphs) ?: findFit(splitHanWords(paragraphs))
-            ?: run {
-                val diagWidths = sampleRepresentativeWidths(rowSpans, maskOriginY, minValidY, maxValidY, centroidY, minFontPx, lineHeight, safeDensity, safeScaleX, safeScaleY)
-                val fullTextWidth = measureWidth(normalized, minFontPx)
-                val usableHeightPx = ((maxValidY - minValidY + 1) * safeScaleY).roundToInt()
-                val reason = "overflow_at_min_readable_font(minFont=${"%.1f".format(minFontPx)}px,reqW=${fullTextWidth.roundToInt()}px,usableH=${usableHeightPx}px,lineWidths=${diagWidths})"
-                BubbleTypesetResult(
-                    fit = false,
-                    fontSizePx = minFontPx,
-                    lineSpacingFactor = COMPACT_LINE_SPACING,
-                    textColor = textColor,
-                    typesetBoundsInFrame = null,
-                    lines = emptyList(),
-                    reason = reason,
-                    perLineAvailableWidthsPx = diagWidths,
-                    minFontSizePx = minFontPx
-                )
+        search(standardMin, adaptiveMax)?.let { return it }
+
+        // 兼顾原字的 85% 和短边可容纳约五个字的尺度。限制合并框高估带来的影响，
+        // 同时保留原有低密度屏幕的绝对像素保护，避免极窄缝隙被当成可用气泡。
+        val compactFloor = maxOf(MIN_COMPACT_READABLE_DP * safeDensity, MIN_READABLE_DP)
+        val byBubble = shortSide * 0.20f
+        val bySource = sourcePx?.times(0.85f) ?: byBubble
+        val adaptiveMin = if (allowCompactAdaptiveMin && smallOrSlim) {
+            ((bySource + byBubble) / 2f).coerceIn(shortSide * 0.14f, shortSide * 0.23f)
+                .coerceIn(compactFloor, standardMin)
+        } else standardMin
+        if (adaptiveMin < standardMin) search(adaptiveMin, standardMin)?.let { return it }
+
+        val diagWidths = sampleRepresentativeWidths(
+            rows, adaptiveMin, lineHeight, safeDensity, safeScaleX, safeScaleY, adaptiveMin < standardMin || narrow
+        )
+        val fullTextWidth = measureWidth(normalized, adaptiveMin)
+        val reason = "overflow_at_min_readable_font(minFont=${"%.1f".format(adaptiveMin)}px," +
+            "reqW=${fullTextWidth.roundToInt()}px,usableH=${screenHeight.roundToInt()}px,lineWidths=$diagWidths)"
+        return BubbleTypesetResult(
+            false, adaptiveMin, COMPACT_LINE_SPACING, textColor, null, emptyList(),
+            reason, perLineAvailableWidthsPx = diagWidths, minFontSizePx = adaptiveMin
+        )
+    }
+
+    private fun isCjkDominant(text: String): Boolean {
+        var cjk = 0
+        var other = 0
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            when (UnicodeScript.of(cp)) {
+                UnicodeScript.HAN, UnicodeScript.HIRAGANA, UnicodeScript.KATAKANA, UnicodeScript.HANGUL -> cjk++
+                else -> if (Character.isLetterOrDigit(cp)) other++
             }
+            i += Character.charCount(cp)
+        }
+        return cjk > other
+    }
+
+    private data class Bands(
+        val origin: Int,
+        val spans: Array<IntRange?>,
+        val first: Int,
+        val last: Int,
+        val centroid: Float,
+        val spanExtent: Int
+    )
+
+    private inline fun scanBands(origin: Int, count: Int, spanAt: (Int) -> IntRange?): Bands? {
+        val spans = arrayOfNulls<IntRange>(count)
+        var first = Int.MAX_VALUE
+        var last = Int.MIN_VALUE
+        var minStart = Int.MAX_VALUE
+        var maxEnd = Int.MIN_VALUE
+        var weightedSum = 0.0
+        var weight = 0.0
+        for (index in spans.indices) {
+            val coord = origin + index
+            val span = spanAt(coord) ?: continue
+            spans[index] = span
+            first = minOf(first, coord)
+            last = coord
+            minStart = minOf(minStart, span.first)
+            maxEnd = maxOf(maxEnd, span.last)
+            val length = (span.last - span.first + 1).toDouble()
+            weightedSum += coord * length
+            weight += length
+        }
+        if (weight == 0.0) return null
+        return Bands(origin, spans, first, last, (weightedSum / weight).toFloat(), maxEnd - minStart + 1)
+    }
+
+    private fun findFit(
+        minFontPx: Float,
+        maxFontPx: Float,
+        spacings: FloatArray,
+        tryFit: (Float, Float) -> BubbleTypesetResult?
+    ): BubbleTypesetResult? {
+        var orphanFit: BubbleTypesetResult? = null
+        for (spacing in spacings) {
+            if (spacing == NARROW_COLUMN_STEP && orphanFit != null) break
+            val floorFit = tryFit(minFontPx, spacing) ?: continue
+            if (minFontPx == maxFontPx) {
+                if (!floorFit.hasTrailingOrphan) return floorFit
+                orphanFit = floorFit
+                continue
+            }
+            var best = floorFit
+            var low = minFontPx
+            var high = maxFontPx
+            val largest = tryFit(high, spacing)
+            if (largest != null && !largest.hasTrailingOrphan) return largest
+            if (orphanFit == null) orphanFit = largest ?: floorFit
+            repeat(7) {
+                val mid = (low + high) / 2f
+                val fit = tryFit(mid, spacing)
+                if (fit != null && (!fit.hasTrailingOrphan || best.hasTrailingOrphan)) {
+                    best = fit
+                    low = mid
+                } else {
+                    high = mid
+                }
+            }
+            if (!best.hasTrailingOrphan) return best
+            if (best.fontSizePx > orphanFit.fontSizePx) orphanFit = best
+        }
+        return orphanFit
     }
 
     private fun sampleRepresentativeWidths(
-        rowSpans: Array<IntRange?>,
-        maskOriginY: Int,
-        minValidY: Int,
-        maxValidY: Int,
-        centroidY: Float,
+        bands: Bands,
         minFontPx: Float,
         lineHeightFn: (Float) -> Float,
         density: Float,
         scaleX: Float,
-        scaleY: Float
+        scaleY: Float,
+        narrowPadding: Boolean
     ): List<Int> {
+        val (maskOriginY, rowSpans, minValidY, maxValidY, centroidY) = bands
         val stepFrame = (maxOf(minFontPx * COMPACT_LINE_SPACING, lineHeightFn(minFontPx) * (COMPACT_LINE_SPACING / 1.25f))) / scaleY
         val boxHFrame = (minFontPx * 1.08f) / scaleY
         val out = ArrayList<Int>()
@@ -280,7 +378,7 @@ object BubbleTypesetter {
         for (i in 0 until maxRows) {
             val t = startTop + i * stepFrame
             val b = t + boxHFrame
-            val span = safeSpanForBand(t, b, rowSpans, maskOriginY, density, scaleX)
+            val span = safeSpanForBand(t, b, rowSpans, maskOriginY, density, scaleX, minFontPx, narrowPadding)
             out.add(span?.availWidthScreen?.roundToInt() ?: 0)
         }
         return out
@@ -298,32 +396,93 @@ object BubbleTypesetter {
 
     private data class SafeSpan(val leftF: Int, val rightF: Int, val availWidthScreen: Float, val hPadFrame: Float)
 
-    private fun tryLayoutAtFont(
+    /** 从排版时的首字估计基线还原字格中心，再以绘制字体的实际度量居中。 */
+    internal fun centeredVerticalBaseline(
+        firstBaseline: Float, charStep: Float, ascent: Float, descent: Float
+    ): Float {
+        val centerY = firstBaseline + (0.5f - VERTICAL_BASELINE_FRACTION) * charStep
+        return centerY - (ascent + descent) * 0.5f
+    }
+
+    /**
+     * 在 (y, right - x) 坐标系内复用横排的跨度求交与动态断行。
+     * 先用原标点进行避头尾分词，绘制前再换成等字数的竖排标点。
+     */
+    private fun tryVerticalLayoutAtFont(
         paragraphs: List<List<AtomicUnit>>,
         fontSizePx: Float,
         spacingFactor: Float,
-        lineHeightFn: (Float) -> Float,
+        columns: Bands,
+        right: Int,
+        glyphs: List<String>,
+        countGlyphs: (String) -> Int,
         measureWidth: (String, Float) -> Float,
-        rowSpans: Array<IntRange?>,
-        maskOriginY: Int,
-        minValidY: Int,
-        maxValidY: Int,
-        centroidY: Float,
         density: Float,
         scaleX: Float,
         scaleY: Float,
         textColor: Int
     ): BubbleTypesetResult? {
+        val widest = glyphs.maxOfOrNull { measureWidth(it, fontSizePx) } ?: return null
+        val columnWidth = maxOf(fontSizePx, widest)
+        val colStep = columnWidth * spacingFactor
+        val stepPx = fontSizePx * VERTICAL_CHAR_STEP
+        val layout = tryLayoutAtFont(
+            paragraphs, fontSizePx, spacingFactor, colStep,
+            measureWidth = { s, _ -> countGlyphs(s) * stepPx },
+            bands = columns, density = density, scaleX = scaleY, scaleY = scaleX,
+            textColor = textColor, narrowPadding = true, columnWidthPx = columnWidth,
+            columnGlyphCount = countGlyphs
+        ) ?: return null
+        val bounds = layout.typesetBoundsInFrame ?: return null
+        val stepFrame = stepPx / scaleY
+        return layout.copy(
+            typesetBoundsInFrame = PixelBox(right - bounds.bottom, bounds.left, right - bounds.top, bounds.right),
+            lines = layout.lines.map { line ->
+                FrameTypesetLine(
+                    text = mapVerticalPunctuation(line.text),
+                    xInFrame = right - line.bottomInFrame,
+                    topInFrame = line.xInFrame,
+                    bottomInFrame = line.xInFrame + line.widthPx / scaleY,
+                    baselineYInFrame = if (line.text.isEmpty()) line.xInFrame
+                        else line.xInFrame + stepFrame * VERTICAL_BASELINE_FRACTION,
+                    widthPx = columnWidth,
+                    availableWidthPx = columnWidth,
+                    isVertical = true,
+                    charStepInFrame = stepFrame
+                )
+            }
+        )
+    }
+
+    private fun tryLayoutAtFont(
+        paragraphs: List<List<AtomicUnit>>,
+        fontSizePx: Float,
+        spacingFactor: Float,
+        lineStepScreen: Float,
+        measureWidth: (String, Float) -> Float,
+        bands: Bands,
+        density: Float,
+        scaleX: Float,
+        scaleY: Float,
+        textColor: Int,
+        narrowPadding: Boolean,
+        columnWidthPx: Float? = null,
+        columnGlyphCount: ((String) -> Int)? = null
+    ): BubbleTypesetResult? {
+        val (maskOriginY, rowSpans, minValidY, maxValidY, centroid) = bands
+        // 反向扫描列时坐标为像素索引，换回列边界坐标时需对齐像素中心。
+        val vertical = columnWidthPx != null
+        val centroidY = if (vertical) centroid + 0.5f else centroid
         val widthCache = HashMap<String, Float>(64)
         fun measure(s: String): Float = widthCache.getOrPut(s) { measureWidth(s, fontSizePx) }
 
-        val injectedH = lineHeightFn(fontSizePx)
-        val lineStepScreen = maxOf(fontSizePx * spacingFactor, injectedH * (spacingFactor / 1.25f))
-        val glyphBoxHScreen = maxOf(fontSizePx * 1.08f, lineStepScreen * 0.88f).coerceAtMost(lineStepScreen)
+        val glyphBoxHScreen = columnWidthPx
+            ?: maxOf(fontSizePx * 1.08f, lineStepScreen * 0.88f).coerceAtMost(lineStepScreen)
         val lineStepFrame = lineStepScreen / scaleY
         val glyphBoxHFrame = glyphBoxHScreen / scaleY
 
-        val vPadScreen = maxOf(1.5f, 2f * density).coerceAtMost(lineStepScreen * 0.25f)
+        val vPadScreen = if (narrowPadding) maxOf(1f, fontSizePx * 0.10f)
+            else maxOf(1.5f, 2f * density).coerceAtMost(lineStepScreen * 0.25f)
         val vPadFrame = vPadScreen / scaleY
         val usableTopF = minValidY + vPadFrame
         val usableBottomF = (maxValidY + 1) - vPadFrame
@@ -371,7 +530,10 @@ object BubbleTypesetter {
                         rowSpans = rowSpans,
                         maskOriginY = maskOriginY,
                         density = density,
-                        scaleX = scaleX
+                        scaleX = scaleX,
+                        fontSizePx = fontSizePx,
+                        narrowPadding = narrowPadding,
+                        vertical = vertical
                     )
                     if (span == null || span.availWidthScreen <= 1f) {
                         spansOk = false
@@ -382,7 +544,9 @@ object BubbleTypesetter {
                 }
                 if (!spansOk) continue
 
-                val wrap = wrapParagraphsIntoWidths(paragraphs, widths, ::measure, useAllRows = true) ?: continue
+                val wrap = wrapParagraphsIntoWidths(
+                    paragraphs, widths, ::measure, useAllRows = true, columnGlyphCount = columnGlyphCount
+                ) ?: continue
                 var wrapped = wrap.lines
                 var usedLines = wrapped.size
                 if (usedLines == 0 || usedLines > targetLines) continue
@@ -390,7 +554,7 @@ object BubbleTypesetter {
                 // 防孤字合并（DeepTranslate 启发）：若末行仅含 <= 2 个汉字，
                 // 且并入上一行后不超过 1.08 倍可用宽度并严格处于安全气泡轮廓内（rawWidth - 2px），则合并消除孤字行。
                 // 显式换行开始新段。只有末段自身自动折行时，才可尝试合并末行。
-                val mergedOrphan = if (wrap.lastParagraphRows > 1) {
+                val mergedOrphan = if (wrap.lastParagraphRows > 1 && columnWidthPx == null) {
                     tryMergeTrailingOrphan(wrapped, spans, ::measure, scaleX)
                 } else null
                 if (mergedOrphan != null) {
@@ -435,11 +599,20 @@ object BubbleTypesetter {
                 }
                 val balancePenalty = fillVar / usedLines
                 val lastParagraphRows = wrap.lastParagraphRows - (wrap.lines.size - usedLines)
-                val orphan = lastParagraphRows > 1 && isOrphan(wrapped.last())
+                val orphan = if (vertical) wrap.singleGlyphColumns > 0
+                    else lastParagraphRows > 1 && isOrphan(wrapped.last())
+                val columnPenalty = if (columnGlyphCount != null && usedLines > 1) {
+                    val mean = wrapped.sumOf(columnGlyphCount).toDouble() / usedLines
+                    val variance = wrapped.sumOf {
+                        val delta = columnGlyphCount(it) - mean
+                        delta * delta
+                    } / usedLines
+                    variance * COLUMN_VARIANCE_WEIGHT + wrap.singleGlyphColumns * SINGLE_GLYPH_COLUMN_PENALTY
+                } else 0.0
                 if (!orphan && wrap.wordSplits == 0) firstBalanced = minOf(firstBalanced, targetLines)
                 val score = centerPenalty * 2.0 + balancePenalty * 2.0 + (1 - meanFill) * 0.35 +
-                    usedLines * 0.10 + wrap.wordSplits * WORD_SPLIT_PENALTY +
-                    (if (orphan) ORPHAN_PENALTY else 0.0)
+                    usedLines * 0.10 + wrap.wordSplits * WORD_SPLIT_PENALTY + columnPenalty +
+                    (if (!vertical && orphan) ORPHAN_PENALTY else 0.0)
 
                 if (score < bestScore) {
                     bestScore = score
@@ -455,8 +628,7 @@ object BubbleTypesetter {
                         spacingFactor = spacingFactor,
                         scaleX = scaleX,
                         textColor = textColor,
-                        hasTrailingOrphan = orphan,
-                        minFontSizePx = maxOf(MIN_READABLE_DP * density, MIN_READABLE_DP)
+                        hasTrailingOrphan = orphan
                     )
                 }
             }
@@ -479,8 +651,7 @@ object BubbleTypesetter {
         spacingFactor: Float,
         scaleX: Float,
         textColor: Int,
-        hasTrailingOrphan: Boolean,
-        minFontSizePx: Float
+        hasTrailingOrphan: Boolean
     ): BubbleTypesetResult {
         val outLines = ArrayList<FrameTypesetLine>(linesText.size)
         val availList = ArrayList<Int>(linesText.size)
@@ -535,8 +706,7 @@ object BubbleTypesetter {
             lines = outLines,
             reason = "ok",
             perLineAvailableWidthsPx = availList,
-            hasTrailingOrphan = hasTrailingOrphan,
-            minFontSizePx = minFontSizePx
+            hasTrailingOrphan = hasTrailingOrphan
         )
     }
 
@@ -565,8 +735,7 @@ object BubbleTypesetter {
     }
 
     /**
-     * 对 [lineTopF, lineBottomF] 区间内的顶部、底部及中间每一行求 `widestHorizontalSpanAt(y)` 交集，
-     * 并减去左右安全内边距。
+     * 对整条字带覆盖的全部扫描线求连续跨度交集，再减去两端的安全内边距。
      */
     private fun safeSpanForBand(
         lineTopF: Float,
@@ -574,7 +743,10 @@ object BubbleTypesetter {
         rowSpans: Array<IntRange?>,
         maskOriginY: Int,
         density: Float,
-        scaleX: Float
+        scaleX: Float,
+        fontSizePx: Float,
+        narrowPadding: Boolean,
+        vertical: Boolean = false
     ): SafeSpan? {
         val topRow = floor(lineTopF).toInt()
         val bottomRow = (ceil(lineBottomF).toInt() - 1).coerceAtLeast(topRow)
@@ -593,7 +765,12 @@ object BubbleTypesetter {
         }
 
         val rawWidthScreen = (safeRight - safeLeft) * scaleX
-        val hPadScreen = minOf(maxOf(2f, 3f * density), rawWidthScreen * 0.08f).coerceAtLeast(2f)
+        // 竖排复用转置后的跨度，沿跨度两端扣除的才是每列真正的上下留白。
+        val hPadScreen = when {
+            vertical -> maxOf(2f, fontSizePx * 0.16f)
+            narrowPadding -> maxOf(1f, fontSizePx * 0.10f)
+            else -> minOf(maxOf(2f, 3f * density), rawWidthScreen * 0.08f).coerceAtLeast(2f)
+        }
         val availWidthScreen = rawWidthScreen - 2f * hPadScreen
         if (availWidthScreen <= 0f) return null
         return SafeSpan(
@@ -826,7 +1003,8 @@ object BubbleTypesetter {
         val lines: List<String>,
         val cost: Double,
         val wordSplits: Int = 0,
-        val lastParagraphRows: Int = 0
+        val lastParagraphRows: Int = 0,
+        val singleGlyphColumns: Int = 0
     )
     private data class WrapPosition(val paragraph: Int, val offset: Int, val row: Int)
 
@@ -834,7 +1012,8 @@ object BubbleTypesetter {
         paragraphs: List<List<AtomicUnit>>,
         widths: FloatArray,
         measure: (String) -> Float,
-        useAllRows: Boolean = false
+        useAllRows: Boolean = false,
+        columnGlyphCount: ((String) -> Int)? = null
     ): WrapResult? {
         val memo = HashMap<WrapPosition, WrapResult?>()
 
@@ -873,9 +1052,15 @@ object BubbleTypesetter {
                 } ?: continue
 
                 val split = next < units.size && units[next].splitBefore
-                val orphan = offset > 0 && tail.lines.isEmpty() && isOrphan(text)
+                val orphan = columnGlyphCount == null && offset > 0 && tail.lines.isEmpty() && isOrphan(text)
+                val cells = columnGlyphCount?.invoke(text) ?: 0
+                // 段首、段中、段尾一视同仁，单独占一整段的字由作者显式换行决定。
+                val singleGlyphColumn = cells == 1 && (offset > 0 || next < units.size)
                 val unused = 1.0 - (measured / limit.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                // 固定列数和总字数时，最小化各列字数平方和等价于最小化方差。
                 val cost = tail.cost + unused * unused + 0.2 +
+                    cells.toDouble() * cells * COLUMN_VARIANCE_WEIGHT +
+                    (if (singleGlyphColumn) SINGLE_GLYPH_COLUMN_PENALTY else 0.0) +
                     (if (split) WORD_SPLIT_PENALTY else 0.0) +
                     (if (orphan) ORPHAN_PENALTY else 0.0)
                 if (best == null || cost < best.cost) {
@@ -883,7 +1068,8 @@ object BubbleTypesetter {
                         listOf(text) + tail.lines,
                         cost,
                         tail.wordSplits + if (split) 1 else 0,
-                        tail.lastParagraphRows + if (paragraphIndex == paragraphs.lastIndex) 1 else 0
+                        tail.lastParagraphRows + if (paragraphIndex == paragraphs.lastIndex) 1 else 0,
+                        tail.singleGlyphColumns + if (singleGlyphColumn) 1 else 0
                     )
                 }
             }
@@ -926,7 +1112,7 @@ object BubbleTypesetter {
         }
     }
 
-    private fun graphemes(text: String): List<String> {
+    internal fun graphemes(text: String): List<String> {
         val iterator = BreakIterator.getCharacterInstance(Locale.ROOT)
         iterator.setText(text)
         val out = ArrayList<String>(text.length)

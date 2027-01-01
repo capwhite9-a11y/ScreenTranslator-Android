@@ -164,7 +164,7 @@ data class TranslatorConfig(
     val systemPrompt: String = "",
     val requestBodyTemplate: String = DEFAULT_JSON_BODY_TEMPLATE,
     val responseJsonPath: String = DEFAULT_RESPONSE_JSON_PATH,
-    val timeoutMillis: Long = 15_000L,
+    val timeoutMillis: Long = 25_000L,
     val extraHeaders: Map<String, String> = emptyMap(),
     /** 是否启用 OpenAI 兼容结构化 JSON 响应约束（网关返回 400 不支持时自动降级兼容） */
     val structuredJsonOutput: Boolean = true,

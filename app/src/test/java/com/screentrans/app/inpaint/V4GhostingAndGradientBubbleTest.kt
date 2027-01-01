@@ -25,6 +25,207 @@ import org.junit.Test
 class V4GhostingAndGradientBubbleTest {
 
     @Test
+    fun missedColumnAndFaintEdgesAreRepairedWithoutChangingExtractorOrDetachedRule() {
+        val ink = 0xFF101010.toInt()
+        val image = blankImage(256, 320, ink)
+        fillRect(image, 48, 24, 196, 296, -1)
+        val right = PixelBox(120, 58, 146, 236)
+        val region = makeRegion("missed", right, listOf(right), TextOrientation.VERTICAL, "我绝对不会放弃！")
+            .copy(mergedSourceText = "ボクは絶対諦めない！")
+        // 两列等量墨迹，左列远离唯一的 OCR 框，最淡的抗锯齿环与白底只有一级色差。
+        for (x in listOf(76, 126)) for (y in 76..196 step 30) {
+            fillRect(image, x, y, x + 14, y + 15, 0xFFFEFEFE.toInt())
+            fillRect(image, x + 1, y + 1, x + 13, y + 14, 0xFFBBBBBB.toInt())
+            fillRect(image, x + 2, y + 2, x + 12, y + 13, 0xFF666666.toInt())
+            fillRect(image, x + 3, y + 3, x + 11, y + 12, ink)
+        }
+        image.setPixel(82, 219, ink)
+        fillRect(image, 103, 70, 105, 186, 0xFF909090.toInt())
+
+        val bubble = BubbleMaskDetector.detect(image, region)
+        assertEquals(bubble.reason, BackgroundKind.SOLID_BUBBLE, bubble.kind)
+        val safe = requireNotNull(bubble.erodedMask)
+        val glyph = requireNotNull(GlyphMaskExtractor.extract(image, region, bubble))
+        assertEquals(0, glyph.alphaAt(80, 80))
+        val direct = requireNotNull(LocalBackgroundInpainter.inpaint(image, bubble, glyph))
+        assertTrue(direct.coversGlyphs(glyph))
+        assertEquals(0, glyph.alphaAt(80, 80))
+        val item = render(image, region, debug = true)
+        assertEquals(item.region.fallbackReason, RegionStatus.TYPESET_READY, item.region.status)
+        assertTrue(requireNotNull(item.region.diagnostics).unrecognizedInkRatio >= 0.42f)
+        val finalMask = requireNotNull(item.region.glyphMask)
+        assertEquals(direct.patchBoundsInFrame, finalMask.bounds)
+        assertEquals(finalMask.bounds, item.patchScreenBox)
+        assertEquals(item.patchScreenBox, item.debugGlyphMaskBoundsInScreen)
+        val patch = requireNotNull(item.patchArgb)
+        assertTrue(direct.patchImage.pixels.contentEquals(patch.pixels))
+        for (y in 0 until image.height) for (x in 0 until image.width) {
+            val original = image.getPixel(x, y)
+            val rule = x in 103..104 && y in 70..185
+            val expected = if (x in 48..195 && y in 24..295 && !rule) -1 else original
+            assertEquals("($x,$y)", expected, compositePixel(original, patch, finalMask.bounds, x, y))
+            if (rule || !safe.isInside(x, y)) assertEquals(0, finalMask.alphaAt(x, y))
+            if (expected != original) {
+                assertEquals(255, finalMask.alphaAt(x, y))
+                assertEquals(-1, patch.getPixel(x - finalMask.originX, y - finalMask.originY))
+            }
+        }
+
+        // 上游明确报告整列漏识时，仍不能覆盖原文。
+        val unreliable = render(image, region.copy(unrecognizedInkRatio = 0.6f), debug = false)
+        assertEquals(RegionStatus.FALLBACK_UNRELIABLE_TEXT, unreliable.region.status)
+        assertNull(unreliable.patchArgb)
+    }
+
+    @Test
+    fun solidExpansionRespectsDisconnectedAreasHolesAndBoundaryConnectedInk() {
+        val bg = 0xFFBDD7F8.toInt()
+        val ink = 0xFF141418.toInt()
+        val image = blankImage(140, 100, bg)
+        val safe = Mask2D(10, 10, 120, 80, ByteArray(120 * 80) {
+            if (it % 120 == 90 || (it % 120 == 42 && it / 120 == 25)) 0 else -1
+        })
+        val bubble = BubbleAnalysis(BackgroundKind.SOLID_BUBBLE, safe.bounds, safe, safe, bg, false, "ok")
+        val glyph = Mask2D(80, 60, 8, 10, ByteArray(80) { -1 })
+        fillRect(image, 80, 60, 88, 70, ink)
+        fillRect(image, 20, 18, 30, 31, ink)
+        val preserved = fillRect(image, 46, 35, 54, 41, ink) + // 遮罩孔洞
+            fillRect(image, 110, 30, 120, 40, ink) + // 相邻气泡
+            fillRect(image, 25, 44, 74, 46, ink) + // 水平装饰线
+            fillRect(image, 45, 10, 50, 19, ink) // 触及安全区上沿
+        val result = requireNotNull(LocalBackgroundInpainter.inpaint(image, bubble, glyph))
+        val box = result.patchBoundsInFrame
+        assertEquals(bg, compositePixel(ink, result.patchImage, box, 21, 20))
+        for ((x, y) in preserved) {
+            assertEquals(ink, compositePixel(ink, result.patchImage, box, x, y))
+        }
+        assertTrue(result.coversGlyphs(glyph))
+        result.patchImage.setPixel(81 - box.left, 61 - box.top, 0)
+        assertFalse(result.coversGlyphs(glyph))
+    }
+
+    @Test
+    fun groupedSolidPanelsNeverExpandIntoUnmaskedInk() {
+        val blue = 0xFFBDD7F8.toInt()
+        val image = blankImage(80, 80, -1)
+        image.pixels.fill(blue, 40 * image.width)
+        fun panel(y: Int, bg: Int): BubbleAnalysis {
+            val safe = Mask2D(5, y, 70, 30, ByteArray(70 * 30) { -1 })
+            return BubbleAnalysis(BackgroundKind.SOLID_BUBBLE, safe.bounds, safe, safe, bg, false, "ok")
+        }
+        val panels = listOf(panel(5, -1), panel(45, blue))
+        val bounds = PixelBox(5, 5, 75, 75)
+        val safe = requireNotNull(BubbleMaskDetector.mergeMasksUnion(panels.map { it.erodedMask!! }, bounds))
+        val grouped = BubbleAnalysis(BackgroundKind.SOLID_BUBBLE, bounds, safe, safe, -1, false, "ok", panels = panels)
+        val glyph = Mask2D(20, 12, 40, 56, ByteArray(40 * 56) {
+            if (it / 40 < 8 && it % 40 < 8 || it / 40 >= 48 && it % 40 >= 32) -1 else 0
+        })
+        val ink = 0xFF141418.toInt()
+        fillRect(image, 20, 12, 28, 20, ink)
+        fillRect(image, 52, 60, 60, 68, ink)
+        for (y in listOf(22, 50)) fillRect(image, 36, y, 44, y + 6, ink)
+        val patch = requireNotNull(LocalBackgroundInpainter.inpaint(image, grouped, glyph))
+        assertTrue(patch.coversGlyphs(glyph))
+        assertEquals(glyph.bounds, patch.patchBoundsInFrame)
+        for (i in glyph.alpha.indices) {
+            val expected = if (glyph.alpha[i].toInt() == 0) 0 else if (i / glyph.width < 8) -1 else blue
+            assertEquals(expected, patch.patchImage.pixels[i])
+        }
+    }
+
+    @Test
+    fun denseSolidBubbleErasesTightKanaAndIsolatedInkButLeavesRulesUntouched() {
+        val white = -1
+        val black = 0xFF101010.toInt()
+        val left = PixelBox(80, 64, 104, 180)
+        val right = PixelBox(120, 64, 144, 180)
+        val region = makeRegion("kana", left.union(right), listOf(right, left), TextOrientation.VERTICAL, "作为勇者……")
+        for (open in listOf(false, true)) {
+            val image = blankImage(240, 248, if (open) white else black)
+            fillRect(image, 44, 24, 186, 224, white)
+            // 两列原文。第二笔越过紧框 3px，独立浊点、淡笔与主字间的空隙大于膨胀半径。
+            fillRect(image, 85, 80, 99, 85, black)
+            fillRect(image, 96, 83, 99, 103, black)
+            fillRect(image, 77, 100, 99, 105, 0xFF999999.toInt())
+            fillRect(image, 78, 101, 98, 104, black)
+            fillRect(image, 126, 80, 143, 85, 0xFFDDDDDD.toInt())
+            fillRect(image, 127, 81, 142, 84, black)
+            image.setPixel(117, 116, 0xFF888888.toInt())
+            image.setPixel(145, 142, black)
+            fillRect(image, 105, 130, 107, 137, 0xFFFAFAFA.toInt())
+            fillRect(image, 124, 181, 134, 183, 0xFFFBFBFB.toInt())
+            // 这条独立竖线距离右列字边只有 3px，膨胀不能涂掉它。
+            val rule = fillRect(image, 146, 65, 148, 115, 0xFF505050.toInt())
+            val item = MangaInPlaceEngine.buildRenderFrameFromArgb(
+                image, FrameCaptureMetadata(1L, 0L, 240, 248, PixelBox(0, 0, 240, 248)),
+                listOf(region), "test", DisplayMode.MANGA_INPLACE, false, 3.25f, ::measureWidth, ::lineHeight
+            ).items.single()
+            assertEquals(RegionStatus.TYPESET_READY, item.region.status)
+            assertEquals(BackgroundKind.SOLID_BUBBLE, item.region.backgroundKind)
+            val mask = requireNotNull(item.region.glyphMask)
+            val safe = requireNotNull(item.region.bubbleMask)
+            val patch = requireNotNull(item.patchArgb)
+            val box = requireNotNull(item.patchScreenBox)
+            for (y in 24 until 224) for (x in 44 until 186) {
+                val original = image.getPixel(x, y)
+                val expected = if (x in 146..147 && y in 65..114) original else white
+                assertEquals("open=$open ($x,$y)", expected, compositePixel(original, patch, box, x, y))
+                if (original != expected) assertEquals(255, mask.alphaAt(x, y))
+                if (mask.alphaAt(x, y) != 0) {
+                    assertTrue(safe.isInside(x, y))
+                    assertEquals(white, patch.getPixel(x - box.left, y - box.top))
+                }
+            }
+            for ((x, y) in rule) assertEquals(0, mask.alphaAt(x, y))
+        }
+    }
+
+    @Test
+    fun solidPatchIgnoresGraySamplesAndFullyCoversEvenLowAlphaEdges() {
+        val safe = Mask2D(0, 0, 12, 12, ByteArray(144) { -1 })
+        val edge = byteArrayOf(0, 1, 64, -1)
+        val mask = Mask2D(4, 4, 4, 4, ByteArray(16) { edge[it % 4] })
+        for (bg in listOf(-1, 0xFFBDD7F8.toInt())) {
+            val bubble = BubbleAnalysis(BackgroundKind.SOLID_BUBBLE, safe.bounds, safe, safe, bg, false, "ok")
+            val image = blankImage(12, 12, bg)
+            // 密集排字时取样隔离带外可能只剩很少净底色，灰边不能带偏整个补丁。
+            fillRect(image, 0, 0, 12, 1, bg - 0x101010)
+            fillRect(image, 0, 11, 12, 12, bg - 0x101010)
+            fillRect(image, 0, 1, 1, 11, bg - 0x101010)
+            fillRect(image, 11, 1, 12, 11, bg - 0x101010)
+            val patch = requireNotNull(LocalBackgroundInpainter.inpaint(image, bubble, mask))
+            assertEquals(bg, patch.restoredBgColor)
+            for (i in mask.alpha.indices) {
+                assertEquals(if (i % 4 == 0) 0 else bg, patch.patchImage.pixels[i])
+            }
+        }
+    }
+
+    @Test
+    fun partialNeighborAndLongRuleCrossingOcrBoxStayOutsideSolidPatch() {
+        val black = 0xFF141414.toInt()
+        val image = blankImage(260, 220, black)
+        fillRect(image, 40, 28, 178, 190, -1)
+        val line = PixelBox(90, 70, 150, 98)
+        val neighbor = PixelBox(156, 58, 222, 120) // 中心在气泡外，左端仍与安全内区相交。
+        val region = makeRegion("edge", line, listOf(line), TextOrientation.HORIZONTAL, "勇者")
+        fillRect(image, 137, 74, 150, 80, black)
+        fillRect(image, 157, 75, 162, 80, black)
+        val rule = fillRect(image, 60, 85, 154, 87, black)
+        val bubble = BubbleMaskDetector.detect(image, region, otherRegionBoxes = listOf(neighbor))
+        assertEquals(BackgroundKind.SOLID_BUBBLE, bubble.kind)
+        val mask = requireNotNull(GlyphMaskExtractor.extract(image, region, bubble, density = 3.25f))
+        val patch = requireNotNull(LocalBackgroundInpainter.inpaint(image, bubble, mask))
+        assertTrue(patch.coversGlyphs(mask))
+        assertEquals(255, mask.alphaAt(149, 79))
+        for ((x, y) in rule) assertEquals(0, mask.alphaAt(x, y))
+        for (y in neighbor.top until neighbor.bottom) for (x in neighbor.left until neighbor.right) {
+            assertEquals(0, mask.alphaAt(x, y))
+            assertFalse(requireNotNull(bubble.erodedMask).isInside(x, y))
+        }
+    }
+
+    @Test
     fun whiteSolidBubbleWithAntiAliasedGlyphLeavesZeroResidualAfterComposite() {
         val w = 280
         val h = 280

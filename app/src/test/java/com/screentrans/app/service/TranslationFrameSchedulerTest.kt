@@ -1,10 +1,14 @@
 package com.screentrans.app.service
 
 import com.screentrans.app.model.PixelBox
+import com.screentrans.app.ocr.FrameDiffEngine
 import com.screentrans.app.ocr.GrayscaleSample
+import com.screentrans.app.translator.TranslationFeedback
+import com.screentrans.app.translator.prepareOfflineModels
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -26,6 +30,10 @@ class TranslationFrameSchedulerTest {
         var probeDelay = 0L
         var ocrDelay = 0L
         var captures = 0
+        var failCleanCapture = false
+        var onError: (String) -> Unit = { error(it) }
+        var beforeTranslation: suspend () -> Unit = {}
+        val busyEvents = mutableListOf<Boolean>()
         val recognized = mutableListOf<Int>()
         val shown = mutableListOf<Int>()
         val scheduler = TranslationFrameScheduler(
@@ -65,13 +73,15 @@ class TranslationFrameSchedulerTest {
             if (failures > 0) { failures--; return null }
             return if (reader) 240 else page
         }
-        override suspend fun captureCleanFrame(): Int {
+        override suspend fun captureCleanFrame(): Int? {
             captures++
             check(monitoring)
+            if (failCleanCapture) return null
             return if (reader) 240 else page
         }
         override suspend fun runOcrAndTranslate(frame: Int, taskId: Long, generation: Long): OverlayRenderPayload<Int> {
             recognized.add(frame)
+            beforeTranslation()
             // 模拟无法立刻取消的识别回调，必须靠版本检查拒绝旧结果。
             withContext(NonCancellable) { delay(ocrDelay) }
             return OverlayRenderPayload(listOf(frame), frame.toString(), "mock")
@@ -82,9 +92,9 @@ class TranslationFrameSchedulerTest {
             sync()
         }
         override fun hideOverlay() { visible = false; sync() }
-        override fun setBusy(busy: Boolean) {}
+        override fun setBusy(busy: Boolean) { busyEvents.add(busy) }
         override fun notifyEmpty(automatic: Boolean) {}
-        override fun notifyError(message: String, automatic: Boolean) { error(message) }
+        override fun notifyError(message: String, automatic: Boolean) { onError(message) }
         override suspend fun awaitSettleDelay(millis: Long) = delay(millis)
     }
 
@@ -140,6 +150,129 @@ class TranslationFrameSchedulerTest {
         assertEquals(listOf(10), h.recognized)
         assertTrue(h.shown.isEmpty())
         assertFalse(h.monitoring)
+    }
+
+    @Test fun manualWithoutOverlaySurvivesChromeLocalMotionAndSmallGlobalShift() = runTest {
+        for (smart in listOf(false, true)) {
+            val h = Host(backgroundScope)
+            h.smart = smart
+            h.ocrDelay = 2000
+            h.scheduler.requestManual()
+            assertTrue(h.busyEvents.last())
+            runCurrent()
+            val version = h.coordinator.currentContentVersion()
+            val bounds = h.getContentBounds(h.page)
+            val control = FrameDiffEngine().apply { commitBaseline(h.extractSample(h.page)) }
+            val samples = listOf(
+                IntArray(4096) { if (it / 64 < 6) 235 else h.page },
+                IntArray(4096) { if (it / 64 in 20..26 && it % 64 in 20..26) 235 else h.page },
+                IntArray(4096) { h.page + 17 }
+            )
+            samples.forEachIndexed { index, luma ->
+                val sample = GrayscaleSample(64, 64, 64, luma)
+                assertTrue(control.probeAgainstBaseline(sample, bounds, emptyList()).changed)
+                assertFalse(h.coordinator.onFastProbeSample(
+                    sample, bounds, emptyList(), index + 1L, scheduleFollowUp = smart
+                ))
+            }
+            assertEquals(version, h.coordinator.currentContentVersion())
+            assertFalse(h.coordinator.isIdleCountdownPending())
+            advanceTimeBy(2001)
+            assertEquals(listOf(10), h.shown)
+            assertFalse(h.busyEvents.last())
+        }
+    }
+
+    @Test fun turnDuringManualRefreshClearsVisibleOverlayAndRejectsLateResult() = runTest {
+        val h = Host(backgroundScope)
+        h.scheduler.requestManual()
+        runCurrent()
+        h.ocrDelay = 2000
+        h.scheduler.requestManual()
+        runCurrent()
+        assertTrue(h.visible)
+        val version = h.coordinator.currentContentVersion()
+        h.turn()
+        assertFalse(h.visible)
+        assertFalse(h.busyEvents.last())
+        assertFalse(h.coordinator.isTaskValid(version))
+        advanceTimeBy(2001)
+        assertEquals(listOf(10), h.shown)
+        assertFalse(h.monitoring)
+    }
+
+    @Test fun queuedManualOwnsBusyImmediatelyAndOldCallbackCannotClearIt() = runTest {
+        val h = Host(backgroundScope)
+        h.ocrDelay = 2000
+        h.scheduler.requestManual()
+        runCurrent()
+        val previous = h.coordinator.currentContentVersion()
+        h.page = 40
+        h.scheduler.requestManual()
+        assertFalse(h.coordinator.isTaskValid(previous))
+        assertTrue(h.busyEvents.last())
+        runCurrent()
+        assertEquals(listOf(10), h.recognized)
+        advanceTimeBy(2001)
+        assertEquals(listOf(10, 40), h.recognized)
+        assertTrue(h.shown.isEmpty())
+        assertFalse(false in h.busyEvents)
+        advanceTimeBy(2001)
+        assertEquals(listOf(40), h.shown)
+        assertFalse(h.busyEvents.last())
+    }
+
+    @Test fun cancelledBeforeStartAndWhileWaitingBothReleaseBusy() = runTest {
+        val h = Host(backgroundScope)
+        h.scheduler.requestManual()
+        h.scheduler.cancelFrame()
+        assertEquals(listOf(true, false), h.busyEvents)
+        h.ocrDelay = 2000
+        h.scheduler.requestManual()
+        runCurrent()
+        h.scheduler.requestManual()
+        runCurrent()
+        h.scheduler.cancelFrame()
+        assertFalse(h.busyEvents.last())
+        advanceTimeBy(3000)
+        assertTrue(h.shown.isEmpty())
+        assertEquals(1, h.captures)
+        assertFalse(h.scheduler.hasFrame)
+    }
+
+    @Test fun nullCleanFrameReportsCaptureFailureThenAcceptsAnotherTap() = runTest {
+        val h = Host(backgroundScope)
+        val messages = mutableListOf<String>()
+        h.onError = { messages.add(it) }
+        h.failCleanCapture = true
+        h.scheduler.requestManual()
+        runCurrent()
+        assertEquals(listOf("截屏失败，请稍后重试"), messages)
+        assertFalse(h.busyEvents.last())
+        assertFalse(h.scheduler.hasFrame)
+        h.failCleanCapture = false
+        h.scheduler.requestManual()
+        runCurrent()
+        assertEquals(listOf(10), h.shown)
+    }
+
+    @Test fun modelDownloadTimeoutReleasesPipelineForNextTap() = runTest {
+        val h = Host(backgroundScope)
+        val messages = mutableListOf<String>()
+        h.onError = { messages.add(it) }
+        h.beforeTranslation = { prepareOfflineModels({ false }) { awaitCancellation() } }
+        h.scheduler.requestManual()
+        advanceTimeBy(7999)
+        assertTrue(h.scheduler.hasFrame)
+        assertTrue(h.busyEvents.last())
+        advanceTimeBy(2)
+        assertEquals(listOf(TranslationFeedback.MODEL_DOWNLOAD_TIMEOUT), messages)
+        assertFalse(h.scheduler.hasFrame)
+        assertFalse(h.busyEvents.last())
+        h.beforeTranslation = {}
+        h.scheduler.requestManual()
+        runCurrent()
+        assertEquals(listOf(10), h.shown)
     }
 
     @Test fun leavingSmartModeCancelsDelayConfirmationAndOcr() = runTest {

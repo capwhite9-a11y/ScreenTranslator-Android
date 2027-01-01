@@ -17,8 +17,10 @@ import com.screentrans.app.model.TextRegion
 import com.screentrans.app.model.TranslatedOverlayBlock
 import com.screentrans.app.model.TypesetLine
 import com.screentrans.app.model.boxToPolygon
+import com.screentrans.app.ocr.TextOrientation
 import com.screentrans.app.translator.TranslationContentFilter
 import java.lang.Character.UnicodeScript
+import java.text.Normalizer
 
 /**
  * 漫画原位嵌字核心引擎：
@@ -27,7 +29,7 @@ import java.lang.Character.UnicodeScript
  * `BubbleMaskDetector → GlyphMaskExtractor → BubbleTypesetter → (仅在确认完全容纳后) LocalBackgroundInpainter`
  *
  * - 绝不使用白色矩形盖白或独立卡片冒充原位嵌字；
- * - 只有确认中文在最小可读字号（11.5dp）以上能完整排进气泡不规则轮廓内，才生成透明底字形擦除补丁并标记 [RegionStatus.TYPESET_READY]；
+ * - 只有确认中文在该气泡的可读字号范围内能完整排进不规则轮廓，才生成透明底字形擦除补丁并标记 [RegionStatus.TYPESET_READY]；
  * - 背景复杂、网点/线稿区域、边界不可靠或空间不足时，一律保持 `patchArgb = null`，完整保留原日文与原画，译文同步写入 `compatBlocks` 供「横排全文」查看；
  * - 所有输出屏幕坐标均经由 [FrameCoordinateMapper] 统一映射。
  */
@@ -199,6 +201,21 @@ object MangaInPlaceEngine {
         return ArgbImage(box.width, box.height, pixels)
     }
 
+    /** 取原文行高或列宽的中位数，避免单个标点小框或整段合并框拉偏字号。 */
+    internal fun estimateSourceGlyphPx(region: TextRegion, scaleX: Float, scaleY: Float): Float {
+        val vertical = region.orientation == TextOrientation.VERTICAL
+        val lines = region.sourceLineBoxesInFrame.filterNot { it.isEmpty }
+        val columns = region.columnBoxesInOrder.filterNot { it.isEmpty }
+        val boxes = when {
+            columns.size > lines.size -> columns
+            lines.isEmpty() -> listOf(region.sourceBoundsInFrame)
+            lines.singleOrNull() == region.sourceBoundsInFrame && columns.isNotEmpty() -> columns
+            else -> lines
+        }
+        val sizes = boxes.map { if (vertical) it.width * scaleX else it.height * scaleY }.sorted()
+        return (sizes[(sizes.size - 1) / 2] + sizes[sizes.size / 2]) * 0.5f
+    }
+
     private fun processRegion(
         image: ArgbImage,
         region: TextRegion,
@@ -232,21 +249,22 @@ object MangaInPlaceEngine {
             )
         }
 
-        // 0. 翻译失败或译文为空：绝不擦除原文
-        if (region.status == RegionStatus.FALLBACK_TRANSLATION_FAILED || region.translatedText.isBlank()) {
-            val detail = region.fallbackReason ?: "translation_empty_or_failed"
+        // 0. 在气泡检测和旁注之前保留未译出的短碎片，避免把水印或关闭图标重画为大字。
+        val failed = region.status == RegionStatus.FALLBACK_TRANSLATION_FAILED || region.translatedText.isBlank()
+        if (failed || isUnchangedShortFragment(region)) {
+            val detail = if (failed) region.fallbackReason ?: "translation_empty_or_failed" else "译文与短原文一致，保留原画"
             val updated = region.copy(
                 bubbleBoundsInFrame = null,
                 bubbleMask = null,
                 glyphMask = null,
                 typesetBoundsInFrame = null,
-                status = RegionStatus.FALLBACK_TRANSLATION_FAILED,
+                status = if (failed) RegionStatus.FALLBACK_TRANSLATION_FAILED else RegionStatus.FALLBACK_UNRELIABLE_TEXT,
                 fallbackReason = detail,
                 diagnostics = RegionDiagnostics(
-                    protectionReason = "translation_failed",
+                    protectionReason = if (failed) "translation_failed" else "unchanged_short_fragment",
                     minFontSizePx = minFontPx,
                     finalFontSizePx = 0f,
-                    outcomeDetail = "保留原文（翻译失败：$detail）"
+                    outcomeDetail = if (failed) "保留原文（翻译失败：$detail）" else detail
                 )
             )
             return fallbackItem(
@@ -326,8 +344,12 @@ object MangaInPlaceEngine {
         }
         val effectiveUnrecognizedInk = maxOf(region.unrecognizedInkRatio, measuredUnrecognizedInk)
 
-        // 1.5 文本与译文质量保护：仅拦截明确的低可信残缺、整列漏识或未译假名直出，绝不误伤正常短句/人名/罗马字
-        val textQualityIssue = evaluateTextQualityGuard(region, bubble.kind, effectiveUnrecognizedInk)
+        // 单色气泡的框外墨迹可能来自漏框列或装饰线，仅凭几何占比无法判定译文缺失。
+        // 保留实测值用于诊断，仍尊重 OCR 明确报告的漏识和跨分镜逐区检查。
+        val guardInkRatio = if (bubble.kind == BackgroundKind.SOLID_BUBBLE && !bubble.crossPanelGrouped) {
+            region.unrecognizedInkRatio
+        } else effectiveUnrecognizedInk
+        val textQualityIssue = evaluateTextQualityGuard(region, bubble.kind, guardInkRatio)
         if (textQualityIssue != null) {
             val updated = region.copy(
                 bubbleBoundsInFrame = bubble.bubbleBounds,
@@ -412,8 +434,11 @@ object MangaInPlaceEngine {
             measureWidth = measureWidth,
             lineHeight = lineHeight,
             scaleX = scaleX,
-            scaleY = scaleY
+            scaleY = scaleY,
+            sourceGlyphSizePx = estimateSourceGlyphPx(region, scaleX, scaleY),
+            preferVertical = region.orientation == TextOrientation.VERTICAL
         )
+        val layoutMinPx = typeset.minFontSizePx.takeIf { it > 0f } ?: minFontPx
         if (!typeset.fit || typeset.lines.none { it.text.isNotBlank() }) {
             val diagWidths = typeset.perLineAvailableWidthsPx
             val detailReason = typeset.reason
@@ -441,9 +466,9 @@ object MangaInPlaceEngine {
                     glyphMaskBounds = glyphMask.bounds,
                     glyphMaskPixelCount = glyphPixelCount,
                     typesetAreaBounds = bubble.erodedMask.bounds,
-                    minFontSizePx = typeset.minFontSizePx.takeIf { it > 0f } ?: minFontPx,
+                    minFontSizePx = layoutMinPx,
                     finalFontSizePx = 0f,
-                    outcomeDetail = "保留原文：排版放不下（安全区 ${bubble.erodedMask.width}x${bubble.erodedMask.height}px，最小字号=${"%.1f".format(minFontPx)}px，逐行可用宽=${diagWidths}px$bottomDiffNote）",
+                    outcomeDetail = "保留原文：排版放不下（安全区 ${bubble.erodedMask.width}x${bubble.erodedMask.height}px，最小字号=${"%.1f".format(layoutMinPx)}px，逐行可用宽=${diagWidths}px$bottomDiffNote）",
                     boundaryEvidence = bubble.boundaryEvidence,
                     cropReason = bubble.cropReason,
                     perLineAvailableWidthsPx = diagWidths
@@ -480,7 +505,7 @@ object MangaInPlaceEngine {
                     glyphMaskBounds = glyphMask.bounds,
                     glyphMaskPixelCount = glyphPixelCount,
                     typesetAreaBounds = bubble.erodedMask.bounds,
-                    minFontSizePx = minFontPx,
+                    minFontSizePx = layoutMinPx,
                     finalFontSizePx = typeset.fontSizePx,
                     outcomeDetail = "跳过：局部背景修复未生成安全补丁"
                 )
@@ -494,6 +519,8 @@ object MangaInPlaceEngine {
             )
         }
 
+        val finalMask = patchResult.expandedGlyphMask ?: glyphMask
+        val finalGlyphPixelCount = if (finalMask === glyphMask) glyphPixelCount else finalMask.activePixelCount()
         val finalTextColor = BubbleTypesetter.selectHighContrastTextColor(patchResult.restoredBgColor)
         val (strokeColor, strokeWidthPx) = if (bubble.crossPanelGrouped && bubble.panels.isNotEmpty()) {
             var worstStroke: Pair<Int?, Float> = null to 0f
@@ -532,14 +559,17 @@ object MangaInPlaceEngine {
                 text = line.text,
                 xInScreen = sx,
                 baselineYInScreen = sy,
-                widthPx = line.widthPx
+                widthPx = line.widthPx,
+                isVertical = line.isVertical,
+                charStepPx = line.charStepInFrame * scaleY
             )
         }
+        val lineCount = "${screenLines.size} " + if (screenLines.first().isVertical) "列" else "行"
 
         val readyRegion = region.copy(
             bubbleBoundsInFrame = bubble.bubbleBounds,
             bubbleMask = bubble.erodedMask,
-            glyphMask = glyphMask,
+            glyphMask = finalMask,
             typesetBoundsInFrame = typeset.typesetBoundsInFrame,
             backgroundKind = bubble.kind,
             estimatedBgColor = patchResult.restoredBgColor,
@@ -552,21 +582,21 @@ object MangaInPlaceEngine {
                 bgLuminance = bubble.bgLuminance,
                 bgVariance = bubble.bgVariance,
                 protectionReason = bubble.reason,
-                glyphMaskBounds = glyphMask.bounds,
-                glyphMaskPixelCount = glyphPixelCount,
+                glyphMaskBounds = finalMask.bounds,
+                glyphMaskPixelCount = finalGlyphPixelCount,
                 typesetAreaBounds = typeset.typesetBoundsInFrame ?: bubble.erodedMask.bounds,
-                minFontSizePx = minFontPx,
+                minFontSizePx = layoutMinPx,
                 finalFontSizePx = typeset.fontSizePx,
                 outcomeDetail = when {
                     bubble.crossPanelGrouped ->
-                        "已提交原位嵌字（跨分镜逐行安全恢复，保留分镜边线，共 ${screenLines.size} 行）"
+                        "已提交原位嵌字（跨分镜逐行安全恢复，保留分镜边线，共 $lineCount）"
                     bubble.kind == BackgroundKind.SOLID_BUBBLE ->
-                        "已提交原位嵌字（纯色快速不透明擦除，共 ${screenLines.size} 行）"
+                        "已提交原位嵌字（纯色快速不透明擦除，共 $lineCount）"
                     else ->
-                        "已提交原位嵌字（轻渐变四边双线性平滑恢复，共 ${screenLines.size} 行${if (strokeColor != null) "，含反色描边兜底" else ""}）"
+                        "已提交原位嵌字（轻渐变四边双线性平滑恢复，共 $lineCount${if (strokeColor != null) "，含反色描边兜底" else ""}）"
                 },
                 unrecognizedInkRatio = effectiveUnrecognizedInk,
-                tracePipelineSummary = "候选[${region.sourceBoundsInFrame.width}x${region.sourceBoundsInFrame.height}]→安全区[${bubble.erodedMask.width}x${bubble.erodedMask.height}]→字形${glyphPixelCount}px→背景${bubble.validBgSampleCount}px(${(bubble.dominantColorRatio * 100f).toInt()}%)→通过:${bubble.reason}→排版${screenLines.size}行",
+                tracePipelineSummary = "候选[${region.sourceBoundsInFrame.width}x${region.sourceBoundsInFrame.height}]→安全区[${bubble.erodedMask.width}x${bubble.erodedMask.height}]→字形${finalGlyphPixelCount}px→背景${bubble.validBgSampleCount}px(${(bubble.dominantColorRatio * 100f).toInt()}%)→通过:${bubble.reason}→排版$lineCount",
                 boundaryEvidence = bubble.boundaryEvidence,
                 cropReason = bubble.cropReason,
                 perLineAvailableWidthsPx = typeset.perLineAvailableWidthsPx
@@ -584,10 +614,32 @@ object MangaInPlaceEngine {
             fontSizePx = typeset.fontSizePx,
             textColor = finalTextColor,
             lines = screenLines,
-            debugGlyphMaskBoundsInScreen = debugGlyphScreenBox,
+            debugGlyphMaskBoundsInScreen = patchScreenBox,
             textStrokeColor = strokeColor,
             textStrokeWidthPx = strokeWidthPx
         )
+    }
+
+    private fun isUnchangedShortFragment(region: TextRegion): Boolean {
+        fun normalize(text: String): String {
+            val trimmed = Normalizer.normalize(text, Normalizer.Form.NFKC).trim()
+            // 纯符号仍需逐字相同，不能把两个不同的符号都归为空串。
+            return trimmed.trim { it.isWhitespace() || it in ".,!?:;。、" }.ifEmpty { trimmed }
+        }
+        val source = normalize(region.mergedSourceText.ifBlank { region.rawOcrText })
+        if (source.codePointCount(0, source.length) !in 1..3 ||
+            !source.equals(normalize(region.translatedText), ignoreCase = true)
+        ) return false
+        var i = 0
+        while (i < source.length) {
+            val cp = source.codePointAt(i)
+            when (UnicodeScript.of(cp)) {
+                UnicodeScript.HAN, UnicodeScript.HIRAGANA, UnicodeScript.KATAKANA,
+                UnicodeScript.HANGUL, UnicodeScript.BOPOMOFO -> return false
+                else -> i += Character.charCount(cp)
+            }
+        }
+        return true
     }
 
     private fun evaluateTextQualityGuard(
@@ -600,8 +652,9 @@ object MangaInPlaceEngine {
         if (source.isEmpty() || translated.isEmpty()) return null
 
         // 1. 极低 OCR 置信度且极短残碎文本
-        if (region.confidence != null && region.confidence < 0.42f && source.count { !it.isWhitespace() } <= 3) {
-            return "低置信残缺 OCR（conf=${"%.2f".format(region.confidence)}）"
+        val confidence = region.confidence
+        if (confidence != null && confidence < 0.42f && source.count { !it.isWhitespace() } <= 3) {
+            return "低置信残缺 OCR（conf=${"%.2f".format(confidence)}）"
         }
 
         // 2. 纯色气泡内仍有大面积未识别墨迹（典型为整列漏检），避免用半句译文盖掉完整气泡

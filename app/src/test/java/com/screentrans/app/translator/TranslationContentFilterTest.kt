@@ -184,6 +184,61 @@ class TranslationContentFilterTest {
     }
 
     @Test
+    fun comicWatermarksAreBlockedInRegionsAndTextOnlyPreflight() {
+        val marks = listOf("jmcomic", "ＪＭＣＯＭＩＣ", "JM Comic", "18comic", "CopyManga", "manhuagui", "irnc 参 mic")
+        val edge = PixelBox(852, 2110, 1050, 2152)
+        val regions = marks.mapIndexed { index, mark -> region("mark$index", mark, edge) }
+        val result = TranslationContentFilter.filterRegionsForTranslation(regions, defaultMeta)
+        assertTrue(result.translationItems().isEmpty())
+        assertEquals(marks.size, result.filteredCount)
+        assertTrue(result.filteredEntries.all {
+            it.category == ContentFilterCategory.WATERMARK_OR_CHROME_NOISE &&
+                it.region.status == RegionStatus.FILTERED_NON_BODY
+        })
+        val request = TranslationRequest(texts = marks + "Wait!", visionImageDataUrl = "data:image/jpeg;base64,QUJD")
+        val filtered = TranslationContentFilter.sanitizeRequestForOnline(request)
+        assertEquals(listOf("Wait!"), filtered.request.texts)
+        assertEquals(null, filtered.request.visionImageDataUrl)
+        assertTrue(filtered.blockedByIndex.values.all { it.category == ContentFilterCategory.WATERMARK_OR_CHROME_NOISE })
+    }
+
+    @Test
+    fun ambiguousComicFragmentsRequireAnEdgeAndNoBubbleEvidence() {
+        val text = "jrnc 叁 m1c"
+        val edge = PixelBox(826, 1120, 1040, 1166)
+        val candidate = region("fragment", text, edge)
+        val watermark = ContentFilterCategory.WATERMARK_OR_CHROME_NOISE
+        assertEquals(watermark, TranslationContentFilter.classifyRegion(candidate, defaultMeta).category)
+        assertTrue(TranslationContentFilter.classifyTextOnly(text).keepForTranslation)
+        val inBubble = candidate.copy(
+            bubbleBoundsInFrame = edge.expand(16, 16),
+            bubbleMask = Mask2D(edge.left, edge.top, 2, 2, byteArrayOf(-1, -1, -1, -1)),
+            backgroundKind = BackgroundKind.SOLID_BUBBLE
+        )
+        assertTrue(TranslationContentFilter.classifyRegion(inBubble, defaultMeta).keepForTranslation)
+
+        val meta = FrameCaptureMetadata(1L, 1L, 400, 600, PixelBox(0, 0, 400, 600))
+        val middle = region("middle", text, PixelBox(140, 260, 250, 284))
+        assertTrue(TranslationContentFilter.classifyRegion(middle, meta).keepForTranslation)
+        val pixels = IntArray(400 * 600) { -1 }
+        for (x in 80..340) pixels[291 * 400 + x] = 0xff000000.toInt()
+        val image = ArgbImage(400, 600, pixels)
+        assertEquals(watermark, TranslationContentFilter.classifyRegion(middle, meta, image = image).category)
+    }
+
+    @Test
+    fun comicWatermarkRulesKeepNamesMixedSpeechAndSoundEffectsEvenAtEdges() {
+        val speech = listOf(
+            "Jim", "Mickey", "Alice", "Jim 君 Mic", "Hey 参 Jim", "OK だ GO", "アリス、OK？",
+            "ドン！", "BAM!", "ガンッ", "comic", "I read jmcomic yesterday.", "Copy manga"
+        )
+        val candidates = speech.mapIndexed { i, text -> region("d$i", text, PixelBox(822, 2110, 1044, 2152)) }
+        val filtered = TranslationContentFilter.filterRegionsForTranslation(candidates, defaultMeta)
+        assertEquals(speech, filtered.translationItems().map { it.text })
+        assertEquals(speech, TranslationContentFilter.sanitizeRequestForOnline(TranslationRequest(speech)).request.texts)
+    }
+
+    @Test
     fun classifyRegion_withPixels_distinguishesSpeechBubbleNumberFromDoorplateBadge() {
         val width = 420
         val height = 420

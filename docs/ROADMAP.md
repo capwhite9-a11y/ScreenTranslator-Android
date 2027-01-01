@@ -52,13 +52,28 @@
   - **全文返回保护与阅读体验**：完成 `FullTextReturnGuard` 返回防误清层与 `FullTextReaderActivity` 筛选/一键复制/「术语草稿 (N)」快捷两级审核与采纳直存生效，MuMu 实拍 0 崩溃、0 `WindowLeaked`。
   - **可选在线 OCR API 与暗色模式优化**：完成 `OnlineOcrCoordinator` / `OcrApiConfigActivity`（默认离线关闭）与 `res/values-night/colors.xml` 夜间对比度优化（MuMu 实测状态胶囊与术语解析绿字对比度达 `8.15:1`–`12.20:1`）。
 
+### 阶段验收记录（2027-01-01 · v0.3.4 真机反馈与 MuMu 复现整改）
+
+- **最新基线**：版本号升级至 **`0.3.4`（`versionCode = 8`）**；FullDebug 全量单测 **59 个套件、695/695 项通过**（0 失败 / 0 错误 / 0 跳过），原始 `.ort` 模型权重保持不变。
+- **真机 Showstopper 与体验整改（已落地并入 v0.3.4）**：
+  - **R8 ONNX Runtime 保活**：`app/proguard-rules.pro` 新增 `-keep class ai.onnxruntime.** { *; }`，解决 Release 包混淆剥离 `OrtEnvironment.getEnvironment` 等反射方法导致 B2 漫画 OCR 失效的问题；第一轮 MuMu 12 正式签名 Release 包离线实测已确认全程运行 `引擎=B2漫画OCR`（整页 `det=1437ms / rec=2983ms`）。
+  - **翻译无响应 / 卡死防护**：为 `MlKitOfflineTranslator` 增加 2s/8s/20s 超时保护（`OfflineFallbackResilienceTest`），配合 `TranslationFrameScheduler` / `AutoTranslateCoordinator` / `TranslatorForegroundService` 点按即时反馈与手动翻译抖动保护，杜绝在线失败回退离线下载导致的调度锁长期阻塞。
+  - **气泡自适应竖排嵌字、纯色零残影擦除与工具栏智能避让**：`BubbleTypesetter` 支持动态字号下探（`6.5dp` 硬底线）与自右向左竖排均衡排版（`AdaptiveBubbleTypesetTest`）；`LocalBackgroundInpainter` / `GlyphMaskExtractor` 纯色气泡安全内区不透明擦除消除残影；`OverlayToolbarPlacement` 智能避开气泡与顶栏（`OverlayToolbarPlacementTest`）；`ComicPreprocessor` / `BatchedCtcComicRecognizer` 新增暗底白字反色复识（`DarkBackgroundInversionTest`）。
+- **第一轮 MuMu 12 Release 离线复现定位的 4 项残留根因修复（已落地并入 v0.3.4）**：
+  - **竖排重叠列拆裂修复**（`TextBlockMerger.kt` + 11 项 `VerticalColumnOverlapMergeTest`）：相邻列 `centerX` 距离 ≥ `0.45 × minW` 时允许重叠至 `0.55 × minW`（短列 `0.45 × minW`），并扫描两列中心间连续贯穿黑边框（≥ 72%），回放 MuMu 5 组分裂白气泡与底边截断气泡坐标全部正确合并为单区域，消除 `voronoi_partition` 误分区与三列夹心拆裂。
+  - **开放/漏边气泡防外溢**（`BubbleMaskDetector.kt` + `MangaInPlaceEngineTest`）：按开口侧与远端高未识墨迹侧收紧 `erodedMask` 外扩上限（`24–48px` / `0.28 × sourceDim`），避免中文嵌出气泡压到漫画画面。
+  - **极短等价拉丁碎片免擦画**（`MangaInPlaceEngine.kt`）：拦截规范化后等价且长度 ≤ 3 的非 CJK 碎片（如 `mc → mc`、`X → x`），保留原画不生成补丁。
+  - **视口边缘截断过滤与 1–3px 贴边加固**（`TranslationContentFilter.kt` + 13 项 `EdgeClippedFilterTest`）：新增 `EDGE_CLIPPED_INCOMPLETE` 跳过未完整显示的边缘对白，并修复 1–3px 缝隙下文字横笔被误认成闭合边框导致漏拦的问题。
+- **验证边界**：第一轮 MuMu 12 离线复现使用 v0.3.3+R8 修复包验证了 B2 漫画 OCR 实跑并抓出上述 4 项根因；v0.3.4 新增的 4 项修复目前通过 **695/695 单元测试 + MuMu 坐标回放 + 合成像素回归**验证，**尚待使用 v0.3.4 签名 Release 包在 MuMu 12 与实体 ARM64 手机上完成第二轮实拍对比**。
+
 ### 下一阶段待办与持续精调项
 
 - [x] **图库顶栏遮挡导致语种误判**：已在 `B3AutoOcrRouter` / `B3LanguageClassifier` 落地顶栏排除与路由降权（9 项单测 + MuMu 韩漫顶栏显露实测命中 `KO_EN`），后续仍需在更多实体机型/图库 App 下补充复核。
 - [x] **全文返回后的悬浮层恢复**：已完成 `FullTextReturnGuard`（13 项单测 + MuMu 实测保留全部 3 处译文且翻页 `0.80 ms` 极速清屏）。
 - [x] **自动术语草稿箱 & 分块上下文重置全链路与 UI**：已完成模型、持久化、设置页与全文页双入口审核及 MuMu 实拍验收（12 项 `P2EnhancementWiringTest` + 11 项 `SlidingTranslationHistoryChunkedTest`）。
+- [ ] **v0.3.4 签名包实拍复测（MuMu + 真机）**：使用 v0.3.4 `app-full-release.apk` 复测高密度日漫问题页与底边截断页，实拍核验 5 处分裂气泡合并、开放气泡防外溢、`mc/X` 原画保留与 1px 底边拦截效果。
 - [ ] **真实在线 LLM 连续翻页端到端实测**：在真机/模拟器配置在线 API Key 后连续翻 5–6 页，验证真实模型产出的 `new_terms` 过滤质量与分块重置下的实际 `cached_tokens` 命中表现。
 - [ ] **实体 ARM64 手机验证**：在实体手机上实测原生推理性能、内存峰值、温升及持续翻页表现（MuMu 为 `x86_64` 转译，不代表实体手机验收完成）。
-- [ ] **原包名同签名覆盖升级（用户真机）**：在用户实体手机上使用与既有安装版一致的签名覆盖升级 `com.screentrans.app`，核验既有设置、已下载模型与权限保留。
+- [ ] **原包名同签名覆盖升级（用户真机）**：在用户实体手机上使用与既有安装版一致的签名覆盖升级 `com.screentrans.app` 至 `0.3.4`（`versionCode = 8`），核验既有设置、已下载模型与权限保留。
 - [ ] **扩展样本与跨画风验证**：覆盖更多画风、复杂网点底、密排拟声词、长条漫、多屏幕密度场景，以及数据扩充后的日漫小字/促音微调门禁评估。
 - [ ] **端侧检测/后处理与包体演进**：结合更多实拍样本调优 `DbNetBoxDecoder` 阈值（`dbNetThreshold` / `scoreThreshold`）与韩语 MAD 空格恢复；视真机反馈评估双输出头 `comic-text-detector` 以及可选移除 ML Kit CJK OCR 以进一步压低 APK 体积至 ~20 MiB。

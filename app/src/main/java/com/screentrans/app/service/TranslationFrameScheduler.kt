@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -21,7 +22,7 @@ internal class TranslationFrameScheduler(
     // 即使取消了请求，也要等上一帧的 ML Kit 释放位图。
     private val pipeline = Mutex()
     private var frame: Job? = null
-    private var manual = false
+    private var manual: AutoTranslateCoordinator.ManualRequest? = null
     private var timer: Job? = null
 
     val hasFrame: Boolean get() = frame != null
@@ -33,7 +34,7 @@ internal class TranslationFrameScheduler(
         timer = scope.launchAutoTicks(smartMode(), intervalMillis) {
             // 尚待确认的候选可以重试。只有实际运行中的任务才占用这一帧。
             if (!readerOpen() && smartMode() && !hasFrame) {
-                startFrame(isManual = false) {
+                startFrame {
                     try {
                         coordinator.onAutoTick()
                     } catch (cancelled: CancellationException) {
@@ -47,9 +48,10 @@ internal class TranslationFrameScheduler(
     }
 
     fun requestManual() {
-        if (readerOpen()) return
+        if (readerOpen() || !scope.isActive) return
+        val request = coordinator.prepareManualTrigger()
         cancelFrame()
-        startFrame(isManual = true) { coordinator.onManualTrigger() }
+        startFrame(request) { coordinator.runManualTrigger(request) }
     }
 
     fun onPageChanged() {
@@ -59,12 +61,12 @@ internal class TranslationFrameScheduler(
             return
         }
         val version = coordinator.currentContentVersion()
-        startFrame(isManual = false) { coordinator.onFastChangeSettleAndTranslate(version) }
+        startFrame { coordinator.onFastChangeSettleAndTranslate(version) }
     }
 
     fun leaveSmartMode() {
         timer?.cancel()
-        if (!manual && (hasFrame || coordinator.isIdleCountdownPending())) {
+        if (manual == null && (hasFrame || coordinator.isIdleCountdownPending())) {
             coordinator.invalidatePendingWork("smart_mode_disabled")
             cancelFrame()
         }
@@ -79,27 +81,38 @@ internal class TranslationFrameScheduler(
 
     fun cancelFrame() {
         val old = frame
-        frame = null
-        manual = false
+        if (manual?.generation == coordinator.currentContentVersion()) {
+            coordinator.invalidatePendingWork("manual_cancelled")
+        }
+        clearFrame()
         old?.cancel()
     }
 
-    private fun startFrame(isManual: Boolean, work: suspend () -> Unit): Job {
+    private fun clearFrame() {
+        frame = null
+        // 包括尚未启动或仍在等待 pipeline 的点击。
+        manual?.let(coordinator::finishManualTrigger)
+        manual = null
+    }
+
+    private fun startFrame(
+        request: AutoTranslateCoordinator.ManualRequest? = null,
+        work: suspend () -> Unit
+    ): Job {
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 pipeline.withLock {
-                    if (!readerOpen() && (isManual || smartMode())) work()
+                    if (!readerOpen() && (request != null || smartMode())) work()
                 }
             } finally {
                 if (frame === currentCoroutineContext()[Job]) {
-                    frame = null
-                    manual = false
+                    clearFrame()
                     syncSampling()
                 }
             }
         }
         frame = job
-        manual = isManual
+        manual = request
         // LAZY 在 start 之前 isActive 为 false，必须按登记状态开启手动翻页监听。
         syncSampling()
         job.start()

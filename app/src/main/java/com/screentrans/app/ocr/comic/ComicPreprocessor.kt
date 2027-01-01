@@ -197,6 +197,67 @@ fun nmsFlat(
     return kept.copyOf(size)
 }
 
+private fun luminance(pixel: Int): Int =
+    (77 * ((pixel ushr 16) and 255) + 150 * ((pixel ushr 8) and 255) + 29 * (pixel and 255)) ushr 8
+
+/** Inspect a line in the shared frame without allocating a crop for light paper. */
+internal fun isDarkBackgroundLightTextCrop(
+    crop: ArgbImage, bounds: PixelBox = PixelBox(0, 0, crop.width, crop.height)
+): Boolean {
+    if (bounds.width < 3 || bounds.height < 3) return false
+    val pixels = crop.pixels
+    val stride = crop.width
+    val top = bounds.top * stride
+    val bottom = (bounds.bottom - 1) * stride
+    var dark = 0
+    var samples = 0
+    // Sample the outer ring first. Keep the cost bounded even on long columns.
+    for (x in bounds.left until bounds.right step (1 + (bounds.width - 1) / 32)) {
+        if (luminance(pixels[top + x]) < 85) dark++
+        if (luminance(pixels[bottom + x]) < 85) dark++
+        samples += 2
+    }
+    for (y in bounds.top + 1 until bounds.bottom - 1 step (1 + (bounds.height - 3) / 32)) {
+        if (luminance(pixels[y * stride + bounds.left]) < 85) dark++
+        if (luminance(pixels[y * stride + bounds.right - 1]) < 85) dark++
+        samples += 2
+    }
+    if (dark * 3 < samples * 2) return false
+
+    var bright = 0
+    var sharpEdge = false
+    for (y in bounds.top + 1 until bounds.bottom - 1) {
+        val row = y * stride
+        for (x in bounds.left + 1 until bounds.right - 1) {
+            val i = row + x
+            val value = luminance(pixels[i])
+            if (value < 175) continue
+            bright++
+            // A smooth highlight can have the right coverage without a stroke edge.
+            if (!sharpEdge) {
+                sharpEdge = value - luminance(pixels[i - 1]) >= 60 || value - luminance(pixels[i + 1]) >= 60 ||
+                    value - luminance(pixels[i - stride]) >= 60 || value - luminance(pixels[i + stride]) >= 60
+            }
+        }
+    }
+    val interior = (bounds.width - 2) * (bounds.height - 2)
+    return sharpEdge && bright.toFloat() / interior in 0.02f..0.55f
+}
+
+internal fun invertCropToLightBackground(
+    crop: ArgbImage, bounds: PixelBox = PixelBox(0, 0, crop.width, crop.height)
+): ArgbImage {
+    val pixels = IntArray(bounds.width * bounds.height)
+    var dst = 0
+    for (y in bounds.top until bounds.bottom) {
+        val row = y * crop.width
+        for (x in bounds.left until bounds.right) {
+            pixels[dst++] = crop.pixels[row + x].inv() or 0xff000000.toInt()
+        }
+    }
+    return ArgbImage(bounds.width, bounds.height, pixels)
+}
+
 /** Stretch a weak, non-flat luminance range on a borrowed retry crop before bucket padding.
  * Do not amplify paper noise, flatten colour or allocate a second image/tensor. */
 internal fun enhanceWeakLine(input: FloatArray) {

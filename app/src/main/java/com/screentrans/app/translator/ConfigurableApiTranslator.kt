@@ -105,7 +105,7 @@ class ConfigurableApiTranslator(
                 Result.failure(e)
             } catch (_: InterruptedIOException) {
                 // 同时覆盖 OkHttp 整次调用超时和子类 SocketTimeoutException，绝不透传原始 cause。
-                Result.failure(TranslationException.NetworkError("在线 API 请求超时，请检查网络或增大超时时间"))
+                Result.failure(TranslationException.NetworkError(TranslationFeedback.ONLINE_TIMEOUT))
             } catch (_: UnknownHostException) {
                 Result.failure(TranslationException.NetworkError("网络不可用或无法解析接口域名，请检查网络连接与接口地址"))
             } catch (_: ConnectException) {

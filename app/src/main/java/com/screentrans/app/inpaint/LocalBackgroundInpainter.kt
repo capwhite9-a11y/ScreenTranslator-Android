@@ -13,23 +13,31 @@ import kotlin.math.sqrt
 data class InpaintPatchResult(
     val patchBoundsInFrame: PixelBox,
     val patchImage: ArgbImage,
-    val restoredBgColor: Int
+    val restoredBgColor: Int,
+    // 仅当纯色补绘扩大了提取器的字形遮罩时返回，供渲染和调试层共用。
+    internal val expandedGlyphMask: Mask2D? = null
 ) {
     // 字形提取阶段已对每一行检查过笔画。提交前再确认所有实心字形像素均有不透明补丁。
     internal fun coversGlyphs(mask: Mask2D): Boolean {
-        if (patchBoundsInFrame != mask.bounds || patchImage.width != mask.width || patchImage.height != mask.height) {
-            return false
+        val bounds = patchBoundsInFrame
+        if (patchImage.width != bounds.width || patchImage.height != bounds.height ||
+            bounds.intersect(mask.bounds) != mask.bounds) return false
+        val dx = mask.originX - bounds.left
+        val dy = mask.originY - bounds.top
+        for (y in 0 until mask.height) {
+            val row = (y + dy) * patchImage.width + dx
+            for (x in 0 until mask.width) {
+                if ((mask.alpha[y * mask.width + x].toInt() and 0xFF) >= 128 &&
+                    argbAlpha(patchImage.pixels[row + x]) != 255) return false
+            }
         }
-        return mask.alpha.indices.all { i ->
-            (mask.alpha[i].toInt() and 0xFF) < 128 || argbAlpha(patchImage.pixels[i]) == 255
-        }
+        return true
     }
 }
 
 /**
- * 仅针对字形遮罩紧凑 ROI 生成透明底背景恢复补丁：
- * - 遮罩 `alpha == 0` 处像素严格输出 `0x00000000` 全透明，绝不涂白整块气泡或碰伤黑框；
- * - [BackgroundKind.SOLID_BUBBLE]：从 `erodedMask` 内且 `glyphMask` 外的干净像素计算 RGB 中位数填充；
+ * 生成透明底背景恢复补丁，最终遮罩之外始终全透明。
+ * - [BackgroundKind.SOLID_BUBBLE]：单个气泡补齐安全区内漏框墨迹，跨分镜则严格按原遮罩分区恢复；
  * - [BackgroundKind.LIGHT_GRADIENT]：对每个字形遮罩像素沿左右上下四方向寻找最近干净 `erodedMask` 像素，
  *   按距离反比加权插值局部 RGB（无有效邻居时回退局部中位数），保持线性与平滑渐变连续无色块；
  * - [BackgroundKind.COMPLEX_OR_UNSAFE]：返回 `null`。
@@ -45,11 +53,25 @@ object LocalBackgroundInpainter {
         val erodedMask = bubble.erodedMask ?: return null
         if (glyphMask.width <= 0 || glyphMask.height <= 0) return null
         if (bubble.crossPanelGrouped) return inpaintPanels(image, bubble, glyphMask)
+        if (bubble.kind == BackgroundKind.SOLID_BUBBLE) {
+            val mask = completeSolidMask(image, erodedMask, glyphMask, bubble.bgColor) ?: return null
+            return inpaintSolid(mask, bubble.bgColor, expanded = mask !== glyphMask)
+        }
+        return inpaintMasked(image, bubble, glyphMask)
+    }
 
+    private fun inpaintMasked(
+        image: ArgbImage,
+        bubble: BubbleAnalysis,
+        glyphMask: Mask2D
+    ): InpaintPatchResult? {
+        val erodedMask = bubble.erodedMask ?: return null
         val imageBounds = PixelBox(0, 0, image.width, image.height)
         val safeErodedBounds = erodedMask.bounds.intersect(imageBounds) ?: return null
         val excluded = samplingExclusion(glyphMask, moatRadius = 3)
-        val medianBg = computeCleanMedianBg(image, erodedMask, safeErodedBounds, excluded, bubble.bgColor)
+        // 纯色底已有本分区的背景估计，不能用渐变的宽容差把残留灰墨采入填充色。
+        val maxSampleDiff = if (bubble.kind == BackgroundKind.SOLID_BUBBLE) 3 else 64
+        val medianBg = computeCleanMedianBg(image, erodedMask, safeErodedBounds, excluded, bubble.bgColor, maxSampleDiff)
 
         return when (bubble.kind) {
             BackgroundKind.SOLID_BUBBLE -> inpaintSolid(glyphMask, medianBg)
@@ -90,7 +112,8 @@ object LocalBackgroundInpainter {
                 }
             }
             val mask = Mask2D(box.left, box.top, box.width, box.height, alpha)
-            val patch = inpaint(image, panel, mask)?.patchImage ?: return null
+            // 子分区本身没有 panels，不能递归触发单气泡的全安全区补绘。
+            val patch = inpaintMasked(image, panel, mask)?.patchImage ?: return null
             for (y in box.top until box.bottom) for (x in box.left until box.right) {
                 val color = patch.getPixel(x - box.left, y - box.top)
                 if (argbAlpha(color) == 0) continue
@@ -145,7 +168,8 @@ object LocalBackgroundInpainter {
         erodedMask: Mask2D,
         safeErodedBounds: PixelBox,
         excluded: Mask2D,
-        fallbackColor: Int
+        fallbackColor: Int,
+        maxSampleDiff: Int
     ): Int {
         val histR = IntArray(256)
         val histG = IntArray(256)
@@ -158,7 +182,7 @@ object LocalBackgroundInpainter {
                 if (!erodedMask.isInside(gx, gy)) continue
                 if (excluded.alphaAt(gx, gy) != 0) continue
                 val c = image.pixels[imgRow + gx]
-                if (maxChannelDiff(c, fallbackColor) > 64) continue
+                if (maxChannelDiff(c, fallbackColor) > maxSampleDiff) continue
                 histR[argbRed(c)]++
                 histG[argbGreen(c)]++
                 histB[argbBlue(c)]++
@@ -174,20 +198,146 @@ object LocalBackgroundInpainter {
         )
     }
 
-    private fun inpaintSolid(glyphMask: Mask2D, medianBg: Int): InpaintPatchResult {
+    private const val PAPER: Byte = 1
+    private const val FAINT: Byte = 2
+    private const val INK: Byte = 3
+    private const val VISITED: Byte = 4
+    private const val ERASE: Byte = -1
+    private const val ERASE_FRINGE: Byte = -2
+
+    /** 原字形只用于确定气泡归属。补绘时不再要求每个笔画都与 OCR 框相交。 */
+    private fun completeSolidMask(
+        image: ArgbImage,
+        safe: Mask2D,
+        glyph: Mask2D,
+        bg: Int
+    ): Mask2D? {
+        val roi = safe.bounds.intersect(PixelBox(0, 0, image.width, image.height)) ?: return null
+        if (glyph.bounds.intersect(roi) != glyph.bounds) return null
+        val w = roi.width
+        val h = roi.height
+        val state = ByteArray(w * h)
+        val queue = IntArray(state.size)
+        var tail = 0
+
+        // 只访问与已验证字形四连通的安全区，保留孔洞以及被分割出去的相邻气泡。
+        fun visit(i: Int, x: Int, y: Int) {
+            if (state[i].toInt() != 0 || !safe.isInside(x, y)) return
+            state[i] = when (maxChannelDiff(image.getPixel(x, y), bg)) {
+                0 -> PAPER
+                1, 2 -> FAINT
+                else -> INK
+            }
+            queue[tail++] = i
+        }
+        for (y in 0 until glyph.height) for (x in 0 until glyph.width) {
+            if (glyph.alpha[y * glyph.width + x].toInt() == 0) continue
+            val gx = glyph.originX + x
+            val gy = glyph.originY + y
+            if (!safe.isInside(gx, gy)) return null
+            visit((gy - roi.top) * w + gx - roi.left, gx, gy)
+        }
+        if (tail == 0) return null
+        var head = 0
+        while (head < tail) {
+            val i = queue[head++]
+            val x = roi.left + i % w
+            val y = roi.top + i / w
+            if (x > roi.left) visit(i - 1, x - 1, y)
+            if (x + 1 < roi.right) visit(i + 1, x + 1, y)
+            if (y > roi.top) visit(i - w, x, y - 1)
+            if (y + 1 < roi.bottom) visit(i + w, x, y + 1)
+        }
+
+        // 在完整墨迹上判断形状，不能把跨过字框的长线切成若干看似标点的小段。
+        val ruleLength = minOf(glyph.width, glyph.height).coerceIn(12, 24)
+        for (start in state.indices) {
+            if (state[start] != INK) continue
+            head = 0
+            tail = 0
+            queue[tail++] = start
+            state[start] = VISITED
+            var left = w
+            var top = h
+            var right = 0
+            var bottom = 0
+            var touchesEdge = false
+            while (head < tail) {
+                val i = queue[head++]
+                val x = i % w
+                val y = i / w
+                left = minOf(left, x)
+                right = maxOf(right, x)
+                top = minOf(top, y)
+                bottom = maxOf(bottom, y)
+                for (ny in y - 1..y + 1) for (nx in x - 1..x + 1) {
+                    val n = ny * w + nx
+                    if (nx !in 0 until w || ny !in 0 until h || state[n].toInt() == 0) {
+                        touchesEdge = true
+                    } else if (state[n] == INK) {
+                        state[n] = VISITED
+                        queue[tail++] = n
+                    }
+                }
+            }
+            val longSide = maxOf(right - left, bottom - top) + 1
+            val shortSide = minOf(right - left, bottom - top) + 1
+            if (touchesEdge || (longSide >= ruleLength && longSide > 6 * shortSide)) continue
+            for (j in 0 until tail) state[queue[j]] = ERASE
+        }
+
+        // 色差仅 1~2 的灰边只随相邻笔画补入，防止压缩噪声把字和装饰线连成一片。
+        var left = glyph.bounds.left
+        var top = glyph.bounds.top
+        var right = glyph.bounds.right
+        var bottom = glyph.bounds.bottom
+        var changed = false
+        for (i in state.indices) {
+            if (state[i] != ERASE && state[i] != FAINT) continue
+            val x = i % w
+            val y = i / w
+            if (state[i] == FAINT) {
+                val nearInk = (maxOf(0, y - 2)..minOf(h - 1, y + 2)).any { ny ->
+                    (maxOf(0, x - 2)..minOf(w - 1, x + 2)).any { nx -> state[ny * w + nx] == ERASE }
+                }
+                if (!nearInk) continue
+                state[i] = ERASE_FRINGE // 灰边不能继续向外传播
+            }
+            val gx = roi.left + x
+            val gy = roi.top + y
+            if (glyph.alphaAt(gx, gy) != 0) continue
+            changed = true
+            left = minOf(left, gx)
+            top = minOf(top, gy)
+            right = maxOf(right, gx + 1)
+            bottom = maxOf(bottom, gy + 1)
+        }
+        if (!changed) return glyph
+        val width = right - left
+        val height = bottom - top
+        val alpha = ByteArray(width * height)
+        for (y in top until bottom) for (x in left until right) {
+            val i = (y - roi.top) * w + x - roi.left
+            if (glyph.alphaAt(x, y) != 0 || state[i] == ERASE || state[i] == ERASE_FRINGE) {
+                alpha[(y - top) * width + x - left] = ERASE
+            }
+        }
+        return Mask2D(left, top, width, height, alpha)
+    }
+
+    private fun inpaintSolid(glyphMask: Mask2D, medianBg: Int, expanded: Boolean = false): InpaintPatchResult {
         val w = glyphMask.width
         val h = glyphMask.height
         val opaqueBg = medianBg or 0xFF000000.toInt()
-        val pixels = IntArray(w * h)
-
-        for (i in 0 until w * h) {
-            val a = glyphMask.alpha[i].toInt() and 0xFF
-            if (a != 0) pixels[i] = opaqueBg
+        // 纯色补丁只允许全透明或全不透明，包括低 alpha 的抗锯齿边缘。
+        val pixels = IntArray(w * h) { i ->
+            if (glyphMask.alpha[i].toInt() == 0) 0 else opaqueBg
         }
         return InpaintPatchResult(
             patchBoundsInFrame = glyphMask.bounds,
             patchImage = ArgbImage(w, h, pixels),
-            restoredBgColor = medianBg
+            restoredBgColor = opaqueBg,
+            expandedGlyphMask = if (expanded) glyphMask else null
         )
     }
 

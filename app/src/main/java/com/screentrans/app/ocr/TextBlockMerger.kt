@@ -45,13 +45,14 @@ object TextBlockMerger {
         blocks: List<OcrTextBlock>,
         screenWidth: Int,
         screenHeight: Int,
-        script: OcrScript = OcrScript.JAPANESE
+        script: OcrScript = OcrScript.JAPANESE,
+        image: ArgbImage? = null
     ): List<OcrTextBlock> {
         val originals = blocks.associateBy { it.id }
         val items = blocks.map {
             OcrRawItem(it.id, it.text, PixelBox.fromAndroidRect(it.boundingBox), it.lineCount)
         }
-        return mergeBoxes(items, screenWidth, screenHeight, script).map { group ->
+        return mergeBoxes(items, screenWidth, screenHeight, script, image).map { group ->
             originals.getValue(group.id).copy(
                 text = group.text,
                 boundingBox = group.box.toAndroidRect(),
@@ -64,7 +65,8 @@ object TextBlockMerger {
         items: List<OcrRawItem>,
         screenWidth: Int,
         screenHeight: Int,
-        script: OcrScript = OcrScript.JAPANESE
+        script: OcrScript = OcrScript.JAPANESE,
+        image: ArgbImage? = null
     ): List<MergedTextGroup> {
         if (screenWidth <= 0 || screenHeight <= 0) return emptyList()
         val screen = PixelBox(0, 0, screenWidth, screenHeight)
@@ -84,14 +86,14 @@ object TextBlockMerger {
         while (expanded) {
             expanded = false
             for (item in sorted) {
-                if (item !in verticalSet && isVerticalSlice(item, verticalSet)) {
+                if (item !in verticalSet && isVerticalSlice(item, verticalSet, image)) {
                     verticalSet.add(item)
                     expanded = true
                 }
             }
         }
         val (vertical, horizontal) = sorted.partition { it in verticalSet }
-        return sortPage(mergeVertical(vertical, screenWidth), mergeHorizontal(horizontal, screenWidth))
+        return sortPage(mergeVertical(vertical, screenWidth, image), mergeHorizontal(horizontal, screenWidth))
     }
 
     /**
@@ -253,28 +255,35 @@ object TextBlockMerger {
         return item.text.codePoints().anyMatch(::isCjk)
     }
 
-    private fun isVerticalSlice(item: OcrRawItem, seeds: Set<OcrRawItem>): Boolean {
+    // DBNet 扩框会让紧排的两列相交。中心足够分离才放宽，短片段缺少竖排证据，限制更严。
+    private fun allowsColumnOverlap(a: PixelBox, b: PixelBox, maxRatio: Double = 0.55): Boolean {
+        val minWidth = minOf(a.width, b.width)
+        val separated = abs(a.centerX - b.centerX) >= 0.45 * minWidth
+        val limit = if (separated) maxRatio else 0.30
+        return horizontalOverlap(a, b) <= limit * minWidth
+    }
+
+    private fun isSideNeighbor(a: PixelBox, b: PixelBox): Boolean =
+        similarWidth(a, b, 1.8) && allowsColumnOverlap(a, b, maxRatio = 0.45) &&
+            horizontalGap(a, b) <= averageWidth(a, b) &&
+            verticalOverlap(a, b) >= 0.5 * minOf(a.height, b.height)
+
+    private fun isVerticalSliceOf(box: PixelBox, seed: PixelBox, image: ArgbImage?): Boolean {
+        val continuation = if (box.top < seed.top) continuationCost(box, seed) else continuationCost(seed, box)
+        if (continuation != null) return image == null || !hasHorizontalBarrier(image, box, seed)
+        return isSideNeighbor(seed, box) && (image == null || !hasVerticalBarrier(image, seed, box))
+    }
+
+    private fun isVerticalSlice(item: OcrRawItem, seeds: Set<OcrRawItem>, image: ArgbImage?): Boolean {
         val box = item.box
         // A single glyph or compact Latin token needs a nearby, confirmed vertical column.
         if (item.lineCount != 1 || box.width > 1.15 * box.height || item.text.trim().any(Char::isWhitespace)) {
             return false
         }
-        return seeds.any { seed ->
-            val a = seed.box
-            val continuesColumn = if (box.top < a.top) {
-                continuationCost(box, a) != null
-            } else {
-                continuationCost(a, box) != null
-            }
-            continuesColumn || (
-                similarWidth(a, box, 1.8) && horizontalOverlap(a, box) <= 0 &&
-                    horizontalGap(a, box) <= averageWidth(a, box) &&
-                    verticalOverlap(a, box) >= 0.5 * minOf(a.height, box.height)
-                )
-        }
+        return seeds.any { isVerticalSliceOf(box, it.box, image) }
     }
 
-    private fun mergeVertical(items: List<OcrRawItem>, screenWidth: Int): List<MergedTextGroup> {
+    private fun mergeVertical(items: List<OcrRawItem>, screenWidth: Int, image: ArgbImage?): List<MergedTextGroup> {
         val columns = mutableListOf<VerticalColumn>()
         for (item in items) {
             val column = bestMatch(columns) { it.matchCost(item.box) }
@@ -283,7 +292,7 @@ object TextBlockMerger {
 
         val bubbles = mutableListOf<VerticalBubble>()
         for (column in columns.sortedWith(columnOrder)) {
-            val bubble = bestMatch(bubbles) { it.matchCost(column.box, screenWidth) }
+            val bubble = bestMatch(bubbles) { it.matchCost(column.box, screenWidth, image) }
             if (bubble == null) bubbles.add(VerticalBubble(column)) else bubble.append(column)
         }
         return bubbles.map { it.toGroup() }
@@ -321,11 +330,11 @@ object TextBlockMerger {
         private var box = first.box
         private var totalColumnWidth = first.box.width.toDouble()
 
-        fun matchCost(next: PixelBox, screenWidth: Int): Double? {
+        fun matchCost(next: PixelBox, screenWidth: Int, image: ArgbImage?): Double? {
             val adjacent = columns.last().box
             val anchor = columns.first().box
             if (!similarWidth(adjacent, next, 2.2) || !similarWidth(anchor, next, 2.2)) return null
-            if (horizontalOverlap(adjacent, next) > 0.3 * minOf(adjacent.width, next.width)) return null
+            if (!allowsColumnOverlap(adjacent, next)) return null
             if (!alignedInBubble(adjacent, next) || !alignedInBubble(anchor, next)) return null
 
             val gap = horizontalGap(adjacent, next)
@@ -336,6 +345,7 @@ object TextBlockMerger {
 
             val meanColumnWidth = (totalColumnWidth + next.width) / (columns.size + 1)
             if (box.union(next).width > minOf(0.42 * screenWidth, 13.0 * meanColumnWidth)) return null
+            if (image != null && hasVerticalBarrier(image, adjacent, next)) return null
             val offset = minOf(abs(adjacent.top - next.top), abs(adjacent.centerY - next.centerY))
             return (gap + 0.5 * offset) / glyphWidth
         }
@@ -776,7 +786,7 @@ object TextBlockMerger {
                     val a = lines[i].box
                     val b = lines[i + 1].box
                     val hOverlap = horizontalOverlap(a, b)
-                    if (hOverlap >= 0.30 * minOf(a.width, b.width)) {
+                    if (hOverlap >= 0.30 * minOf(a.width, b.width) && !isSideNeighbor(a, b)) {
                         sideBySide = false
                         break
                     }
@@ -1329,19 +1339,7 @@ object TextBlockMerger {
         if (unit.lineCount != 1 || box.width > 1.15 * box.height || unit.rawText.trim().any(Char::isWhitespace)) {
             return false
         }
-        return seeds.any { seed ->
-            val a = seed.box
-            val continuesColumn = if (box.top < a.top) {
-                continuationCost(box, a) != null && (image == null || !hasHorizontalBarrier(image, box, a))
-            } else {
-                continuationCost(a, box) != null && (image == null || !hasHorizontalBarrier(image, a, box))
-            }
-            val sideNeighbor = similarWidth(a, box, 1.8) && horizontalOverlap(a, box) <= 0 &&
-                horizontalGap(a, box) <= averageWidth(a, box) &&
-                verticalOverlap(a, box) >= 0.5 * minOf(a.height, box.height) &&
-                (image == null || !hasVerticalBarrier(image, a, box))
-            continuesColumn || sideNeighbor
-        }
+        return seeds.any { isVerticalSliceOf(box, it.box, image) }
     }
 
     private fun mergeStructuredVertical(
@@ -1394,7 +1392,7 @@ object TextBlockMerger {
             val adjacent = columns.last().box
             val anchor = columns.first().box
             if (!similarWidth(adjacent, next, 2.2) || !similarWidth(anchor, next, 2.2)) return null
-            if (horizontalOverlap(adjacent, next) > 0.3 * minOf(adjacent.width, next.width)) return null
+            if (!allowsColumnOverlap(adjacent, next)) return null
             if (!alignedInBubble(adjacent, next) || !alignedInBubble(anchor, next)) return null
 
             val gap = horizontalGap(adjacent, next)
@@ -1604,8 +1602,11 @@ object TextBlockMerger {
      */
     private fun hasVerticalBarrier(image: ArgbImage, boxA: PixelBox, boxB: PixelBox): Boolean {
         val (leftBox, rightBox) = if (boxA.centerX <= boxB.centerX) boxA to boxB else boxB to boxA
-        val gapLeft = leftBox.right.coerceIn(0, image.width)
-        val gapRight = rightBox.left.coerceIn(0, image.width)
+        // 相交或相切的扩框没有空隙，改扫两列中心之间的开区间，避免漏掉被扩框覆盖的边线。
+        val betweenCenters = leftBox.right >= rightBox.left
+        if (betweenCenters && !allowsColumnOverlap(leftBox, rightBox)) return false
+        val gapLeft = (if (betweenCenters) leftBox.centerX + 1 else leftBox.right).coerceIn(0, image.width)
+        val gapRight = (if (betweenCenters) rightBox.centerX else rightBox.left).coerceIn(0, image.width)
         val gapWidth = gapRight - gapLeft
         if (gapWidth <= 0) return false
 
@@ -1666,6 +1667,8 @@ object TextBlockMerger {
         }
 
         val runRatio = maxRun.toDouble() / spanHeight
+        // 中心间可能包含两列字形，不能把多个字的零散笔画按行累加成边框。
+        if (betweenCenters) return runRatio >= 0.72
         val rowRatio = activeRows.toDouble() / spanHeight
         return runRatio >= 0.55 || (rowRatio >= 0.72 && maxRun >= (0.30 * spanHeight).toInt().coerceAtLeast(6))
     }
