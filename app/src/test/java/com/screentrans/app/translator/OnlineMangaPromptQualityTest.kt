@@ -109,11 +109,12 @@ class OnlineMangaPromptQualityTest {
             assertTrue(contract.contains("Never stop at the first sentence"))
             assertTrue(contract.contains("same item"))
             if (useRegionIds) {
-                assertTrue(contract.contains("""{"translations":[{"id":"<regionId>","translation":"<translated text>"}]}"""))
+                assertTrue(contract.contains("""{"<regionId>":"<translated text>"}"""))
+                assertFalse(contract.contains("\"translations\""))
                 assertFalse(contract.contains("""{"translations":["<translated text>"]}"""))
             } else {
                 assertTrue(contract.contains("""{"translations":["<translated text>"]}"""))
-                assertFalse(contract.contains("""{"translations":[{"id":"<regionId>","translation":"<translated text>"}]}"""))
+                assertFalse(contract.contains("<regionId>"))
             }
         }
     }

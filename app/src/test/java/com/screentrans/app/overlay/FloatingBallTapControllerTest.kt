@@ -12,10 +12,13 @@ class FloatingBallTapControllerTest {
         private val tasks = mutableListOf<Task>()
         private var now = 0L
         val pendingCount get() = tasks.size
+        var scheduledCount = 0
+            private set
 
         override fun nowMs() = now
 
         override fun schedule(delayMs: Long, action: () -> Unit): TapDelayScheduler.Cancellable {
+            scheduledCount++
             val task = Task(now + delayMs, action)
             tasks.add(task)
             return TapDelayScheduler.Cancellable { tasks.remove(task) }
@@ -37,6 +40,50 @@ class FloatingBallTapControllerTest {
     private val events = mutableListOf<String>()
     private val taps = FloatingBallTapController(clock, { events.add("single") }, { events.add("double") })
     private val visibility = FloatingBallVisibilityState(taps::cancel)
+
+    private fun controller(canDoubleTap: () -> Boolean) = FloatingBallTapController(
+        clock, { events.add("single") }, { events.add("double") }, canDoubleTap = canDoubleTap
+    )
+
+    @Test fun noOverlayScansImmediatelyWithoutScheduling() {
+        controller { false }.onTapUp()
+        assertEquals(0L, clock.nowMs())
+        assertEquals(listOf("single"), events)
+        assertEquals(0, clock.scheduledCount)
+        clock.advance(1000)
+        assertEquals(listOf("single"), events)
+    }
+
+    @Test fun overlayAppearingRestoresDoubleTapAndSingleTapTimeout() {
+        var showing = false
+        val controller = controller { showing }
+        controller.onTapUp()
+        showing = true
+        controller.onTapUp()
+        clock.advance(239)
+        assertEquals(listOf("single"), events)
+        controller.onTapUp()
+        assertEquals(listOf("single", "double"), events)
+        controller.onTapUp()
+        clock.advance(239)
+        assertEquals(listOf("single", "double"), events)
+        clock.advance(1)
+        assertEquals(listOf("single", "double", "single"), events)
+    }
+
+    @Test fun overlayDisappearingDuringPendingTapDoesNotReplaySingle() {
+        var showing = true
+        val controller = controller { showing }
+        controller.onTapUp()
+        clock.advance(100)
+        showing = false
+        controller.onTapUp()
+        assertEquals(0, clock.pendingCount)
+        clock.advance(1000)
+        assertEquals(listOf("double"), events)
+        controller.onTapUp()
+        assertEquals(listOf("double", "single"), events)
+    }
 
     @Test fun singleTapFiresExactlyOnceAfter240Ms() {
         taps.onTapUp()

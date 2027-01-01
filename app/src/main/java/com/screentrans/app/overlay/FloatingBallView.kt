@@ -36,7 +36,8 @@ class FloatingBallView(
     private val onSingleTap: () -> Unit,
     private val onDoubleTap: () -> Unit = {},
     private val onToggleAuto: () -> Unit,
-    private val onCloseRequest: () -> Unit
+    private val onCloseRequest: () -> Unit,
+    private val canDoubleTap: () -> Boolean = { true }
 ) : FrameLayout(context) {
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density).roundToInt()
@@ -54,7 +55,8 @@ class FloatingBallView(
             }
         },
         onSingleTap = onSingleTap,
-        onDoubleTap = onDoubleTap
+        onDoubleTap = onDoubleTap,
+        canDoubleTap = canDoubleTap
     )
     private val visibilityState = FloatingBallVisibilityState(::cancelInteraction)
     private var lastKnownBounds = PixelBox(0, 0, 0, 0)

@@ -112,6 +112,42 @@ class PipelineDiagnostics(
     }
 
     @Synchronized
+    fun recordStageTiming(
+        kind: String,
+        taskId: Long,
+        generation: Long,
+        durationMs: Long? = null,
+        itemCount: Int? = null,
+        detail: String = "",
+        frameId: Long = 0L,
+        geometryVersion: Long = 0L
+    ): PipelineEvent {
+        val reason = buildString {
+            if (durationMs != null) append("ms=").append(durationMs)
+            // Only complete, known numeric/boolean fields may reach the buffer or Logcat.
+            val fields = if (detail.length <= MAX_DETAIL_LENGTH) {
+                detail
+            } else {
+                detail.take(MAX_DETAIL_LENGTH).substringBeforeLast(',', "")
+            }
+            for (field in fields.split(',')) {
+                if (!SAFE_STAGE_FIELD.matches(field)) continue
+                if (isNotEmpty()) append(',')
+                append(field)
+            }
+        }
+        return record(
+            kind = if (kind in STAGE_KINDS) kind else "UNKNOWN_STAGE",
+            taskId = taskId,
+            generation = generation,
+            reason = reason,
+            blockCount = itemCount,
+            frameId = frameId,
+            geometryVersion = geometryVersion
+        )
+    }
+
+    @Synchronized
     fun computeStageLatencyMs(startKind: String, endKind: String): LatencyStatsMs =
         computeStageLatencyInternal(startKind, endKind)
 
@@ -141,13 +177,19 @@ class PipelineDiagnostics(
     ): LatencyStatsMs {
         val clearCallback = endKind == AutoTranslateCoordinator.EVT_CLEAR_FRAME_CALLBACK
         val requireVisibleStart = clearCallback || endKind == AutoTranslateCoordinator.EVT_CLEAR_REQUESTED
+        val taskTiming = startKind in STAGE_KINDS && endKind in STAGE_KINDS
         val startsByVersion = HashMap<Triple<Long, Long, Long>, Long>()
         val samples = mutableListOf<Double>()
         for (event in buffer) {
             if (event.kind != startKind && event.kind != endKind) continue
-            val key = Triple(event.contentVersion, event.geometryVersion, event.frameId)
+            // Task stages may omit frame metadata. Clear callbacks still require an exact frame.
+            val key = if (taskTiming) {
+                Triple(event.generation, event.taskId, 0L)
+            } else {
+                Triple(event.contentVersion, event.geometryVersion, event.frameId)
+            }
             when (event.kind) {
-                startKind -> if (event.monotonicNanos > 0L && (!requireVisibleStart || event.overlayVisible)) {
+                startKind -> if (taskTiming || (event.monotonicNanos > 0L && (!requireVisibleStart || event.overlayVisible))) {
                     startsByVersion.putIfAbsent(key, event.monotonicNanos)
                 }
                 endKind -> {
@@ -186,6 +228,24 @@ class PipelineDiagnostics(
     }
 
     companion object {
+        const val EVT_CAPTURE_READY = "CAPTURE_READY"
+        const val EVT_TRANSLATION_BATCH_READY = "TRANSLATION_BATCH_READY"
+        const val EVT_API_REQUEST_START = "API_REQUEST_START"
+        const val EVT_API_RESPONSE_RECEIVED = "API_RESPONSE_RECEIVED"
+        const val EVT_INPAINT_PREP_DONE = "INPAINT_PREP_DONE"
+        const val EVT_LAYOUT_FINISHED = "LAYOUT_FINISHED"
+        const val EVT_OVERLAY_FIRST_FRAME = "OVERLAY_FIRST_FRAME"
+
+        private val STAGE_KINDS = setOf(
+            AutoTranslateCoordinator.EVT_CLEAN_CAPTURE_START, EVT_CAPTURE_READY,
+            EVT_TRANSLATION_BATCH_READY, EVT_API_REQUEST_START, EVT_API_RESPONSE_RECEIVED,
+            EVT_INPAINT_PREP_DONE, EVT_LAYOUT_FINISHED, EVT_OVERLAY_FIRST_FRAME
+        )
+        private const val MAX_DETAIL_LENGTH = 96
+        private val SAFE_STAGE_FIELD = Regex(
+            "(?:cached|attempts|hits|misses|batches|items|blocks|retries|failed)=[0-9]{1,6}" +
+                "|(?:ok|cached|fallback|skipped|partial)=(?:true|false)"
+        )
         private const val TAG = "ScreenTransDiag"
     }
 }

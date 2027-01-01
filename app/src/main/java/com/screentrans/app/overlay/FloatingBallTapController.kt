@@ -14,7 +14,8 @@ internal class FloatingBallTapController(
     private val scheduler: TapDelayScheduler,
     private val onSingleTap: () -> Unit,
     private val onDoubleTap: () -> Unit,
-    private val doubleTapTimeoutMs: Long = DEFAULT_DOUBLE_TAP_TIMEOUT_MS
+    private val doubleTapTimeoutMs: Long = DEFAULT_DOUBLE_TAP_TIMEOUT_MS,
+    private val canDoubleTap: () -> Boolean = { true }
 ) {
     companion object {
         const val DEFAULT_DOUBLE_TAP_TIMEOUT_MS = 240L
@@ -24,8 +25,13 @@ internal class FloatingBallTapController(
     private var deadlineMs = 0L
 
     fun onTapUp() {
-        val now = scheduler.nowMs()
         val hadPendingTap = pending != null
+        // A pending gesture keeps the double-tap window chosen on its first tap.
+        if (!hadPendingTap && !canDoubleTap()) {
+            onSingleTap()
+            return
+        }
+        val now = scheduler.nowMs()
         if (hadPendingTap) {
             cancel()
             if (now < deadlineMs) {

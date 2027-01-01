@@ -339,10 +339,10 @@ class OnlineTranslationProtocolTest {
         assertEquals(ResponseShape.LEGACY_ARRAY, arrRes.shape)
         assertEquals(listOf("一", "二"), arrRes.translations)
 
-        // ID_MAP
+        // OBJECT_WITH_TRANSLATIONS_MAP
         val mapJson = """{"translations":{"f1_r0":"甲","f1_r1":"乙"}}"""
         val mapRes = OnlineTranslationContract.parseAndValidateResponse(mapJson, 2, items).getOrThrow()
-        assertEquals(ResponseShape.ID_MAP, mapRes.shape)
+        assertEquals(ResponseShape.OBJECT_WITH_TRANSLATIONS_MAP, mapRes.shape)
         assertEquals(listOf("甲", "乙"), mapRes.translations)
 
         // Direct ID_MAP for single item

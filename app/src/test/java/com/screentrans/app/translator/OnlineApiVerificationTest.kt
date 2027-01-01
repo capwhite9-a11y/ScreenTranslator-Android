@@ -274,14 +274,14 @@ class OnlineApiVerificationTest {
         val sent = requests.single()
         val messages = sent.body.getJSONArray("messages")
         val systemPrompt = messages.getJSONObject(0).getString("content")
-        assertTrue(systemPrompt.contains("""{"translations":[{"id":"<regionId>","translation":"<translated text>"}]}"""))
+        assertTrue(systemPrompt.contains("""{"<regionId>":"<translated text>"}"""))
         val userInput = lastUserPayloadJson(sent.body)
         assertEquals(ocr.sourceLang.code, userInput.getString("source"))
         assertEquals(ocr.targetLang.code, userInput.getString("target"))
         assertFalse(userInput.has("texts"))
         assertEquals(regionItems, openAiInputItems(sent.body))
 
-        // 兼容纯字符串数组对象响应（含 regionId 契约优先使用 OBJECT_WITH_TRANSLATIONS_ARRAY）
+        // 继续兼容旧版 translations 对象数组。
         val wrapped = JSONObject().put(
             "translations",
             JSONArray()

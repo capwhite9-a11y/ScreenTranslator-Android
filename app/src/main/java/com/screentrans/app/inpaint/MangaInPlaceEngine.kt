@@ -11,6 +11,7 @@ import com.screentrans.app.model.DisplayMode
 import com.screentrans.app.model.FrameCaptureMetadata
 import com.screentrans.app.model.InPlaceRenderFrame
 import com.screentrans.app.model.InPlaceRenderItem
+import com.screentrans.app.model.Mask2D
 import com.screentrans.app.model.PixelBox
 import com.screentrans.app.model.Point2i
 import com.screentrans.app.model.RegionDiagnostics
@@ -25,17 +26,47 @@ import com.screentrans.app.translator.TranslationContentFilter
 import java.lang.Character.UnicodeScript
 import java.text.Normalizer
 
-/**
- * 漫画原位嵌字核心引擎：
- *
- * 严格执行四段式流水线与铁律顺序：
- * `BubbleMaskDetector → GlyphMaskExtractor → BubbleTypesetter → (仅在确认完全容纳后) LocalBackgroundInpainter`
- *
- * - 绝不使用白色矩形盖白或独立卡片冒充原位嵌字；
- * - 只有确认中文在该气泡的可读字号范围内能完整排进不规则轮廓，才生成透明底字形擦除补丁并标记 [RegionStatus.TYPESET_READY]；
- * - 背景复杂、网点/线稿区域、边界不可靠或空间不足时，一律保持 `patchArgb = null`，完整保留原日文与原画，译文同步写入 `compatBlocks` 供「横排全文」查看；
- * - 所有输出屏幕坐标均经由 [FrameCoordinateMapper] 统一映射。
- */
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+
+/** 帧内只读快照。候选补丁通过译文、排版和覆盖检查后才能提交给渲染层。 */
+data class PreparedInPlaceRegion internal constructor(
+    val regionId: String,
+    val frameId: Long,
+    val sourceBoundsInFrame: PixelBox,
+    val sourceLineBoxesInFrame: List<PixelBox>,
+    val sourcePolygonInFrame: List<Point2i>,
+    val skipped: Boolean = false,
+    val deferred: Boolean = false,
+    val bubble: BubbleAnalysis? = null,
+    val measuredUnrecognizedInk: Float = 0f,
+    val glyphMask: Mask2D? = null,
+    val glyphPixelCount: Int = 0,
+    val patchResult: InpaintPatchResult? = null,
+    val patchScreenBox: PixelBox? = null,
+    val patchIssue: String? = null,
+    val debugRoiBounds: PixelBox? = null,
+    val debugOriginalRoiArgb: ArgbImage? = null,
+    val debugGlyphMaskArgb: ArgbImage? = null
+) {
+    internal fun retainedBytes(): Long {
+        fun Mask2D?.bytes() = this?.alpha?.size?.toLong() ?: 0L
+        fun ArgbImage?.bytes() = (this?.pixels?.size ?: 0) * 4L
+        fun BubbleAnalysis.maskBytes(): Long =
+            interiorMask.bytes() + erodedMask.bytes() + panels.sumOf { it.maskBytes() }
+        return (bubble?.maskBytes() ?: 0L) + glyphMask.bytes() + patchResult?.expandedGlyphMask.bytes() +
+            patchResult?.patchImage.bytes() + debugOriginalRoiArgb.bytes() + debugGlyphMaskArgb.bytes()
+    }
+}
+
+/** 图像分析与译文排版可分开执行。所有保护分支保持原画，旁注在整帧排版后统一避让。 */
 object MangaInPlaceEngine {
 
     fun buildRenderFrame(
@@ -96,6 +127,158 @@ object MangaInPlaceEngine {
         measureWidth: (String, Float) -> Float,
         lineHeight: (Float) -> Float
     ): InPlaceRenderFrame {
+        return finalizeRenderFrameFromPrepared(
+            image, meta, regions, emptyMap(), engineLabel, displayMode, debugEnabled, density, measureWidth, lineHeight
+        )
+    }
+
+    private fun marker(region: TextRegion, deferred: Boolean = false) = PreparedInPlaceRegion(
+        region.regionId, region.frameId, region.sourceBoundsInFrame,
+        region.sourceLineBoxesInFrame, region.sourcePolygonInFrame,
+        skipped = !TranslationContentFilter.shouldEraseRegion(region), deferred = deferred
+    )
+
+    private fun debugMask(mask: Mask2D) = ArgbImage(mask.width, mask.height, IntArray(mask.alpha.size) { i ->
+        if (mask.alpha[i].toInt() != 0) 0xD8FF00CC.toInt() else 0
+    })
+
+    fun prepareRegion(
+        image: ArgbImage,
+        meta: FrameCaptureMetadata,
+        region: TextRegion,
+        otherRegionBoxes: List<PixelBox>,
+        debugEnabled: Boolean,
+        density: Float,
+        screenMeta: FrameCaptureMetadata = meta,
+        checkActive: () -> Unit = {}
+    ): PreparedInPlaceRegion {
+        if (!TranslationContentFilter.shouldEraseRegion(region)) return marker(region)
+        val imageBounds = PixelBox(0, 0, image.width, image.height)
+        val contentBounds = meta.contentBoundsInFrame.intersect(imageBounds) ?: imageBounds
+        val bubble = BubbleMaskDetector.detect(image, region, contentBounds, otherRegionBoxes)
+        checkActive()
+        val safe = bubble.kind != BackgroundKind.COMPLEX_OR_UNSAFE &&
+            bubble.erodedMask != null && bubble.interiorMask != null
+        val recognizedBoxes = region.sourceLineBoxesInFrame.ifEmpty { listOf(region.sourceBoundsInFrame) }
+        val measuredInk = if (!safe) 0f else bubble.panels.ifEmpty { listOf(bubble) }.maxOf { panel ->
+            BubbleMaskDetector.computeUnrecognizedInkRatio(
+                image, requireNotNull(panel.erodedMask), recognizedBoxes, panel.bgColor, panel.isDarkBackground
+            )
+        }
+        checkActive()
+        val glyphMask = if (safe) GlyphMaskExtractor.extract(image, region, bubble, density) else null
+        checkActive()
+        val patch = glyphMask?.let { LocalBackgroundInpainter.inpaint(image, bubble, it) }
+        checkActive()
+        val issue = when {
+            glyphMask == null -> null
+            patch == null -> "inpaint_returned_null"
+            !patch.coversGlyphs(glyphMask) -> "inpaint_incomplete"
+            !patch.coversSourceLines(image, bubble, region) -> "inpaint_uncovered_source_ink"
+            else -> null
+        }
+        checkActive()
+        val validPatch = patch?.takeIf { issue == null }
+        val roi = if (debugEnabled) {
+            (bubble.bubbleBounds?.takeIf { safe } ?: region.sourceBoundsInFrame).expand(4, 4).intersect(imageBounds)
+        } else null
+        return PreparedInPlaceRegion(
+            region.regionId, region.frameId, region.sourceBoundsInFrame,
+            region.sourceLineBoxesInFrame, region.sourcePolygonInFrame,
+            bubble = bubble,
+            measuredUnrecognizedInk = measuredInk,
+            glyphMask = glyphMask,
+            glyphPixelCount = glyphMask?.activePixelCount() ?: 0,
+            patchResult = validPatch,
+            patchScreenBox = validPatch?.let { FrameCoordinateMapper(screenMeta).rawFrameBoxToScreen(it.patchBoundsInFrame) },
+            patchIssue = issue,
+            debugRoiBounds = roi,
+            debugOriginalRoiArgb = roi?.let { crop(image, it) },
+            debugGlyphMaskArgb = if (debugEnabled) (validPatch?.expandedGlyphMask ?: glyphMask)?.let(::debugMask) else null
+        )
+    }
+
+    private fun otherBoxes(regions: List<TextRegion>, index: Int) =
+        regions.mapIndexedNotNull { i, other -> if (i == index) null else other.sourceBoundsInFrame }
+
+    /** 限制预计算持有的像素和遮罩。超过预算后仅保留标记，在排版循环逐个准备剩余区域。 */
+    suspend fun prepareRegionsParallel(
+        image: ArgbImage,
+        meta: FrameCaptureMetadata,
+        regions: List<TextRegion>,
+        debugEnabled: Boolean,
+        density: Float,
+        concurrency: Int = 2,
+        maxPreparedBytes: Long = 24L * 1024 * 1024,
+        screenMeta: FrameCaptureMetadata = meta,
+        isStillValid: () -> Boolean = { true }
+    ): Map<String, PreparedInPlaceRegion> = coroutineScope {
+        fun checkVersion() {
+            if (!isStillValid()) throw CancellationException("Stale preparation")
+        }
+        val limit = concurrency.coerceIn(1, 3)
+        val permits = Semaphore(limit)
+        val results = LinkedHashMap<String, PreparedInPlaceRegion>(regions.size)
+        var remaining = maxPreparedBytes
+        // 有界窗口按输入顺序扣减预算，不让已完成的 Deferred 持有整页的临时图。
+        for (start in regions.indices step limit) {
+            currentCoroutineContext().ensureActive()
+            checkVersion()
+            val end = minOf(start + limit, regions.size)
+            if (remaining <= 0L) {
+                for (i in start until end) {
+                    val region = regions[i]
+                    results[region.regionId] = marker(region, deferred = TranslationContentFilter.shouldEraseRegion(region))
+                }
+                continue
+            }
+            val window = (start until end).map { i ->
+                async(Dispatchers.Default) {
+                    permits.withPermit {
+                        val context = currentCoroutineContext()
+                        context.ensureActive()
+                        val region = regions[i]
+                        checkVersion()
+                        val prepared = if (!TranslationContentFilter.shouldEraseRegion(region)) {
+                            marker(region)
+                        } else {
+                            prepareRegion(image, meta, region, otherBoxes(regions, i), debugEnabled, density, screenMeta) {
+                                context.ensureActive()
+                                checkVersion()
+                            }
+                        }
+                        currentCoroutineContext().ensureActive()
+                        prepared
+                    }
+                }
+            }.awaitAll()
+            for ((offset, prepared) in window.withIndex()) {
+                val bytes = prepared.retainedBytes()
+                results[prepared.regionId] = if (bytes > remaining) {
+                    remaining = 0L
+                    marker(regions[start + offset], deferred = true)
+                } else {
+                    remaining -= bytes
+                    prepared
+                }
+            }
+        }
+        results
+    }
+
+    fun finalizeRenderFrameFromPrepared(
+        image: ArgbImage,
+        meta: FrameCaptureMetadata,
+        regions: List<TextRegion>,
+        preparedRegions: Map<String, PreparedInPlaceRegion>,
+        engineLabel: String,
+        displayMode: DisplayMode,
+        debugEnabled: Boolean,
+        density: Float,
+        measureWidth: (String, Float) -> Float,
+        lineHeight: (Float) -> Float,
+        preparationMeta: FrameCaptureMetadata = meta
+    ): InPlaceRenderFrame {
         val mapper = FrameCoordinateMapper(meta)
         val (originSx, originSy) = mapper.rawFramePointToScreen(0f, 0f)
         val (refSx, refSy) = mapper.rawFramePointToScreen(1000f, 1000f)
@@ -109,20 +292,19 @@ object MangaInPlaceEngine {
         val compatBlocks = ArrayList<TranslatedOverlayBlock>(regions.size)
 
         for ((index, region) in regions.withIndex()) {
-            val otherRegionBoxes = regions.mapIndexedNotNull { otherIdx, other ->
-                if (otherIdx == index) null else other.sourceBoundsInFrame
+            val candidate = preparedRegions[region.regionId]
+            val prepared = when {
+                candidate?.bubble != null && candidate.frameId == region.frameId &&
+                    candidate.sourceBoundsInFrame == region.sourceBoundsInFrame &&
+                    candidate.sourceLineBoxesInFrame == region.sourceLineBoxesInFrame &&
+                    candidate.sourcePolygonInFrame == region.sourcePolygonInFrame -> candidate
+                !TranslationContentFilter.shouldEraseRegion(region) ||
+                    region.status == RegionStatus.FALLBACK_TRANSLATION_FAILED ||
+                    region.translatedText.isBlank() || isUnchangedShortFragment(region) -> marker(region)
+                else -> prepareRegion(image, preparationMeta, region, otherBoxes(regions, index), debugEnabled, density, meta)
             }
-            val result = processRegion(
-                image = image,
-                region = region,
-                otherRegionBoxes = otherRegionBoxes,
-                contentBounds = contentBounds,
-                mapper = mapper,
-                density = density,
-                measureWidth = measureWidth,
-                lineHeight = lineHeight,
-                scaleX = frameToScreenScaleX,
-                scaleY = frameToScreenScaleY
+            val result = finalizeRegion(
+                prepared, region, mapper, density, measureWidth, lineHeight, frameToScreenScaleX, frameToScreenScaleY
             )
             val columns = region.columnBoxesInOrder.map { mapper.rawFrameBoxToScreen(it) }
             val item = if (debugEnabled) {
@@ -131,11 +313,13 @@ object MangaInPlaceEngine {
                 result.copy(
                     screenColumnBoxesInOrder = columns,
                     debugOriginalRoiScreenBox = roi?.let(mapper::rawFrameBoxToScreen),
-                    debugOriginalRoiArgb = roi?.let { crop(image, it) },
+                    debugOriginalRoiArgb = roi?.let {
+                        prepared.debugOriginalRoiArgb?.takeIf { prepared.debugRoiBounds == roi } ?: crop(image, roi)
+                    },
                     debugGlyphMaskArgb = result.region.glyphMask?.let { mask ->
-                        ArgbImage(mask.width, mask.height, IntArray(mask.alpha.size) { i ->
-                            if (mask.alpha[i].toInt() != 0) 0xD8FF00CC.toInt() else 0
-                        })
+                        prepared.debugGlyphMaskArgb?.takeIf {
+                            mask === (prepared.patchResult?.expandedGlyphMask ?: prepared.glyphMask)
+                        } ?: debugMask(mask)
                     }
                 )
             } else {
@@ -233,11 +417,9 @@ object MangaInPlaceEngine {
         }
     }
 
-    private fun processRegion(
-        image: ArgbImage,
-        region: TextRegion,
-        otherRegionBoxes: List<PixelBox>,
-        contentBounds: PixelBox,
+    internal fun finalizeRegion(
+        prepared: PreparedInPlaceRegion,
+        translatedRegion: TextRegion,
         mapper: FrameCoordinateMapper,
         density: Float,
         measureWidth: (String, Float) -> Float,
@@ -245,6 +427,7 @@ object MangaInPlaceEngine {
         scaleX: Float,
         scaleY: Float
     ): InPlaceRenderItem {
+        val region = translatedRegion
         val sourcePolygon = region.sourcePolygonInFrame.ifEmpty { boxToPolygon(region.sourceBoundsInFrame) }
         val screenSourceBox = mapper.rawFrameBoxToScreen(region.sourceBoundsInFrame)
         val screenSourcePolygon = mapper.rawFramePolygonToScreen(sourcePolygon)
@@ -293,8 +476,7 @@ object MangaInPlaceEngine {
             )
         }
 
-        // 1. 气泡遮罩与局部背景安全性检测（传入相邻文字框支持相连气泡独立切分与评估）
-        val bubble = BubbleMaskDetector.detect(image, region, contentBounds, otherRegionBoxes)
+        val bubble = requireNotNull(prepared.bubble)
         val initialTextColor = BubbleTypesetter.selectHighContrastTextColor(bubble.bgColor)
         if (bubble.kind == BackgroundKind.COMPLEX_OR_UNSAFE ||
             bubble.erodedMask == null ||
@@ -349,16 +531,7 @@ object MangaInPlaceEngine {
         }
 
         val screenBubbleBounds = bubble.bubbleBounds?.let(mapper::rawFrameBoxToScreen)
-        val recognizedBoxes = region.sourceLineBoxesInFrame.ifEmpty { listOf(region.sourceBoundsInFrame) }
-        val measuredUnrecognizedInk = bubble.panels.ifEmpty { listOf(bubble) }.maxOf { panel ->
-            BubbleMaskDetector.computeUnrecognizedInkRatio(
-                image = image,
-                erodedMask = requireNotNull(panel.erodedMask),
-                recognizedBoxes = recognizedBoxes,
-                bgColor = panel.bgColor,
-                isDarkBackground = panel.isDarkBackground
-            )
-        }
+        val measuredUnrecognizedInk = prepared.measuredUnrecognizedInk
         val effectiveUnrecognizedInk = maxOf(region.unrecognizedInkRatio, measuredUnrecognizedInk)
 
         // 单色气泡的框外墨迹可能来自漏框列或装饰线，仅凭几何占比无法判定译文缺失。
@@ -404,8 +577,7 @@ object MangaInPlaceEngine {
             )
         }
 
-        // 2. 精细字形遮罩提取（严格与 erodedMask 求交）
-        val glyphMask = GlyphMaskExtractor.extract(image, region, bubble, density)
+        val glyphMask = prepared.glyphMask
         if (glyphMask == null) {
             val updated = region.copy(
                 bubbleBoundsInFrame = bubble.bubbleBounds,
@@ -440,9 +612,9 @@ object MangaInPlaceEngine {
             )
         }
         val debugGlyphScreenBox = mapper.rawFrameBoxToScreen(glyphMask.bounds)
-        val glyphPixelCount = glyphMask.activePixelCount()
+        val glyphPixelCount = prepared.glyphPixelCount
 
-        // 3. 关键铁律：先在不规则气泡内部尝试排布中文，确认完全容纳前绝不生成擦除补丁！
+        // 保留原来的判定优先级：即使候选补丁不完整，也先报告文字溢出。
         val typeset = BubbleTypesetter.typeset(
             translatedText = region.translatedText,
             erodedMask = bubble.erodedMask,
@@ -504,14 +676,8 @@ object MangaInPlaceEngine {
             )
         }
 
-        // 4. 仅在确认中文完全放得进气泡内部后，才调用 LocalBackgroundInpainter 生成局部擦除补丁
-        val patchResult = LocalBackgroundInpainter.inpaint(image, bubble, glyphMask)
-        val patchIssue = when {
-            patchResult == null -> "inpaint_returned_null"
-            !patchResult.coversGlyphs(glyphMask) -> "inpaint_incomplete"
-            !patchResult.coversSourceLines(image, bubble, region) -> "inpaint_uncovered_source_ink"
-            else -> null
-        }
+        val patchResult = prepared.patchResult
+        val patchIssue = prepared.patchIssue
         if (patchResult == null || patchIssue != null) {
             val updated = region.copy(
                 bubbleBoundsInFrame = bubble.bubbleBounds,
@@ -582,7 +748,7 @@ object MangaInPlaceEngine {
             )
         }
         val screenTypesetBox = typeset.typesetBoundsInFrame?.let(mapper::rawFrameBoxToScreen)
-        val patchScreenBox = mapper.rawFrameBoxToScreen(patchResult.patchBoundsInFrame)
+        val patchScreenBox = requireNotNull(prepared.patchScreenBox)
         val screenLines = typeset.lines.map { line ->
             val (sx, sy) = mapper.rawFramePointToScreen(line.xInFrame, line.baselineYInFrame)
             TypesetLine(

@@ -9,6 +9,7 @@ import com.screentrans.app.model.LangCode
 import com.screentrans.app.model.TranslationItem
 import com.screentrans.app.model.TranslationRequest
 import com.screentrans.app.model.TranslatorConfig
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -20,6 +21,16 @@ data class TranslationOutcome(
     val engineId: String,
     val engineLabel: String,
     val usedOfflineFallback: Boolean
+)
+
+/** 匿名远端批次计时，跨重试统计，不携带任何请求或响应内容。 */
+data class OnlineRequestStageTiming(
+    val phase: String,
+    val itemCount: Int,
+    val durationMs: Long? = null,
+    val cachedCount: Int = 0,
+    val attemptCount: Int = 1,
+    val success: Boolean = true
 )
 
 data class RegionTranslationOutcome(
@@ -118,7 +129,16 @@ object TranslatorRegistry {
         online: TranslationEngine
     ): Pair<TranslationEngine, TranslatorConfig> =
         if (providerId != PROVIDER_OFFLINE && isOnlineApiActive(onlineConfig, online)) {
-            online to onlineConfig
+            // 服务层在编码前读取这份配置。只调整本次运行时开关，保留用户保存的偏好。
+            val effectiveConfig = if (online is ConfigurableApiTranslator &&
+                onlineConfig.protocol == ApiProtocol.OPENAI_COMPAT && onlineConfig.visionContextEnabled &&
+                !ConfigurableApiTranslator.supportsVision(onlineConfig)
+            ) {
+                onlineConfig.copy(visionContextEnabled = false)
+            } else {
+                onlineConfig
+            }
+            online to effectiveConfig
         } else {
             offline to TranslatorConfig(providerId = PROVIDER_OFFLINE)
         }
@@ -393,7 +413,8 @@ object TranslatorRegistry {
         isStillValid: () -> Boolean = { true },
         pageSignature: String? = null,
         visionImageDataUrl: String? = null,
-        history: SlidingTranslationHistory = slidingHistory
+        history: SlidingTranslationHistory = slidingHistory,
+        onStageTiming: ((OnlineRequestStageTiming) -> Unit)? = null
     ): Result<RegionTranslationOutcome> {
         val historyGeneration = history.currentGeneration()
         val (engine, config) = withContext(Dispatchers.IO) {
@@ -425,7 +446,8 @@ object TranslatorRegistry {
             history = history,
             historyGeneration = historyGeneration,
             draftStore = draftStore,
-            onDraftsUpdated = { persistGlossaryDrafts(context) }
+            onDraftsUpdated = { persistGlossaryDrafts(context) },
+            onStageTiming = onStageTiming
         )
     }
 
@@ -444,7 +466,8 @@ object TranslatorRegistry {
         pageSignature: String? = null,
         visionImageDataUrl: String? = null,
         history: SlidingTranslationHistory = slidingHistory,
-        draftStore: GlossaryDraftStore? = null
+        draftStore: GlossaryDraftStore? = null,
+        onStageTiming: ((OnlineRequestStageTiming) -> Unit)? = null
     ): Result<RegionTranslationOutcome> {
         val historyGeneration = history.currentGeneration()
         val (engine, config) = resolveBuiltInEngine(providerId, onlineConfig, offline, online)
@@ -463,7 +486,8 @@ object TranslatorRegistry {
             visionImageDataUrl = visionImageDataUrl,
             history = history,
             historyGeneration = historyGeneration,
-            draftStore = draftStore
+            draftStore = draftStore,
+            onStageTiming = onStageTiming
         )
     }
 
@@ -538,6 +562,44 @@ object TranslatorRegistry {
         }
     }.hashCode().toUInt().toString(16)
 
+    private class OnlineBatchTiming(
+        private val cachedCount: Int,
+        private val emit: (OnlineRequestStageTiming) -> Unit
+    ) {
+        private var itemCount = 0
+        private var startedNanos = 0L
+        private var attempts = 0
+
+        fun onAttempt(uncachedCount: Int) {
+            if (++attempts != 1) return
+            itemCount = uncachedCount
+            startedNanos = System.nanoTime()
+            notify(OnlineRequestStageTiming("API_REQUEST_START", itemCount, cachedCount = cachedCount))
+        }
+
+        fun finish(success: Boolean) {
+            if (attempts == 0) return
+            notify(OnlineRequestStageTiming(
+                phase = "API_RESPONSE_RECEIVED",
+                itemCount = itemCount,
+                durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos),
+                cachedCount = cachedCount,
+                attemptCount = attempts,
+                success = success
+            ))
+        }
+
+        private fun notify(event: OnlineRequestStageTiming) {
+            try {
+                emit(event)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // 诊断回调失败不影响正常翻译或离线回退。
+            }
+        }
+    }
+
     private suspend fun translateRegionsResolved(
         candidates: List<TranslationItem>,
         sourceLang: LangCode,
@@ -554,7 +616,8 @@ object TranslatorRegistry {
         history: SlidingTranslationHistory,
         historyGeneration: Long,
         draftStore: GlossaryDraftStore? = null,
-        onDraftsUpdated: () -> Unit = {}
+        onDraftsUpdated: () -> Unit = {},
+        onStageTiming: ((OnlineRequestStageTiming) -> Unit)? = null
     ): Result<RegionTranslationOutcome> {
         fun checkVersion() {
             if (!isStillValid()) throw CancellationException("stale_translation_version")
@@ -688,21 +751,32 @@ object TranslatorRegistry {
                 glossaryMode = effectiveGlossaryMode,
                 visionImageDataUrl = allowedVisionDataUrl
             )
-            // 只保留每次实际请求的用量，不留存图像或历史正文。成功时最后一次即采用的版本。
-            val result = if (engine is ConfigurableApiTranslator) {
-                engine.translateBatchWithContext(
-                    request = pendingRequest,
-                    config = config,
-                    onExtractedTerms = { terms -> extractedDraftCandidates = terms }
-                ) { payload ->
-                    attemptedVision = attemptedVision || payload.usedVision
-                    attemptedPages = maxOf(attemptedPages, payload.includedHistoryPages)
-                    usedVision = payload.usedVision
-                    usedPages = payload.includedHistoryPages
-                    usedTerms = payload.matchedGlossaryCount
+            val timing = onStageTiming?.takeIf { engine.id == PROVIDER_ONLINE }
+                ?.let { OnlineBatchTiming(hitRegionIds.size, it) }
+            var succeeded = false
+            val result = try {
+                // 只保留每次请求的用量。成功时最后一次即采用的版本。
+                val translated = if (engine is ConfigurableApiTranslator) {
+                    engine.translateBatchWithContext(
+                        request = pendingRequest,
+                        config = config,
+                        onExtractedTerms = { terms -> extractedDraftCandidates = terms },
+                        onHttpAttempt = timing?.let { it::onAttempt }
+                    ) { payload ->
+                        attemptedVision = attemptedVision || payload.usedVision
+                        attemptedPages = maxOf(attemptedPages, payload.includedHistoryPages)
+                        usedVision = payload.usedVision
+                        usedPages = payload.includedHistoryPages
+                        usedTerms = payload.matchedGlossaryCount
+                    }
+                } else {
+                    timing?.onAttempt(pendingItems.size)
+                    engine.translateBatch(pendingRequest, config)
                 }
-            } else {
-                engine.translateBatch(pendingRequest, config)
+                succeeded = translated.getOrNull()?.size == pendingItems.size
+                translated
+            } finally {
+                timing?.finish(succeeded)
             }
             checkVersion()
             val error = result.exceptionOrNull()

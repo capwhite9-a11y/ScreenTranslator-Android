@@ -10,10 +10,12 @@ import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.ConnectException
 import java.net.UnknownHostException
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -61,6 +63,8 @@ class ConfigurableApiTranslator(
         request: TranslationRequest,
         config: TranslatorConfig,
         onExtractedTerms: (List<GlossaryDraftCandidate>) -> Unit = {},
+        onHttpAttempt: ((Int) -> Unit)? = null,
+        allowLowReasoningEffort: Boolean = true,
         onAttempt: (AssembledOpenAiPayload) -> Unit
     ): Result<List<String>> {
         if (!config.enabled) {
@@ -77,7 +81,13 @@ class ConfigurableApiTranslator(
 
         return withContext(Dispatchers.IO) {
             try {
-                val attempt = executeWithDetails(sanitized.request, config, onAttempt)
+                val attempt = executeWithDetails(
+                    request = sanitized.request,
+                    config = config,
+                    allowLowReasoningEffort = allowLowReasoningEffort,
+                    onHttpAttempt = onHttpAttempt?.let { notify -> { notify(sanitized.request.texts.size) } },
+                    onAttempt = onAttempt
+                )
                 if (attempt.error != null) {
                     throw attempt.error
                 }
@@ -132,13 +142,17 @@ class ConfigurableApiTranslator(
     internal suspend fun executeWithDetails(
         request: TranslationRequest,
         config: TranslatorConfig,
+        allowLowReasoningEffort: Boolean = false,
+        onHttpAttempt: (() -> Unit)? = null,
         onAttempt: (AssembledOpenAiPayload) -> Unit = {}
     ): DetailedTranslationAttempt {
         val client = ApiTestClient.createSafeClient(config.timeoutMillis)
         return when (config.protocol) {
-            ApiProtocol.OPENAI_COMPAT -> executeOpenAiCompat(client, request, config, onAttempt)
-            ApiProtocol.DEEPL -> executeDeepL(client, request, config)
-            ApiProtocol.CUSTOM_JSON -> executeCustomJson(client, request, config)
+            ApiProtocol.OPENAI_COMPAT -> executeOpenAiCompat(
+                client, request, config, allowLowReasoningEffort, onHttpAttempt, onAttempt
+            )
+            ApiProtocol.DEEPL -> executeDeepL(client, request, config, onHttpAttempt)
+            ApiProtocol.CUSTOM_JSON -> executeCustomJson(client, request, config, onHttpAttempt)
         }
     }
 
@@ -152,22 +166,36 @@ class ConfigurableApiTranslator(
         val sampleText = if (targetLang == LangCode.EN) "你好，世界！" else "Hello, world!"
         val sampleSource = if (targetLang == LangCode.EN) LangCode.ZH_CN else LangCode.EN
         val request = ApiTestClient.sampleRequest(sampleText, sampleSource, targetLang)
-        return translateBatch(request, ApiTestClient.sampleConfig(config)).map { it.firstOrNull().orEmpty() }
+        return translateBatchWithContext(request, ApiTestClient.sampleConfig(config), allowLowReasoningEffort = false) {}
+            .map { it.firstOrNull().orEmpty() }
     }
 
     private suspend fun executeOpenAiCompat(
         client: OkHttpClient,
         request: TranslationRequest,
         config: TranslatorConfig,
+        allowLowReasoningEffort: Boolean,
+        onHttpAttempt: (() -> Unit)?,
         onAttempt: (AssembledOpenAiPayload) -> Unit
     ): DetailedTranslationAttempt {
+        val resolvedUrl = ApiTestClient.resolveOpenAiChatEndpoint(config.endpointUrl)
+        val modelId = config.modelOrAppId.trim()
+        val capabilityKey = capabilityKey(resolvedUrl, config)
+        val capabilities = OnlineEndpointCapabilityCache[capabilityKey]
         val alignedItems = alignedItemsOrNull(request)
-        val visionAllowed = config.visionContextEnabled && !request.visionImageDataUrl.isNullOrBlank()
+        val visionAllowed = capabilities.supportsVision && config.visionContextEnabled &&
+            !request.visionImageDataUrl.isNullOrBlank()
         // 纵深防御：未显式开启视觉上下文时，在进入组装层前直接剥离图像字段。
         val effectiveRequest = if (visionAllowed) request else request.copy(visionImageDataUrl = null)
 
-        var includeResponseFormat = config.structuredJsonOutput
+        var includeResponseFormat = config.structuredJsonOutput && capabilities.supportsResponseFormat
         var includeVision = visionAllowed
+        val reasoning = if (allowLowReasoningEffort && alignedItems != null && capabilities.supportsReasoningEffort) {
+            reasoningSettings(modelId)
+        } else {
+            null
+        }
+        var effort = reasoning?.effort
         var maxHistoryPagesOverride: Int? = null
         var triedResponseFormatFallback = false
         var triedVisionFallback = false
@@ -177,7 +205,6 @@ class ConfigurableApiTranslator(
         val allowParseRetry = defaultParseRetries > 0 &&
             !(request.items.isEmpty() && request.historyTurns.isEmpty() && request.visionImageDataUrl == null)
         val maxParseRetries = if (allowParseRetry) defaultParseRetries else 0
-        val resolvedUrl = ApiTestClient.resolveOpenAiChatEndpoint(config.endpointUrl)
 
         while (true) {
             kotlin.coroutines.coroutineContext.ensureActive()
@@ -192,31 +219,33 @@ class ConfigurableApiTranslator(
             )
 
             val payload = JSONObject()
-                .put("model", config.modelOrAppId.trim())
-                .put("temperature", 0.1)
+                .put("model", modelId)
                 .put("messages", assembled.messages)
+            if (effort != null) payload.put("reasoning_effort", effort)
+            if (effort == null || reasoning?.omitTemperature != true) {
+                payload.put("temperature", 0.1)
+            }
             if (assembled.responseFormat != null) {
                 payload.put("response_format", assembled.responseFormat)
             }
 
             val call = client.newCall(buildPostRequest(config, payload.toString(), resolvedUrl))
             onAttempt(assembled)
-            val raw = ApiTestClient.awaitRawResponse(call)
+            val raw = awaitTranslationResponse(call, onHttpAttempt)
             if (raw.code !in 200..299) {
-                if ((raw.code == 400 || raw.code == 422) &&
-                    includeResponseFormat &&
-                    assembled.responseFormat != null &&
-                    !triedResponseFormatFallback &&
+                if (effort != null && OnlineTranslationContract.isReasoningParamUnsupported(raw.code, raw.body)) {
+                    effort = null
+                    OnlineEndpointCapabilityCache.markUnsupported(capabilityKey, reasoningEffort = true)
+                    continue
+                }
+                if (assembled.responseFormat != null &&
                     OnlineTranslationContract.isResponseFormatUnsupportedError(raw.code, raw.body)
                 ) {
                     includeResponseFormat = false
                     triedResponseFormatFallback = true
                     continue
                 }
-                if ((raw.code == 400 || raw.code == 422) &&
-                    includeVision &&
-                    assembled.usedVision &&
-                    !triedVisionFallback &&
+                if (assembled.usedVision &&
                     OnlineTranslationContract.isVisionUnsupportedError(raw.code, raw.body)
                 ) {
                     includeVision = false
@@ -285,6 +314,11 @@ class ConfigurableApiTranslator(
             )
             if (parsedResult.isSuccess) {
                 val parsed = parsedResult.getOrThrow()
+                if (triedResponseFormatFallback || triedVisionFallback) {
+                    OnlineEndpointCapabilityCache.markUnsupported(
+                        capabilityKey, responseFormat = triedResponseFormatFallback, vision = triedVisionFallback
+                    )
+                }
                 return DetailedTranslationAttempt(
                     translations = parsed.translations,
                     httpStatus = raw.code,
@@ -313,7 +347,8 @@ class ConfigurableApiTranslator(
     private suspend fun executeDeepL(
         client: OkHttpClient,
         request: TranslationRequest,
-        config: TranslatorConfig
+        config: TranslatorConfig,
+        onHttpAttempt: (() -> Unit)?
     ): DetailedTranslationAttempt {
         val payload = JSONObject()
             .put("text", JSONArray(request.texts))
@@ -325,8 +360,8 @@ class ConfigurableApiTranslator(
         } else {
             config
         }
-        val raw = ApiTestClient.awaitRawResponse(
-            client.newCall(buildPostRequest(effectiveConfig, payload.toString()))
+        val raw = awaitTranslationResponse(
+            client.newCall(buildPostRequest(effectiveConfig, payload.toString())), onHttpAttempt
         )
         if (raw.code !in 200..299) {
             return DetailedTranslationAttempt(
@@ -378,7 +413,8 @@ class ConfigurableApiTranslator(
     private suspend fun executeCustomJson(
         client: OkHttpClient,
         request: TranslationRequest,
-        config: TranslatorConfig
+        config: TranslatorConfig,
+        onHttpAttempt: (() -> Unit)?
     ): DetailedTranslationAttempt {
         val template = config.requestBodyTemplate.trim()
         val responsePath = config.responseJsonPath.trim()
@@ -398,8 +434,8 @@ class ConfigurableApiTranslator(
                     singleText = null,
                     itemsJson = buildItemsJsonArray(effectiveItems).toString()
                 )
-                val raw = ApiTestClient.awaitRawResponse(
-                    client.newCall(buildPostRequest(config, payload))
+                val raw = awaitTranslationResponse(
+                    client.newCall(buildPostRequest(config, payload)), onHttpAttempt
                 )
                 if (raw.code !in 200..299) {
                     return DetailedTranslationAttempt(httpStatus = raw.code, error = buildHttpError(raw.code))
@@ -449,8 +485,8 @@ class ConfigurableApiTranslator(
                         singleText = item,
                         itemsJson = null
                     )
-                    val raw = ApiTestClient.awaitRawResponse(
-                        client.newCall(buildPostRequest(config, payload))
+                    val raw = awaitTranslationResponse(
+                        client.newCall(buildPostRequest(config, payload)), onHttpAttempt
                     )
                     lastStatus = raw.code
                     if (raw.code !in 200..299) {
@@ -488,6 +524,12 @@ class ConfigurableApiTranslator(
                 )
             )
         }
+    }
+
+    private suspend fun awaitTranslationResponse(call: Call, onHttpAttempt: (() -> Unit)?): RawHttpResponse {
+        kotlin.coroutines.coroutineContext.ensureActive()
+        onHttpAttempt?.invoke()
+        return ApiTestClient.awaitRawResponse(call)
     }
 
     private fun buildPostRequest(
@@ -533,6 +575,46 @@ class ConfigurableApiTranslator(
         private val THINK_BLOCK = Regex("""<think>[\s\S]*?</think>""", RegexOption.IGNORE_CASE)
         private val CODE_FENCE = Regex("""^```(?:json)?\s*([\s\S]*?)\s*```$""", RegexOption.IGNORE_CASE)
         private val SEGMENT_PATTERN = Regex("""^([^\[.\]]*)(?:\[(\*|\d+)])?$""")
+        private val OPENAI_REASONING_FAMILY = Regex("""^(?:o[134]|gpt-[56](?:\.\d+)?)(?:-|$)""")
+        private val GEMINI_REASONING_FAMILY = Regex("""^gemini-(?:2\.5|3(?:\.\d+)?)(?:-|$)""")
+        private val OTHER_REASONING_FAMILY = Regex("""^(?:deepseek-r1|deepseek-v3\.2|qwen3(?:\.\d+)?|qwq)(?:-|$)""")
+        private val NON_REASONING_VARIANT = Regex("""(?:^|-)(?:chat|instruct|coder|embedding|reranker|tts|image|audio)(?:-|$)""")
+
+        private data class ReasoningSettings(val effort: String, val omitTemperature: Boolean = false)
+
+        private fun reasoningSettings(modelId: String): ReasoningSettings? {
+            // 兼容常见的 provider/model 命名，保留完整模型 ID 作为缓存键。
+            val model = modelId.substringAfterLast('/').lowercase(Locale.ROOT)
+            if (NON_REASONING_VARIANT.containsMatchIn(model)) return null
+            return when {
+                model.startsWith("o1-mini") || model.startsWith("o1-preview") -> null
+                OPENAI_REASONING_FAMILY.containsMatchIn(model) ->
+                    if ("-pro" in model) null else ReasoningSettings("low", omitTemperature = true)
+                GEMINI_REASONING_FAMILY.containsMatchIn(model) || OTHER_REASONING_FAMILY.containsMatchIn(model) ->
+                    ReasoningSettings("low")
+                else -> null
+            }
+        }
+
+        private fun capabilityKey(resolvedUrl: String, config: TranslatorConfig): OnlineEndpointCapabilityCache.Key {
+            val url = requireNotNull(resolvedUrl.toHttpUrlOrNull())
+            // 不保留 userinfo、查询字符串和片段。也防止自定义网关将密钥放在路径中。
+            val secret = config.apiKey.trim()
+            fun sanitized(value: String) = if (secret.isEmpty()) value else value.replace(secret, "<redacted>")
+            val path = if (secret.isNotEmpty() && url.pathSegments.any { it.contains(secret) }) {
+                url.pathSegments.joinToString("/", prefix = "/") { sanitized(it) }
+            } else {
+                url.encodedPath
+            }
+            return OnlineEndpointCapabilityCache.Key(
+                sanitized(url.host), url.port, sanitized(path.trimEnd('/')), sanitized(config.modelOrAppId.trim())
+            )
+        }
+
+        internal fun supportsVision(config: TranslatorConfig): Boolean {
+            val resolvedUrl = ApiTestClient.resolveOpenAiChatEndpoint(config.endpointUrl)
+            return OnlineEndpointCapabilityCache[capabilityKey(resolvedUrl, config)].supportsVision
+        }
 
         private fun alignedItemsOrNull(request: TranslationRequest): List<TranslationItem>? {
             val items = request.items
