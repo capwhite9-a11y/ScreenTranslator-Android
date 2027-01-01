@@ -203,6 +203,83 @@ class TranslationContentFilterTest {
     }
 
     @Test
+    fun smallFlatSiteFragmentsAreBlockedOnEitherSideBeforeOnlineAndOfflineBatches() {
+        val marks = listOf("nc", "MC", "ic", "jm", "co", "omic", "comic", "ＮＣ")
+        val candidates = marks.mapIndexed { i, mark ->
+            val box = if (i % 2 == 0) PixelBox(929, 382, 981, 402) else PixelBox(100, 850, 200, 870)
+            region("wm$i", mark, box)
+        }
+        for (online in listOf(true, false)) {
+            val result = TranslationContentFilter.filterRegionsForTranslation(candidates, defaultMeta, isOnlineTarget = online)
+            assertTrue(result.translationItems().isEmpty())
+            assertEquals(marks.size, result.filteredCount)
+            result.filteredEntries.forEach {
+                assertEquals(ContentFilterCategory.SITE_WATERMARK_OR_PROMO, it.category)
+                assertFalse(TranslationContentFilter.shouldEraseRegion(it.region))
+                assertFalse(TranslationContentFilter.isCountableTranslatedSuccess(it.region))
+            }
+        }
+    }
+
+    @Test
+    fun isolatedLatinNoiseNeverEntersEitherEngineAndKnownPairsDoNotSurviveRetry() {
+        val pairs = listOf("nc", "mc", "IC", "jm", "co", "cm", "CC", "jp", "cn")
+        val candidates = (pairs + listOf("T", "X", "M", "Y", "ｔ")).mapIndexed { i, token ->
+            region("noise$i", token, PixelBox(510, 900, 555, 947))
+        }
+        for (online in listOf(true, false)) {
+            val result = TranslationContentFilter.filterRegionsForTranslation(candidates, defaultMeta, isOnlineTarget = online)
+            assertTrue(result.translationItems().isEmpty())
+            assertTrue(result.filteredEntries.all { it.category == ContentFilterCategory.WATERMARK_OR_CHROME_NOISE })
+        }
+        val retry = TranslationContentFilter.sanitizeRequestForOnline(TranslationRequest(pairs + "OK"))
+        assertEquals(listOf("OK"), retry.request.texts)
+        assertEquals(listOf(pairs.size), retry.keptIndices)
+    }
+
+    @Test
+    fun shortSpeechAndGameLabelsSurviveEvenAtWatermarkCoordinates() {
+        val dialogue = listOf(
+            "NO", "OK", "HI", "go", "OH", "ah", "ha", "yo", "um", "eh", "hm", "so", "up", "in",
+            "on", "to", "me", "my", "we", "he", "be", "do", "it", "is", "if", "or", "by", "at",
+            "us", "ya", "ow", "ew", "MP", "HP", "LV", "ね", "えっ", "はい", "두근", "갸웃?", "好",
+            "M君", "ncね", "MC가", "No!", "ＯＫ", "I read a comic."
+        )
+        val regions = dialogue.mapIndexed { i, word -> region("word$i", word, PixelBox(929, 382, 981, 402)) }
+        for (online in listOf(true, false)) {
+            val result = TranslationContentFilter.filterRegionsForTranslation(regions, defaultMeta, isOnlineTarget = online)
+            assertEquals(dialogue, result.translationItems().map { it.text })
+        }
+        assertEquals(dialogue, TranslationContentFilter.sanitizeRequestForOnline(TranslationRequest(dialogue)).request.texts)
+    }
+
+    @Test
+    fun englishContextProtectsSinglesAndComicRequiresSmallEdgeGeometry() {
+        val edge = PixelBox(929, 382, 981, 402)
+        for (word in listOf("I", "A", "comic")) {
+            val speech = region("bubble", word, edge).copy(
+                bubbleBoundsInFrame = edge.expand(16, 16),
+                bubbleMask = Mask2D(edge.left, edge.top, 2, 2, byteArrayOf(-1, -1, -1, -1)),
+                backgroundKind = BackgroundKind.SOLID_BUBBLE
+            )
+            assertEquals(listOf(speech), TranslationContentFilter.filterRegionsForTranslation(listOf(speech), defaultMeta).translatableRegions)
+        }
+        val single = region("single", "I", PixelBox(400, 800, 420, 840))
+        fun keptWithNeighbor(word: String, bounds: PixelBox = PixelBox(435, 800, 525, 840)): Boolean {
+            val nearby = listOf(single, region("next", word, bounds))
+            return TranslationContentFilter.classifyRegion(single, defaultMeta, allRegions = nearby).keepForTranslation
+        }
+        assertTrue(keptWithNeighbor("know"))
+        assertTrue(keptWithNeighbor("am"))
+        assertFalse(keptWithNeighbor("know", PixelBox(435, 1200, 525, 1240)))
+        assertFalse(keptWithNeighbor("jmcomic"))
+        assertFalse(keptWithNeighbor("nc"))
+        for (box in listOf(PixelBox(400, 800, 500, 820), PixelBox(915, 800, 1050, 860), PixelBox(940, 800, 960, 820))) {
+            assertTrue(TranslationContentFilter.classifyRegion(region("word", "comic", box), defaultMeta).keepForTranslation)
+        }
+    }
+
+    @Test
     fun ambiguousComicFragmentsRequireAnEdgeAndNoBubbleEvidence() {
         val text = "jrnc 叁 m1c"
         val edge = PixelBox(826, 1120, 1040, 1166)

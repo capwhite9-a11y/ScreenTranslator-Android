@@ -121,9 +121,14 @@ object BubbleTypesetter {
         val contrast = (hi + 0.05) / (lo + 0.05)
         if (bgVariance < 90f && contrast >= 7.0) return null to 0f
         val strokeColor = if (textLum < 0.35) 0xE6FFFFFF.toInt() else 0xE6141414.toInt()
-        val strokeWidth = maxOf(2f, fontSizePx * 0.14f)
+        val strokeWidth = inverseStrokeWidth(fontSizePx)
         return strokeColor to strokeWidth
     }
+
+    private fun inverseStrokeWidth(font: Float) = maxOf(2f, font * 0.14f)
+
+    /** 屏幕像素，相对横排左基线或竖排字格中心，含绘制字体的加粗和悬垂。 */
+    data class InkBounds(val left: Float, val top: Float, val right: Float, val bottom: Float)
 
     fun selectHighContrastTextColor(bgColor: Int): Int {
         val bgLum = relativeLuminance(argbRed(bgColor), argbGreen(bgColor), argbBlue(bgColor))
@@ -149,7 +154,10 @@ object BubbleTypesetter {
         scaleY: Float = 1f,
         sourceGlyphSizePx: Float = 0f,
         preferVertical: Boolean = false,
-        allowCompactAdaptiveMin: Boolean = true
+        allowCompactAdaptiveMin: Boolean = true,
+        reserveStroke: Boolean = false,
+        typesetLimits: PixelBox? = null,
+        measureInk: ((String, Float, Boolean) -> InkBounds)? = null
     ): BubbleTypesetResult {
         val textColor = selectHighContrastTextColor(bgColor)
         val normalized = translatedText.trim()
@@ -202,6 +210,58 @@ object BubbleTypesetter {
         val glyphCounts = HashMap<String, Int>()
         fun countGlyphs(s: String) = glyphCounts.getOrPut(s) { graphemes(s).size }
 
+        // 检查最终绘制坐标。只缓存当前字号，避免二分搜索与多种分列重复测量同一字形。
+        val inkCache = HashMap<String, InkBounds>()
+        var cachedFont = 0f
+        var cachedVertical = false
+        fun validate(layout: BubbleTypesetResult): BubbleTypesetResult? {
+            val font = layout.fontSizePx
+            val vertical = layout.lines.first().isVertical
+            if (font != cachedFont || vertical != cachedVertical) {
+                inkCache.clear()
+                cachedFont = font
+                cachedVertical = vertical
+            }
+            // ROUND 描边向外扩半个线宽，再留一屏幕像素给抗锯齿和亚像素定位。
+            val pad = 1f + if (reserveStroke) inverseStrokeWidth(font) * 0.5f else 0f
+            var bounds = layout.typesetBoundsInFrame ?: return null
+            for (line in layout.lines) {
+                if (line.text.isBlank()) continue
+                val x = line.xInFrame + if (vertical) line.widthPx * 0.5f / safeScaleX else 0f
+                val glyphs = if (vertical) graphemes(line.text) else listOf(line.text)
+                var lineBox: PixelBox? = null
+                for ((i, glyph) in glyphs.withIndex()) {
+                    val y = if (vertical) line.topInFrame + (i + 0.5f) * line.charStepInFrame else line.baselineYInFrame
+                    val ink = inkCache.getOrPut(glyph) {
+                        measureInk?.invoke(glyph, font, vertical) ?: run {
+                            // 纯 JVM 调用方没有 Paint 时保守计入上升/下降区及标点所在的完整字格。
+                            val h = maxOf(font * 1.2f, lineHeight(font))
+                            if (vertical) InkBounds(-line.widthPx / 2, -h / 2, line.widthPx / 2, h / 2)
+                            else InkBounds(0f, -h * 0.78f, line.widthPx, h * 0.22f)
+                        }
+                    }
+                    val box = PixelBox(
+                        floor(x + (ink.left - pad) / safeScaleX).toInt(),
+                        floor(y + (ink.top - pad) / safeScaleY).toInt(),
+                        ceil(x + (ink.right + pad) / safeScaleX).toInt(),
+                        ceil(y + (ink.bottom + pad) / safeScaleY).toInt()
+                    )
+                    lineBox = lineBox?.union(box) ?: box
+                }
+                val drawn = lineBox ?: return null
+                if (drawn.intersect(erodedMask.bounds) != drawn) return null
+                for (y in drawn.top until drawn.bottom) {
+                    val span = rows.spans[y - rows.origin]
+                    if (span != null && drawn.left >= span.first && drawn.right <= span.last + 1) continue
+                    // 同一行可能有多个互不相连的分镜，最长段之外仍须逐点核对。
+                    for (px in drawn.left until drawn.right) if (!erodedMask.isInside(px, y)) return null
+                }
+                bounds = bounds.union(drawn)
+            }
+            if (typesetLimits != null && bounds.intersect(typesetLimits) != bounds) return null
+            return layout.copy(typesetBoundsInFrame = bounds)
+        }
+
         fun search(minPx: Float, maxPx: Float): BubbleTypesetResult? {
             val narrowPadding = minPx < standardMin || narrow
             val columnSteps = if (screenWidth < 4f * minPx) {
@@ -213,13 +273,13 @@ object BubbleTypesetter {
                     if (vertical) {
                         tryVerticalLayoutAtFont(
                             units, font, spacing, requireNotNull(columns), right, verticalGlyphs,
-                            ::countGlyphs, measureWidth, safeDensity, safeScaleX, safeScaleY, textColor
+                            ::countGlyphs, measureWidth, safeDensity, safeScaleX, safeScaleY, textColor, ::validate
                         )
                     } else {
                         val lineStep = maxOf(font * spacing, lineHeight(font) * (spacing / 1.25f))
                         tryLayoutAtFont(
                             units, font, spacing, lineStep, measureWidth, rows, safeDensity,
-                            safeScaleX, safeScaleY, textColor, narrowPadding
+                            safeScaleX, safeScaleY, textColor, narrowPadding, ::validate
                         )
                     }
                 }
@@ -227,11 +287,15 @@ object BubbleTypesetter {
             // 两个方向都优先完整词。拆汉字时继续保留标点黏合、英文词和显式分段。
             fun direction(vertical: Boolean): BubbleTypesetResult? {
                 val whole = layout(vertical, paragraphs)
-                if (whole != null && (!vertical || !whole.hasTrailingOrphan)) return whole
+                // 开放气泡锁定列端后，长短悬殊的整词列可能被迫缩到最小字号。再试均衡分列。
+                val rebalance = vertical && preferVertical && typesetLimits != null && whole != null &&
+                    whole.lines.maxOf { countGlyphs(it.text) } - whole.lines.minOf { countGlyphs(it.text) } >= 2
+                if (whole != null && (!vertical || (!whole.hasTrailingOrphan && !rebalance))) return whole
                 if (split == paragraphs) return whole
                 // 保词只能排出孤列时，允许在汉字之间重选断点，标点黏合和显式换行不变。
                 val alternative = layout(vertical, split)
-                return if (whole == null || alternative?.hasTrailingOrphan == false) alternative else whole
+                return if (whole == null || (alternative?.hasTrailingOrphan == false &&
+                        (whole.hasTrailingOrphan || alternative.fontSizePx > whole.fontSizePx))) alternative else whole
             }
 
             val horizontal = direction(false)
@@ -420,20 +484,27 @@ object BubbleTypesetter {
         density: Float,
         scaleX: Float,
         scaleY: Float,
-        textColor: Int
+        textColor: Int,
+        validate: (BubbleTypesetResult) -> BubbleTypesetResult?
     ): BubbleTypesetResult? {
         val widest = glyphs.maxOfOrNull { measureWidth(it, fontSizePx) } ?: return null
         val columnWidth = maxOf(fontSizePx, widest)
         val colStep = columnWidth * spacingFactor
         val stepPx = fontSizePx * VERTICAL_CHAR_STEP
-        val layout = tryLayoutAtFont(
+        return tryLayoutAtFont(
             paragraphs, fontSizePx, spacingFactor, colStep,
             measureWidth = { s, _ -> countGlyphs(s) * stepPx },
             bands = columns, density = density, scaleX = scaleY, scaleY = scaleX,
             textColor = textColor, narrowPadding = true, columnWidthPx = columnWidth,
-            columnGlyphCount = countGlyphs
-        ) ?: return null
-        val bounds = layout.typesetBoundsInFrame ?: return null
+            columnGlyphCount = countGlyphs,
+            validate = { layout -> validate(toVertical(layout, right, columnWidth, stepPx, scaleY)) }
+        )
+    }
+
+    private fun toVertical(
+        layout: BubbleTypesetResult, right: Int, columnWidth: Float, stepPx: Float, scaleY: Float
+    ): BubbleTypesetResult {
+        val bounds = requireNotNull(layout.typesetBoundsInFrame)
         val stepFrame = stepPx / scaleY
         return layout.copy(
             typesetBoundsInFrame = PixelBox(right - bounds.bottom, bounds.left, right - bounds.top, bounds.right),
@@ -466,6 +537,7 @@ object BubbleTypesetter {
         scaleY: Float,
         textColor: Int,
         narrowPadding: Boolean,
+        validate: (BubbleTypesetResult) -> BubbleTypesetResult?,
         columnWidthPx: Float? = null,
         columnGlyphCount: ((String) -> Int)? = null
     ): BubbleTypesetResult? {
@@ -609,14 +681,12 @@ object BubbleTypesetter {
                     } / usedLines
                     variance * COLUMN_VARIANCE_WEIGHT + wrap.singleGlyphColumns * SINGLE_GLYPH_COLUMN_PENALTY
                 } else 0.0
-                if (!orphan && wrap.wordSplits == 0) firstBalanced = minOf(firstBalanced, targetLines)
                 val score = centerPenalty * 2.0 + balancePenalty * 2.0 + (1 - meanFill) * 0.35 +
                     usedLines * 0.10 + wrap.wordSplits * WORD_SPLIT_PENALTY + columnPenalty +
                     (if (!vertical && orphan) ORPHAN_PENALTY else 0.0)
 
                 if (score < bestScore) {
-                    bestScore = score
-                    bestResult = buildResult(
+                    val candidate = buildResult(
                         linesText = wrapped,
                         measuredWidths = measuredWidths,
                         effectiveAvail = effectiveAvail,
@@ -630,6 +700,9 @@ object BubbleTypesetter {
                         textColor = textColor,
                         hasTrailingOrphan = orphan
                     )
+                    bestResult = validate(candidate) ?: continue
+                    bestScore = score
+                    if (!orphan && wrap.wordSplits == 0) firstBalanced = minOf(firstBalanced, targetLines)
                 }
             }
             // 找到当前字号下最紧凑且居中良好的行数后，允许再多试 1 行以获得更宽中部跨度或更均衡换行

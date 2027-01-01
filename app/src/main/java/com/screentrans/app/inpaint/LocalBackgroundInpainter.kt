@@ -4,6 +4,7 @@ import com.screentrans.app.model.ArgbImage
 import com.screentrans.app.model.BackgroundKind
 import com.screentrans.app.model.Mask2D
 import com.screentrans.app.model.PixelBox
+import com.screentrans.app.model.TextRegion
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -17,6 +18,27 @@ data class InpaintPatchResult(
     // 仅当纯色补绘扩大了提取器的字形遮罩时返回，供渲染和调试层共用。
     internal val expandedGlyphMask: Mask2D? = null
 ) {
+    // 逐行回查原图，包括提取阶段就已被裁掉的笔画。透明空洞和羽化边缘均不算擦除。
+    internal fun coversSourceLines(image: ArgbImage, bubble: BubbleAnalysis, region: TextRegion): Boolean {
+        val lines = region.sourceLineBoxesInFrame.ifEmpty { listOf(region.sourceBoundsInFrame) }
+        if (bubble.crossPanelGrouped && bubble.panels.size != lines.size) return false
+        val source = region.sourceBoundsInFrame.takeUnless { bubble.crossPanelGrouped }
+        val bounds = patchBoundsInFrame
+        return lines.withIndex().all { (index, line) ->
+            val panel = bubble.panels.getOrNull(index) ?: bubble
+            BubbleMaskDetector.coversSourceInk(image, line, panel, source) { x, y ->
+                if (x !in bounds.left until bounds.right || y !in bounds.top until bounds.bottom) {
+                    false
+                } else {
+                    val restored = patchImage.getPixel(x - bounds.left, y - bounds.top)
+                    // 即使补丁不透明，也不能把采样到的原字原样画回去。
+                    val change = fastLuma(restored) - fastLuma(image.getPixel(x, y))
+                    argbAlpha(restored) == 255 && (if (panel.isDarkBackground) -change else change) >= 16
+                }
+            }
+        }
+    }
+
     // 字形提取阶段已对每一行检查过笔画。提交前再确认所有实心字形像素均有不透明补丁。
     internal fun coversGlyphs(mask: Mask2D): Boolean {
         val bounds = patchBoundsInFrame

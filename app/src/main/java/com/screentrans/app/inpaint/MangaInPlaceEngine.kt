@@ -1,6 +1,9 @@
 package com.screentrans.app.inpaint
 
 import android.graphics.Bitmap
+import android.graphics.Paint
+import android.graphics.Rect
+import android.os.Build
 import com.screentrans.app.capture.FrameCoordinateMapper
 import com.screentrans.app.model.ArgbImage
 import com.screentrans.app.model.BackgroundKind
@@ -214,6 +217,20 @@ object MangaInPlaceEngine {
         }
         val sizes = boxes.map { if (vertical) it.width * scaleX else it.height * scaleY }.sorted()
         return (sizes[(sizes.size - 1) / 2] + sizes[sizes.size / 2]) * 0.5f
+    }
+
+    /** 对齐 TranslationOverlayView 的伪粗体、竖排居中基线及按字形居中绘制。 */
+    private fun inkMeasurer(): ((String, Float, Boolean) -> BubbleTypesetter.InkBounds)? {
+        if (Build.VERSION.SDK_INT == 0) return null // 本地 JVM 的 android.jar 无字体栅格器
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { isFakeBoldText = true }
+        val rect = Rect()
+        return { text, size, vertical ->
+            paint.textSize = size
+            paint.getTextBounds(text, 0, text.length, rect)
+            val dx = if (vertical) -paint.measureText(text) * 0.5f else 0f
+            val dy = if (vertical) -(paint.ascent() + paint.descent()) * 0.5f else 0f
+            BubbleTypesetter.InkBounds(rect.left + dx, rect.top + dy, rect.right + dx, rect.bottom + dy)
+        }
     }
 
     private fun processRegion(
@@ -436,7 +453,11 @@ object MangaInPlaceEngine {
             scaleX = scaleX,
             scaleY = scaleY,
             sourceGlyphSizePx = estimateSourceGlyphPx(region, scaleX, scaleY),
-            preferVertical = region.orientation == TextOrientation.VERTICAL
+            preferVertical = region.orientation == TextOrientation.VERTICAL,
+            // 修复后底色可能改变对比度，所有可能触发描边的路径都预留实际字号对应的线宽。
+            reserveStroke = bubble.crossPanelGrouped || bubble.kind == BackgroundKind.LIGHT_GRADIENT,
+            typesetLimits = bubble.typesetLimits,
+            measureInk = inkMeasurer()
         )
         val layoutMinPx = typeset.minFontSizePx.takeIf { it > 0f } ?: minFontPx
         if (!typeset.fit || typeset.lines.none { it.text.isNotBlank() }) {
@@ -485,7 +506,13 @@ object MangaInPlaceEngine {
 
         // 4. 仅在确认中文完全放得进气泡内部后，才调用 LocalBackgroundInpainter 生成局部擦除补丁
         val patchResult = LocalBackgroundInpainter.inpaint(image, bubble, glyphMask)
-        if (patchResult == null || !patchResult.coversGlyphs(glyphMask)) {
+        val patchIssue = when {
+            patchResult == null -> "inpaint_returned_null"
+            !patchResult.coversGlyphs(glyphMask) -> "inpaint_incomplete"
+            !patchResult.coversSourceLines(image, bubble, region) -> "inpaint_uncovered_source_ink"
+            else -> null
+        }
+        if (patchResult == null || patchIssue != null) {
             val updated = region.copy(
                 bubbleBoundsInFrame = bubble.bubbleBounds,
                 bubbleMask = bubble.erodedMask,
@@ -501,13 +528,16 @@ object MangaInPlaceEngine {
                     dominantColorRatio = bubble.dominantColorRatio,
                     bgLuminance = bubble.bgLuminance,
                     bgVariance = bubble.bgVariance,
-                    protectionReason = if (patchResult == null) "inpaint_returned_null" else "inpaint_incomplete",
+                    protectionReason = requireNotNull(patchIssue),
                     glyphMaskBounds = glyphMask.bounds,
                     glyphMaskPixelCount = glyphPixelCount,
                     typesetAreaBounds = bubble.erodedMask.bounds,
                     minFontSizePx = layoutMinPx,
                     finalFontSizePx = typeset.fontSizePx,
-                    outcomeDetail = "跳过：局部背景修复未生成安全补丁"
+                    outcomeDetail = if (patchIssue == "inpaint_uncovered_source_ink") "保留原文：至少一行原字未被完整擦除"
+                        else "跳过：局部背景修复未生成安全补丁",
+                    boundaryEvidence = bubble.boundaryEvidence,
+                    cropReason = bubble.cropReason
                 )
             )
             return fallbackItem(
@@ -729,6 +759,7 @@ object MangaInPlaceEngine {
         "complex_bg:high_local_variance" -> "复杂背景：局部纹理方差/拉普拉斯过高"
         "complex_bg:unframed_boundary_leak" -> "边界不可靠：开口区域局部背景既非均匀纯色也非平滑渐变"
         "complex_bg:partial_leak_textured" -> "复杂背景：部分开口且背景含纹理"
+        "complex_bg:dark_open_high_variance" -> "复杂背景：极暗开放区亮度方差过高"
         "complex_bg:open_neutral_gray_panel" -> "复杂背景：开放暗灰面板，裁剪后底色仍不可靠"
         "complex_bg:sfx_boundary_leak",
         "complex_bg:sfx_partial_leak",

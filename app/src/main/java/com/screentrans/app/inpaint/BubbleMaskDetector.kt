@@ -7,6 +7,7 @@ import com.screentrans.app.model.Mask2D
 import com.screentrans.app.model.PixelBox
 import com.screentrans.app.model.RegionRole
 import com.screentrans.app.model.TextRegion
+import com.screentrans.app.ocr.TextOrientation
 import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -30,7 +31,9 @@ data class BubbleAnalysis(
     val boundaryEvidence: String = "",
     val cropReason: String = "",
     // 合并遮罩只用于排版，逐行保留独立的安全区、底色与渐变估计。
-    val panels: List<BubbleAnalysis> = emptyList()
+    val panels: List<BubbleAnalysis> = emptyList(),
+    // 紧框外可擦除漏切的小笔画，但这部分不用于新文字排版。
+    val typesetLimits: PixelBox? = null
 ) {
     val crossPanelGrouped: Boolean get() = panels.isNotEmpty()
 }
@@ -67,6 +70,7 @@ object BubbleMaskDetector {
 
     private const val DARK_BG_LUMINANCE_THRESHOLD = 0.20
     private const val MIN_INK_PIXELS = 24
+    private const val MAX_MISSED_CORE_PIXELS = 24
     private const val MIN_SOURCE_AXIS_COVERAGE = 0.60
 
     private fun isInk(luma: Int, bg: Int, darkBackground: Boolean): Boolean =
@@ -741,6 +745,10 @@ object BubbleMaskDetector {
             return tryDetectCrossPanelSafeRegion(image, region, lineBoxes, effectiveBounds, otherRegionBoxes)
         }
 
+        if (lumaMean < 45.0 && (leakedSides >= 2 || leakRatio > 0.25) && lumaVariance > 200.0) {
+            return reject("complex_bg:dark_open_high_variance")
+        }
+
         // 高频纹理 / 网点 / 杂线检测（仅基于已剔除文字与气泡边框的有效内部背景！）
         if (bgJumpRate > 0.065) {
             tryCrossPanelFallback()?.let { return it }
@@ -825,13 +833,25 @@ object BubbleMaskDetector {
             else -> return reject("complex_bg:non_uniform_background")
         }
 
-        if (hasSevereLeak) {
+        // 一处细开口即可绕过上下轮廓进入整片白边。远端是白色时，单靠墨量永远锁不住该端。
+        val openColumn = leakedSides > 0 && region.orientation == TextOrientation.VERTICAL &&
+            sourceBox.height > sourceBox.width && region.role != RegionRole.SFX_OR_DISPLAY
+        if (openColumn) {
+            // 保留原始背景统计。提前裁掉远端白边会抬高局部纹理占比，误触跨分镜回退。
+            if (srcTop > clampPadY && effectiveInterior.anyInRow(srcTop - clampPadY - 1, roiW)) clampSides = clampSides or TOP
+            if (srcBottom + clampPadY < roiH && effectiveInterior.anyInRow(srcBottom + clampPadY, roiW)) clampSides = clampSides or BOTTOM
+        }
+        if (hasSevereLeak || openColumn) {
             // An open field has no outline separating enclosed artwork from glyphs.
             // Remove entire non-background components extending beyond our text zone.
             var head = 0
             var tail = 0
+            val bg = fastLuma(finalBgColor)
             fun exclude(i: Int) {
-                if (effectiveInterior[i] && !bgVisited[i]) {
+                // 漫水可沿抗锯齿灰阶穿过浅色描边，连通到框外的高对比墨迹也要保留。
+                if (effectiveInterior[i] && (!bgVisited[i] ||
+                        (openColumn && isInk(roiLuma[i], bg, finalIsDark) &&
+                            maxNeighborDiff4(roiPixels, roiW, roiH, i % roiW, i / roiW) >= 12))) {
                     effectiveInterior[i] = false
                     queue[tail++] = i
                 }
@@ -856,6 +876,18 @@ object BubbleMaskDetector {
         val smallSide = minOf(interiorMask.width, interiorMask.height)
         val erodeRadius = if (smallSide >= (if (isSolid) 128 else 80)) 3 else 2
         val erodedBool = erodeDisk(effectiveInterior, roiW, roiH, erodeRadius)
+        // 外扩供底色采样与发现轮廓使用，开放长轴的首尾字不能沿外扩留白滑出原文字区。
+        var typesetLimits: PixelBox? = null
+        if (openColumn && clampSides and (TOP or BOTTOM) != 0) {
+            // 仅纯色底允许补齐紧框外的小浊点和淡笔，渐变边缘可能已是水印。
+            val top = if (clampSides and TOP != 0) srcTop else 0
+            val bottom = if (clampSides and BOTTOM != 0) srcBottom else roiH
+            typesetLimits = roi.copy(top = roi.top + top, bottom = roi.top + bottom)
+            val extra = if (isSolid) 4 else 0
+            erodedBool.fill(false, 0, maxOf(0, top - extra) * roiW)
+            erodedBool.fill(false, minOf(roiH, bottom + extra) * roiW)
+            cropNotes.add("column_end_guard[sideMask=$clampSides]")
+        }
         val filteredEroded = keepComponentsOverlapping(erodedBool, roiW, roiH, srcLeft, srcTop, srcRight, srcBottom)
         val erodedMask = toTightMask(filteredEroded, roiW, roiH, roi.left, roi.top)
         if (erodedMask == null || erodedMask.width < 12 || erodedMask.height < 12 || erodedMask.activePixelCount() < 64) {
@@ -923,7 +955,8 @@ object BubbleMaskDetector {
             bgLuminance = lumaMean.toFloat(),
             bgVariance = lumaVariance.toFloat(),
             boundaryEvidence = "$baseBoundaryEvidence,samples=$bgCount,span=$maxChannelSpan,box=[${erodedMask.bounds.left},${erodedMask.bounds.top}-${erodedMask.bounds.right},${erodedMask.bounds.bottom}]",
-            cropReason = cropNotes.joinToString(";")
+            cropReason = cropNotes.joinToString(";"),
+            typesetLimits = typesetLimits
         )
     }
 
@@ -941,6 +974,25 @@ object BubbleMaskDetector {
         otherRegionBoxes: List<PixelBox>
     ): BubbleAnalysis? {
         if (lineBoxes.size < 2) return null
+        // 相接或重叠的 OCR 框未必跨分镜。逐行互斥再腐蚀会在两列之间切掉真实笔画。
+        // 先以同一紧致 ROI 复核整组。单框检测不会递归，且仍须保留真实分隔线。
+        val group = lineBoxes.reduce(PixelBox::union)
+        val vertical = region.orientation == TextOrientation.VERTICAL
+        val ordered = lineBoxes.sortedBy { if (vertical) it.left else it.top }
+        if (ordered.zipWithNext().all { (a, b) ->
+                (if (vertical) b.left - a.right else b.top - a.bottom) <= 4
+            }) {
+            val whole = detectSingleLineLocal(
+                image, region.copy(sourceBoundsInFrame = group, sourceLineBoxesInFrame = listOf(group)),
+                effectiveBounds, otherRegionBoxes
+            )
+            if (whole?.erodedMask != null && lineBoxes.all { line ->
+                    lineMaskOverlapRatio(whole.erodedMask, line) >= 0.85 &&
+                        coversSourceInk(image, line, whole) { x, y -> whole.erodedMask.isInside(x, y) }
+                }) {
+                return whole.copy(cropReason = "joint_line_roi;" + whole.cropReason)
+            }
+        }
         val subResults = ArrayList<BubbleAnalysis>(lineBoxes.size)
         for ((idx, lb) in lineBoxes.withIndex()) {
             val otherLines = lineBoxes.filterIndexed { i, _ -> i != idx }
@@ -951,7 +1003,8 @@ object BubbleMaskDetector {
             // 使用更紧致的局部 ROI，避免跨过分镜线吞入相邻分镜的背景纹理
             val sub = detectSingleLineLocal(image, subRegion, effectiveBounds, otherRegionBoxes + otherLines)
             if (sub == null || sub.kind == BackgroundKind.COMPLEX_OR_UNSAFE || sub.erodedMask == null ||
-                sub.interiorMask == null || lineMaskOverlapRatio(sub.erodedMask, lb) < 0.35
+                sub.interiorMask == null || lineMaskOverlapRatio(sub.erodedMask, lb) < 0.35 ||
+                !coversSourceInk(image, lb, sub) { x, y -> sub.erodedMask.isInside(x, y) }
             ) {
                 return null
             }
@@ -1002,6 +1055,72 @@ object BubbleMaskDetector {
         val padY = maxOf(10, (lb.height * 0.35f).roundToInt()).coerceAtMost(24)
         val tightBounds = lb.expand(padX, padY).intersect(effectiveBounds) ?: return null
         return detect(image, singleLineRegion, tightBounds, otherBoxes)
+    }
+
+    private fun BooleanArray.anyInRow(row: Int, width: Int): Boolean =
+        (row * width until (row + 1) * width).any { this[it] }
+
+    // 分母来自未裁切的原图，不能用已丢掉笔画的 glyphMask 反证补丁完整。
+    internal fun coversSourceInk(
+        image: ArgbImage,
+        line: PixelBox,
+        panel: BubbleAnalysis,
+        source: PixelBox? = null,
+        covered: (Int, Int) -> Boolean
+    ): Boolean {
+        val box = line.intersect(PixelBox(0, 0, image.width, image.height)) ?: return false
+        val bg = fastLuma(panel.bgColor)
+        // 纯色底也检查灰字。渐变底仅用较强字芯，避免把底色本身的起伏算成笔画。
+        val contrast = if (panel.kind == BackgroundKind.SOLID_BUBBLE) 36 else 64
+        fun isCore(x: Int, y: Int): Boolean {
+            val luma = fastLuma(image.getPixel(x, y))
+            return (if (panel.isDarkBackground) luma - bg else bg - luma) >= contrast
+        }
+        var ink = 0
+        var missed = 0
+        for (y in box.top until box.bottom) for (x in box.left until box.right) {
+            if (!isCore(x, y)) continue
+            ink++
+            if (!covered(x, y)) missed++
+        }
+        // 每行至少覆盖 95% 的字芯，长行也不能留下超过 24 个像素。
+        fun sufficient() = missed <= minOf(MAX_MISSED_CORE_PIXELS, ink / 20)
+        if (sufficient()) return true
+        // 椭圆角上可能有框外画作落在 OCR 矩形内。只有连到整组框外且完全在内区外的墨迹可豁免。
+        // 逐分镜没有这个豁免，防止两栏间被错误切开的笔画冒充边框。
+        val interior = panel.interiorMask ?: return false
+        val roi = source?.expand(4, 4)?.intersect(PixelBox(0, 0, image.width, image.height)) ?: return false
+        val seen = BooleanArray(roi.width * roi.height)
+        val queue = IntArray(seen.size)
+        var head = 0
+        var tail = 0
+        fun visit(x: Int, y: Int) {
+            if (x !in roi.left until roi.right || y !in roi.top until roi.bottom) return
+            val i = (y - roi.top) * roi.width + x - roi.left
+            if (seen[i] || interior.isInside(x, y) ||
+                !isInk(fastLuma(image.getPixel(x, y)), bg, panel.isDarkBackground)) return
+            seen[i] = true
+            queue[tail++] = i
+            if (x in box.left until box.right && y in box.top until box.bottom && isCore(x, y) && !covered(x, y)) {
+                ink--
+                missed--
+            }
+        }
+        for (x in roi.left until roi.right) {
+            visit(x, roi.top)
+            visit(x, roi.bottom - 1)
+        }
+        for (y in roi.top until roi.bottom) {
+            visit(roi.left, y)
+            visit(roi.right - 1, y)
+        }
+        while (head < tail) {
+            val i = queue[head++]
+            val x = roi.left + i % roi.width
+            val y = roi.top + i / roi.width
+            for (ny in y - 1..y + 1) for (nx in x - 1..x + 1) visit(nx, ny)
+        }
+        return ink > 0 && sufficient()
     }
 
     private fun lineMaskOverlapRatio(mask: Mask2D, lineBox: PixelBox): Double {

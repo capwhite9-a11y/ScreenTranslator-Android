@@ -62,6 +62,8 @@ import com.screentrans.app.ocr.OcrFrameStats
 import com.screentrans.app.ocr.b3.B3AutoOcrRouter
 import com.screentrans.app.ocr.b3.B3PageRouteSummary
 import com.screentrans.app.ocr.b3.B3RouterConfig
+import com.screentrans.app.ocr.b3.DetectedRegionLanguage
+import com.screentrans.app.ocr.b3.OcrModelFamily
 import com.screentrans.app.ocr.b3.ProductionB3ModelDriver
 import com.screentrans.app.ocr.b3.RegionLanguageAssessment
 import com.screentrans.app.ocr.b3.RegionTranslationDecision
@@ -84,6 +86,7 @@ import com.screentrans.app.overlay.FullTextReaderCallback
 import com.screentrans.app.overlay.FullTextReaderSnapshot
 import com.screentrans.app.overlay.RegionSelectionOverlayView
 import com.screentrans.app.overlay.RegionSelectionPolicy
+import com.screentrans.app.overlay.ScanProgressPillView
 import com.screentrans.app.overlay.TranslationOverlayView
 import com.screentrans.app.overlay.feedbackLabel
 import com.screentrans.app.translator.ContentFilterResult
@@ -201,6 +204,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     private var lastOcrFrameStats: OcrFrameStats? = null
     @Volatile
     private var lastB3Summary: B3PageRouteSummary? = null
+    private var lastTranslatedLanguageFamily: OcrModelFamily? = null
     private var lastEmptyWasAllTargetSkipped = false
     private lateinit var displayContext: Context
     private lateinit var capture: ScreenCaptureManager
@@ -209,6 +213,19 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     private var regionSelector: RegionSelectionOverlayView? = null
     private var pendingSnipeCropInScreen: PixelBox? = null
     private lateinit var ball: FloatingBallView
+    private lateinit var progressPill: ScanProgressPillView
+    private var pillGraceJob: Job? = null
+    private val progressController = ScanProgressStageController(
+        schedule = { millis, show ->
+            val job = scope.launch {
+                delay(millis)
+                show()
+            }
+            val cancel: () -> Unit = { job.cancel() }
+            cancel
+        },
+        render = ::renderScanProgress
+    )
     private val scanBallVisibility = ScanBallVisibilityCoordinator()
     private var lastProbeBallBox: PixelBox? = null
     private data class ProbeGeometry(
@@ -223,7 +240,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     private var cachedProbeGeometry: ProbeGeometry? = null
     private val pendingFastProbe = AtomicReference<PendingFastProbe?>(null)
     private val fastProbePosted = AtomicBoolean(false)
-    private val ballGeometryListener = ViewTreeObserver.OnPreDrawListener {
+    private val overlayGeometryListener = ViewTreeObserver.OnPreDrawListener {
         refreshProbeExclusions()
         true
     }
@@ -332,7 +349,10 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
             onCloseRequest = ::stopSession
         )
         ball.attachToWindow(windows)
-        ball.viewTreeObserver.addOnPreDrawListener(ballGeometryListener)
+        ball.viewTreeObserver.addOnPreDrawListener(overlayGeometryListener)
+        progressPill = ScanProgressPillView(context)
+        progressPill.attachToWindow(windows)
+        progressPill.viewTreeObserver.addOnPreDrawListener(overlayGeometryListener)
         overlay.onOccupiedScreenBoxesChanged = ::refreshProbeExclusions
         lastDisplayRotation = displayRotationDegrees()
         refreshProbeGeometry()
@@ -452,12 +472,18 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         if (previous.sourceChoice != next.sourceChoice ||
             previous.sourceLang != next.sourceLang ||
             previous.targetLang != next.targetLang ||
-            previous.ocrScript != next.ocrScript
+            previous.ocrScript != next.ocrScript ||
+            previous.providerId != next.providerId
         ) {
             TranslatorRegistry.clearTranslationHistory()
+            lastTranslatedLanguageFamily = null
+        } else if (refreshUnchangedConfig && TranslatorRegistry.translationHistorySize() == 0) {
+            // API 设置页可以独立清空历史，返回时会话字段可能完全相同。
+            lastTranslatedLanguageFamily = null
         }
         // The API settings live on a separate screen and can change without changing the session fields.
         if (translationSettingsChanged || (refreshUnchangedConfig && previous == next)) {
+            progressController.onFinished()
             returnGuard.disarm("config_changed")
             coordinator.onConfigChanged(clearOverlay = translationSettingsChanged)
             scheduler.cancelFrame()
@@ -626,6 +652,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     private fun invalidateGeometry(reason: String, rotation: Int) {
+        progressController.onFinished()
         returnGuard.disarm(reason)
         detachRegionSelector()
         lastDisplayRotation = rotation
@@ -722,6 +749,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     private fun openFullTextReaderActivity(snapshot: FullTextReaderSnapshot) {
+        progressController.onFinished()
         returnGuard.disarm("reader_open")
         if (!coordinator.isTaskValid(snapshot.contentVersion, snapshot.geometryVersion)) {
             overlay.clearBlocks()
@@ -770,6 +798,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
 
     private fun beginRegionSelection() {
         if (!_isRunning.value || FullTextReaderBridge.isReaderOpen) return
+        progressController.onFinished()
         returnGuard.disarm("region_selection")
         detachRegionSelector()
         val selector = RegionSelectionOverlayView(
@@ -796,6 +825,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     private fun dismissOverlay() {
+        progressController.onFinished()
         returnGuard.disarm("user_dismissed")
         // Invalidate the generation before cancellation can run the capture cleanup.
         FullTextReaderBridge.markStale("user_dismissed", shouldCloseActivity = true)
@@ -872,6 +902,23 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         }
     }
 
+    private fun renderScanProgress(stage: ScanProgressStage) {
+        pillGraceJob?.cancel()
+        pillGraceJob = null
+        if (stage == ScanProgressStage.HIDDEN) {
+            progressPill.hide()
+            // 合成帧可能晚于窗口显隐，宽限结束时即使没有重绘也要更新探测缓存。
+            pillGraceJob = scope.launch {
+                delay(350L)
+                pillGraceJob = null
+                refreshProbeExclusions()
+            }
+        } else {
+            progressPill.showStage(stage.label)
+        }
+        refreshProbeExclusions()
+    }
+
     private fun occupiedOverlayBoxes(): List<PixelBox> = buildList {
         // 恢复可见到窗口完成布局之间，View 的两个边界查询都可能暂时为空。
         val current = ball.getScreenBounds()
@@ -880,6 +927,14 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
             current, if (known.isEmpty) lastProbeBallBox ?: known else known, System.nanoTime()
         )
         lastProbeBallBox?.let(::add)
+        if (::progressPill.isInitialized) {
+            val pill = progressPill.getScreenBounds()
+            if (!pill.isEmpty) {
+                add(pill)
+            } else if (pillGraceJob != null) {
+                progressPill.getLastKnownScreenBounds().takeUnless { it.isEmpty }?.let(::add)
+            }
+        }
         addAll(overlay.getOccupiedScreenBoxes())
     }
 
@@ -983,7 +1038,11 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     override suspend fun captureCleanFrame(): CapturedFrame? {
-        if (FullTextReaderBridge.isReaderOpen) return null
+        if (FullTextReaderBridge.isReaderOpen) {
+            progressController.onFinished()
+            return null
+        }
+        progressController.onCleanCaptureStarted()
         val startVer = coordinator.currentContentVersion()
         restoreOverlayAfterCapture = overlay.isShowingOverlay()
         scanBallVisibility.onCleanCaptureChanged(true, System.nanoTime())
@@ -1006,6 +1065,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         } finally {
             try {
                 scanBallVisibility.onCleanCaptureChanged(false, System.nanoTime())
+                progressController.onCleanCaptureCompleted()
                 ball.setVisibleForCapture(true)
                 if (restoreOverlayAfterCapture && coordinator.currentContentVersion() == startVer &&
                     !coordinator.isCurrentPageDismissed() && !FullTextReaderBridge.isReaderOpen
@@ -1061,6 +1121,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         taskId: Long,
         generation: Long
     ): OverlayRenderPayload<InPlaceRenderFrame>? {
+        progressController.onStage(ScanProgressStage.RECOGNIZING)
         val startGeometryVersion = coordinator.currentGeometryVersion()
         // The scheduler serializes frames on Main. Consume before the first suspension.
         val snipeScreenBox = pendingSnipeCropInScreen.also { pendingSnipeCropInScreen = null }
@@ -1180,6 +1241,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
             isOnlineTarget = isOnlineTarget
         )
         val translationItems = b3Plan.translatableItems
+        val currentFamily = routeResult.summary.translationHistoryFamily()
         val outcome = if (translationItems.isEmpty()) {
             lastEmptyWasAllTargetSkipped = b3Plan.skippedTargetCount > 0
             if (!config.debugOverlayEnabled) return null
@@ -1207,6 +1269,12 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
             }
             if (!isStillValid()) return null
             currentCoroutineContext().ensureActive()
+            progressController.onStage(ScanProgressStage.TRANSLATING)
+            // 在首个批次读取历史快照之前清理。失败、取消或空译文不登记为成功页。
+            if (shouldResetHistoryOnLanguageFamilyChange(lastTranslatedLanguageFamily, currentFamily)) {
+                TranslatorRegistry.clearTranslationHistory()
+                lastTranslatedLanguageFamily = null
+            }
             try {
                 val batchOutcomes = ArrayList<RegionTranslationOutcome>(b3Plan.batches.size)
                 for (batch in b3Plan.batches) {
@@ -1245,6 +1313,10 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         }
         if (!isStillValid()) return null
         currentCoroutineContext().ensureActive()
+        if (currentFamily != null && outcome?.translationsById?.values?.any { it.isNotBlank() } == true) {
+            lastTranslatedLanguageFamily = currentFamily
+        }
+        progressController.onStage(ScanProgressStage.TYPESETTING)
         val effectiveEngineLabel = outcome?.let { res ->
             val tags = buildList {
                 if (res.historyPagesUsed > 0) add("历史${res.historyPagesUsed}页")
@@ -1351,6 +1423,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     override fun showOverlay(payload: OverlayRenderPayload<InPlaceRenderFrame>) {
+        progressController.onFinished()
         val renderFrame = payload.items.firstOrNull() ?: return
         val synced = renderFrame.copy(
             displayMode = session.displayMode,
@@ -1363,6 +1436,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     override fun hideOverlay() {
+        progressController.onFinished()
         returnGuard.disarm("overlay_hidden")
         val wasVisible = overlay.isShowingOverlay()
         restoreOverlayAfterCapture = false
@@ -1378,6 +1452,8 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     override fun setBusy(busy: Boolean) {
+        // 连续手动点击可以直接从上一次忙态进入下一次忙态。
+        if (!busy || scanBallVisibility.scanBusy) progressController.onFinished()
         scanBallVisibility.onBusyChanged(busy, System.nanoTime())
         ball.setBusy(busy)
         ball.setHiddenForScan(scanBallVisibility.shouldHideBallForScan)
@@ -1385,6 +1461,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     override fun notifyError(message: String, automatic: Boolean) {
+        progressController.onFinished()
         toast(when (message) {
             AutoTranslateCoordinator.CAPTURE_FAILED, TRANSLATION_FAILED, getString(R.string.engine_not_ready) -> message
             else -> if (TranslationFeedback.isSafe(message)) message else PIPELINE_FAILED
@@ -1392,6 +1469,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     override fun notifyEmpty(automatic: Boolean) {
+        progressController.onFinished()
         if (!automatic) {
             toast(
                 if (lastEmptyWasAllTargetSkipped) "本页已与目标语言一致（保留原文）"
@@ -1417,6 +1495,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     private fun stopSession() {
+        progressController.onFinished()
         detachRegionSelector()
         FullTextReaderBridge.closeExternally()
         scheduler.cancelFrame()
@@ -1426,6 +1505,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     override fun onDestroy() {
+        progressController.onFinished()
         detachRegionSelector()
         FullTextReaderBridge.closeExternally()
         if (::capture.isInitialized) capture.setFastFrameListener(listener = null)
@@ -1441,11 +1521,16 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         }
         lastOcrFrameStats = null
         lastB3Summary = null
+        lastTranslatedLanguageFamily = null
         runCatching { TranslatorRegistry.clearTranslationHistory() }
         runCatching { TranslatorRegistry.closeOfflineTranslators() }
         if (::ball.isInitialized) runCatching {
-            ball.viewTreeObserver.removeOnPreDrawListener(ballGeometryListener)
+            ball.viewTreeObserver.removeOnPreDrawListener(overlayGeometryListener)
             ball.detachFromWindow(windows)
+        }
+        if (::progressPill.isInitialized) runCatching {
+            progressPill.viewTreeObserver.removeOnPreDrawListener(overlayGeometryListener)
+            progressPill.detachFromWindow(windows)
         }
         if (::overlay.isInitialized) runCatching {
             overlay.onOccupiedScreenBoxesChanged = null
@@ -1459,6 +1544,17 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         super.onDestroy()
     }
 }
+
+// MLKIT_BASE 仅代表通用后端，不能据此推断页面发生跨语种切换。
+internal fun B3PageRouteSummary.translationHistoryFamily(): OcrModelFamily? =
+    primaryFamily?.takeUnless { it == OcrModelFamily.MLKIT_BASE || dominantLanguage == DetectedRegionLanguage.UNKNOWN }
+
+internal fun shouldResetHistoryOnLanguageFamilyChange(
+    previousFamily: OcrModelFamily?,
+    currentFamily: OcrModelFamily?
+): Boolean =
+    (previousFamily == OcrModelFamily.JP_ZH_EN && currentFamily == OcrModelFamily.KO_EN) ||
+        (previousFamily == OcrModelFamily.KO_EN && currentFamily == OcrModelFamily.JP_ZH_EN)
 
 internal data class B3TranslationBatch(
     val sourceLang: LangCode,

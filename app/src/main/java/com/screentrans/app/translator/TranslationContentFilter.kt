@@ -33,6 +33,7 @@ enum class ContentFilterCategory(val code: String, val displayName: String) {
     STANDALONE_DOORPLATE_OR_SIGN_NUMBER("standalone_doorplate_or_sign_number", "独立背景门牌/编号"),
     READER_PAGE_NUMBER("reader_page_number", "阅读器页码/进度"),
     WATERMARK_OR_CHROME_NOISE("watermark_or_chrome_noise", "水印或界面噪声"),
+    SITE_WATERMARK_OR_PROMO("site_watermark_or_promo", "漫站水印或推广"),
     EDGE_CLIPPED_INCOMPLETE("edge_clipped_incomplete", "视口边缘未显示完整");
 
     val isFiltered: Boolean get() = this != KEEP
@@ -41,7 +42,7 @@ enum class ContentFilterCategory(val code: String, val displayName: String) {
         ADDRESS_BAR_OR_BROWSER_CHROME, SYSTEM_BAR_OR_NAV_CONTROL,
         UI_URL_OR_DOMAIN, UNCERTAIN_UI_ADDRESS -> true
         KEEP, APP_OWN_UI, STANDALONE_DOORPLATE_OR_SIGN_NUMBER, READER_PAGE_NUMBER,
-        WATERMARK_OR_CHROME_NOISE, EDGE_CLIPPED_INCOMPLETE -> false
+        WATERMARK_OR_CHROME_NOISE, SITE_WATERMARK_OR_PROMO, EDGE_CLIPPED_INCOMPLETE -> false
     }
 }
 
@@ -135,6 +136,8 @@ object TranslationContentFilter {
     private const val TOP_BROWSER_CHROME_RATIO = 0.145f
     private const val BOTTOM_CHROME_RATIO = 0.125f
     private const val SIDE_MARGIN_RATIO = 0.12f
+    private const val WATERMARK_EDGE_RATIO = 0.15f
+    private const val WATERMARK_MAX_HEIGHT_RATIO = 0.015f
     private const val CHROME_MAX_LINE_HEIGHT_RATIO = 0.075f
     private const val OVERLAY_OVERLAP_RATIO = 0.35f
     private const val OUTSIDE_SAFE_BOUNDS_RATIO = 0.55f
@@ -257,6 +260,10 @@ object TranslationContentFilter {
     )
     // 只匹配整条站标或已确认的 OCR 误识，不匹配对白中提及的站名。
     private val COMIC_WATERMARK = Regex("""(?i)(?:jm\s*comic|18comic|copymanga|manhuagui|irnc\s*参\s*mic)""")
+    // 只匹配整框已知残片，不用英文词典反推噪声，保留语气词、游戏数值标签 HP/MP/LV 等。
+    private val LATIN_FRAGMENTS = setOf("nc", "mc", "ic", "jm", "co", "cm", "cc", "jp", "cn")
+    private val SITE_FRAGMENTS = setOf("nc", "mc", "ic", "jm", "co", "omic", "comic")
+    private val ENGLISH_WORD = Regex("""\b[A-Za-z]{2,}\b""")
     // j/i、m/rn、i/l/1 混淆时仍要求保留站标两端的特征，不能泛化为任意拉丁字母夹汉字。
     private val COMIC_WATERMARK_FRAGMENT = Regex("""(?i)(?:[ji](?:m|rn)c|18c)\s*[\u3400-\u9fff]\s*m[il1]c""")
     private val CHROME_ICON_ONLY_REGEX = Regex(
@@ -641,6 +648,24 @@ object TranslationContentFilter {
         if (COMIC_WATERMARK.matches(text)) {
             return ContentFilterDecision(ContentFilterCategory.WATERMARK_OR_CHROME_NOISE, "独立漫站水印")
         }
+        if (text.length in 1..5 && text.all { it in 'A'..'Z' || it in 'a'..'z' }) {
+            val token = text.lowercase()
+            val atSide = box.centerX <= readingBounds.left + readingBounds.width * WATERMARK_EDGE_RATIO ||
+                box.centerX >= readingBounds.right - readingBounds.width * WATERMARK_EDGE_RATIO
+            if (atSide && token in SITE_FRAGMENTS && !box.isEmpty &&
+                box.height <= frameH * WATERMARK_MAX_HEIGHT_RATIO && box.width >= box.height * 1.4f &&
+                (token.length == 2 || !hasBubbleContext(region, image))
+            ) {
+                return ContentFilterDecision(ContentFilterCategory.SITE_WATERMARK_OR_PROMO, "侧边低矮漫站水印残片")
+            }
+            if (token in LATIN_FRAGMENTS) return latinNoise()
+            if (token.length == 1) {
+                val inSpeech = (token == "i" || token == "a") && hasBubbleContext(region, image)
+                if (!inSpeech && (atSide || inAnyEdgeBand || !hasNearbyEnglish(region, allRegions))) {
+                    return latinNoise()
+                }
+            }
+        }
         if (COMIC_WATERMARK_FRAGMENT.matches(text) && !box.isEmpty &&
             box.width >= box.height && box.width <= frameW * 0.36f && box.height <= frameH * 0.055f &&
             (inAnyEdgeBand || box.left <= readingBounds.left + frameW * SIDE_MARGIN_RATIO ||
@@ -706,7 +731,7 @@ object TranslationContentFilter {
      * 无几何元数据时的保守文本级兜底判定（供 `ConfigurableApiTranslator` / `TranslatorRegistry` 纵深防御）。
      *
      * 注意：无几何上下文时绝不全局拦截纯数字（如 `"42"`）或短外文（如 `"No!"`、`"はい"`），
-     * 仅拦截明确 URL/域名、保守拦截不确定地址（在线目标）、明确页码、复合状态栏行及自有 UI 文案。
+     * 拉丁残片仅拦截已知双字母组合，单字母与 comic 等依赖位置和上下文的判定只在区域阶段执行。
      */
     fun classifyTextOnly(
         text: String,
@@ -726,6 +751,7 @@ object TranslationContentFilter {
         if (COMIC_WATERMARK.matches(normalized)) {
             return ContentFilterDecision(ContentFilterCategory.WATERMARK_OR_CHROME_NOISE, "独立漫站水印")
         }
+        if (normalized.length == 2 && normalized.lowercase() in LATIN_FRAGMENTS) return latinNoise()
         val urlDecision = classifyUrlOrAddress(
             text = normalized,
             inChromeBand = false,
@@ -1313,6 +1339,22 @@ object TranslationContentFilter {
             uniformDirs >= 3 && borderDirs >= 2
         } else {
             uniformDirs >= 3 && borderDirs >= 3
+        }
+    }
+
+    private fun latinNoise() =
+        ContentFilterDecision(ContentFilterCategory.WATERMARK_OR_CHROME_NOISE, "孤立拉丁字母或已知水印残片")
+
+    private fun hasNearbyEnglish(region: TextRegion, allRegions: List<TextRegion>): Boolean {
+        val box = region.sourceBoundsInFrame
+        val nearby = box.expand(box.height, box.height)
+        return allRegions.any { other ->
+            if (other.regionId == region.regionId || nearby.intersect(other.sourceBoundsInFrame) == null) {
+                return@any false
+            }
+            val text = normalizeForMatch(other.mergedSourceText.ifBlank { other.rawOcrText })
+            !COMIC_WATERMARK.matches(text) && text.lowercase() !in SITE_FRAGMENTS &&
+                ENGLISH_WORD.findAll(text).any { it.value.lowercase() !in LATIN_FRAGMENTS }
         }
     }
 
