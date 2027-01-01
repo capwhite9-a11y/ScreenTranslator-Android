@@ -9,6 +9,9 @@ import android.graphics.PixelFormat
 import android.graphics.Point
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -31,11 +34,30 @@ internal fun TranslationTriggerMode.feedbackLabel(idleDelayMs: Long): String {
 class FloatingBallView(
     context: Context,
     private val onSingleTap: () -> Unit,
+    private val onDoubleTap: () -> Unit = {},
     private val onToggleAuto: () -> Unit,
     private val onCloseRequest: () -> Unit
 ) : FrameLayout(context) {
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density).roundToInt()
+
+    private val tapController = FloatingBallTapController(
+        scheduler = object : TapDelayScheduler {
+            private val handler = Handler(Looper.getMainLooper())
+
+            override fun nowMs() = SystemClock.uptimeMillis()
+
+            override fun schedule(delayMs: Long, action: () -> Unit): TapDelayScheduler.Cancellable {
+                val callback = Runnable { action() }
+                handler.postDelayed(callback, delayMs)
+                return TapDelayScheduler.Cancellable { handler.removeCallbacks(callback) }
+            }
+        },
+        onSingleTap = onSingleTap,
+        onDoubleTap = onDoubleTap
+    )
+    private val visibilityState = FloatingBallVisibilityState(::cancelInteraction)
+    private var lastKnownBounds = PixelBox(0, 0, 0, 0)
 
     private val ball = TextView(context).apply {
         gravity = Gravity.CENTER
@@ -43,8 +65,9 @@ class FloatingBallView(
         textSize = 21f
         paint.isFakeBoldText = true
         elevation = dp(4).toFloat()
-        setOnClickListener { onSingleTap() }
+        setOnClickListener { tapController.onTapUp() }
         setOnLongClickListener {
+            tapController.onLongPress()
             onToggleAuto()
             true
         }
@@ -93,7 +116,10 @@ class FloatingBallView(
             setTextColor(Color.WHITE)
             elevation = dp(5).toFloat()
             background = circle(0xFF334155.toInt(), 0xFF1E293B.toInt())
-            setOnClickListener { onCloseRequest() }
+            setOnClickListener {
+                tapController.cancel()
+                onCloseRequest()
+            }
         }
         addView(close, LayoutParams(dp(28), dp(28), Gravity.TOP).apply {
             topMargin = dp(3)
@@ -111,8 +137,12 @@ class FloatingBallView(
     fun setBusy(busy: Boolean) {
         if (this.busy == busy) return
         this.busy = busy
-        if (busy) {
-            pulse.start()
+        syncPulse()
+    }
+
+    private fun syncPulse() {
+        if (busy && visibilityState.isEffectivelyVisible) {
+            if (!pulse.isStarted) pulse.start()
         } else {
             pulse.cancel()
             ball.alpha = 1f
@@ -132,14 +162,31 @@ class FloatingBallView(
             circle(0xFF3B82F6.toInt(), 0xFF4338CA.toInt())
         }
         ball.contentDescription = if (smart) {
-            "${mode.feedbackLabel(idleDelayMs)}，点按立即翻译，长按切回手动模式，拖动调整位置"
+            "${mode.feedbackLabel(idleDelayMs)}，点按立即翻译，双击显隐选项栏，长按切回手动模式，拖动调整位置"
         } else {
-            "手动翻译模式，点按立即翻译，长按切换智能停留翻译，拖动调整位置"
+            "手动翻译模式，点按立即翻译，双击显隐选项栏，长按切换智能停留翻译，拖动调整位置"
         }
     }
 
     fun setVisibleForCapture(visible: Boolean) {
-        visibility = if (visible) VISIBLE else GONE
+        visibilityState.visibleForCapture = visible
+        applyVisibility()
+    }
+
+    fun setHiddenForScan(hidden: Boolean) {
+        visibilityState.hiddenForScan = hidden
+        applyVisibility()
+    }
+
+    fun isHiddenForScan(): Boolean = visibilityState.hiddenForScan
+
+    private fun applyVisibility() {
+        val target = if (visibilityState.isEffectivelyVisible) VISIBLE else GONE
+        if (visibility == target) return
+        if (target == GONE) getScreenBounds()
+        visibility = target
+        if (target == VISIBLE) getScreenBounds()
+        syncPulse()
     }
 
     fun getScreenBounds(): PixelBox {
@@ -148,8 +195,12 @@ class FloatingBallView(
         }
         getLocationOnScreen(screenLocation)
         val (left, top) = screenLocation
-        return PixelBox(left, top, left + width, top + height)
+        lastKnownBounds = PixelBox(left, top, left + width, top + height)
+        return lastKnownBounds
     }
+
+    fun getLastKnownScreenBounds(): PixelBox =
+        if (visibilityState.isEffectivelyVisible) getScreenBounds() else lastKnownBounds
 
     fun attachToWindow(wm: WindowManager) {
         if (manager != null) return
@@ -161,11 +212,24 @@ class FloatingBallView(
     }
 
     fun detachFromWindow(wm: WindowManager) {
+        cancelInteraction()
+        setBusy(false)
         if (manager == null) return
         manager = null
-        setBusy(false)
-        interacting = false
         wm.removeViewImmediate(this)
+    }
+
+    override fun onDetachedFromWindow() {
+        cancelInteraction()
+        setBusy(false)
+        super.onDetachedFromWindow()
+    }
+
+    private fun cancelInteraction() {
+        tapController.cancel()
+        cancelPendingInputEvents()
+        interacting = false
+        dragging = false
     }
 
     @Suppress("DEPRECATION")
@@ -211,7 +275,10 @@ class FloatingBallView(
         } else if (event.actionMasked == MotionEvent.ACTION_MOVE) {
             val dx = event.rawX - downX
             val dy = event.rawY - downY
-            if (dx * dx + dy * dy > slop * slop) dragging = true
+            if (!dragging && dx * dx + dy * dy > slop * slop) {
+                dragging = true
+                tapController.onDragStarted()
+            }
         }
         return dragging
     }
@@ -225,6 +292,7 @@ class FloatingBallView(
                     startY + (event.rawY - downY).roundToInt())
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (event.actionMasked == MotionEvent.ACTION_CANCEL) tapController.onCancel()
                 interacting = false
                 if (dragging) {
                     dockRight = params.x >= limits.x / 2

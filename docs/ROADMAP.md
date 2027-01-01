@@ -66,14 +66,27 @@
   - **视口边缘截断过滤与 1–3px 贴边加固**（`TranslationContentFilter.kt` + 13 项 `EdgeClippedFilterTest`）：新增 `EDGE_CLIPPED_INCOMPLETE` 跳过未完整显示的边缘对白，并修复 1–3px 缝隙下文字横笔被误认成闭合边框导致漏拦的问题。
 - **验证边界**：第一轮 MuMu 12 离线复现使用 v0.3.3+R8 修复包验证了 B2 漫画 OCR 实跑并抓出上述 4 项根因；v0.3.4 新增的 4 项修复目前通过 **695/695 单元测试 + MuMu 坐标回放 + 合成像素回归**验证，**尚待使用 v0.3.4 签名 Release 包在 MuMu 12 与实体 ARM64 手机上完成第二轮实拍对比**。
 
+### 阶段验收记录（2027-01-01 · v0.3.5 无遮挡交互与三轮 MuMu 实拍全过）
+
+- **最新基线**：版本号升级至 **`0.3.5`（`versionCode = 9`）**；FullDebug 全量单测 **63 个套件、750/750 项通过**（0 失败 / 0 错误 / 0 跳过），原始 `.ort` 模型权重保持不变。
+- **沉浸式无遮挡交互落地与实拍验收**：
+  - **顶部选项栏默认隐藏、双击悬浮球切换显隐**（`FloatingBallTapController` + `OverlayToolbarVisibilityController` + `TranslationOverlayView` / `FloatingBallView`）：`240 ms` 双击消歧不误触发 OCR，同帧切换模式保留展开状态，原图暂隐下收起自动恢复译文，无译文双击弹安全提示（新增 `FloatingBallTapControllerTest` 15 项 + `OverlayToolbarVisibilityTest` 13 项）。
+  - **OCR 扫描期间隐藏悬浮球、嵌字结束后恢复**（`ScanBallVisibilityCoordinator` + `TranslatorForegroundService`）：覆盖抓屏→OCR→翻译→嵌字提交全周期，异常/取消/空结果/停服兜底恢复；快速翻页排除区在隐藏及 `350 ms` 过渡窗保留历史球位，OCR 内容过滤绝不排除隐藏球位（新增 `ScanBallVisibilityTest` 16 项）。
+- **MuMu 12 第三轮正式签名 Release 包定点验收（4/4 PASS）**：
+  - **P0 冷启动首点不取消**（`CaptureFrameGate` + `ScreenCaptureManager` + `CaptureFrameGateTest` 4 项 + `P0AutoTranslateRegressionTest` 24 项）：冷启动单次点击 `task=1` 一次完成 `CLEAN_CAPTURE_START → B3_OCR_ROUTE(backend=comic) → OVERLAY_SHOW`，`fast_page_change = 0`、`TASK_CANCELLED = 0`。
+  - **P1 暗灰半透明 RPG 属性框零误嵌**（`BubbleMaskDetector` / `MangaInPlaceEngine` + `MangaInPlaceEngineTest` 28 项）：属性框变化由第二轮 `9,768 px` 降至 **`0 px`**（命中 `complex_bg:open_neutral_gray_panel`）。
+  - **P1 开放气泡 `f6_r2` 上缘越界清零**：越界区变化由 `1,926 px` 降至 **`0 px`**，遮罩/排版上缘由 `473 / 506` 收回至 `550 / 561` 且两列正常嵌字。
+  - **P1 场景 B 底边 2px 截断 `f6_r10` 前置拦截**（`TranslationContentFilter` + `EdgeClippedFilterTest` 15 项）：在送译前直接命中 `EDGE_CLIPPED_INCOMPLETE`（「视口边缘未显示完整，暂不翻译」），0 引擎输入输出。
+- **验证边界**：本轮全部 6 项改动（2 项交互 + 4 项定点修复）均已通过 **750/750 JVM 全量单测**与 **MuMu 12 正式签名 Release 包离线实拍验收**；实体 ARM64 手机原生性能、温升、同签名覆盖升级及真实在线 API 连续翻页测试仍待后续在真机上完成。
+
 ### 下一阶段待办与持续精调项
 
 - [x] **图库顶栏遮挡导致语种误判**：已在 `B3AutoOcrRouter` / `B3LanguageClassifier` 落地顶栏排除与路由降权（9 项单测 + MuMu 韩漫顶栏显露实测命中 `KO_EN`），后续仍需在更多实体机型/图库 App 下补充复核。
 - [x] **全文返回后的悬浮层恢复**：已完成 `FullTextReturnGuard`（13 项单测 + MuMu 实测保留全部 3 处译文且翻页 `0.80 ms` 极速清屏）。
 - [x] **自动术语草稿箱 & 分块上下文重置全链路与 UI**：已完成模型、持久化、设置页与全文页双入口审核及 MuMu 实拍验收（12 项 `P2EnhancementWiringTest` + 11 项 `SlidingTranslationHistoryChunkedTest`）。
-- [ ] **v0.3.4 签名包实拍复测（MuMu + 真机）**：使用 v0.3.4 `app-full-release.apk` 复测高密度日漫问题页与底边截断页，实拍核验 5 处分裂气泡合并、开放气泡防外溢、`mc/X` 原画保留与 1px 底边拦截效果。
+- [x] **v0.3.4–v0.3.5 签名包 MuMu 实拍复测（高密度问题页 + 底边截断 + 无遮挡交互）**：已完成三轮 MuMu 12 实拍验收，5 处分裂白气泡、开放气泡防外溢、`mc/X` 原画保留、暗灰属性框防误嵌、2px 底边前置过滤、P0 冷启动首点不取消及悬浮球/选项栏两项新交互全部通过。
 - [ ] **真实在线 LLM 连续翻页端到端实测**：在真机/模拟器配置在线 API Key 后连续翻 5–6 页，验证真实模型产出的 `new_terms` 过滤质量与分块重置下的实际 `cached_tokens` 命中表现。
 - [ ] **实体 ARM64 手机验证**：在实体手机上实测原生推理性能、内存峰值、温升及持续翻页表现（MuMu 为 `x86_64` 转译，不代表实体手机验收完成）。
-- [ ] **原包名同签名覆盖升级（用户真机）**：在用户实体手机上使用与既有安装版一致的签名覆盖升级 `com.screentrans.app` 至 `0.3.4`（`versionCode = 8`），核验既有设置、已下载模型与权限保留。
+- [ ] **原包名同签名覆盖升级（用户真机）**：在用户实体手机上使用与既有安装版一致的签名覆盖升级 `com.screentrans.app` 至 `0.3.5`（`versionCode = 9`），核验既有设置、已下载模型与权限保留。
 - [ ] **扩展样本与跨画风验证**：覆盖更多画风、复杂网点底、密排拟声词、长条漫、多屏幕密度场景，以及数据扩充后的日漫小字/促音微调门禁评估。
 - [ ] **端侧检测/后处理与包体演进**：结合更多实拍样本调优 `DbNetBoxDecoder` 阈值（`dbNetThreshold` / `scoreThreshold`）与韩语 MAD 空格恢复；视真机反馈评估双输出头 `comic-text-detector` 以及可选移除 ML Kit CJK OCR 以进一步压低 APK 体积至 ~20 MiB。

@@ -54,7 +54,6 @@ import com.screentrans.app.model.TranslatorSessionConfig
 import com.screentrans.app.ocr.B2DiagnosticsFormatter
 import com.screentrans.app.ocr.B2FallbackReason
 import com.screentrans.app.ocr.B2OcrPreferences
-import com.screentrans.app.ocr.FrameChangeDetector
 import com.screentrans.app.ocr.FrameDiffEngine
 import com.screentrans.app.ocr.GrayscaleSample
 import com.screentrans.app.ocr.MlKitBackendAdapter
@@ -156,7 +155,6 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val detector = FrameChangeDetector()
     private val diagnostics = PipelineDiagnostics()
     private val frameDiff = FrameDiffEngine()
     private val returnGuard = FullTextReturnGuard()
@@ -211,6 +209,8 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     private var regionSelector: RegionSelectionOverlayView? = null
     private var pendingSnipeCropInScreen: PixelBox? = null
     private lateinit var ball: FloatingBallView
+    private val scanBallVisibility = ScanBallVisibilityCoordinator()
+    private var lastProbeBallBox: PixelBox? = null
     private data class ProbeGeometry(
         val screenBounds: PixelBox,
         val safeScreenBounds: PixelBox,
@@ -229,11 +229,11 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
     private var lastDisplayRotation = -1
     private var acceptFastSamplesAfterNanos = 0L
-    private var cleanCaptureInProgress = false
     private var fastSamplingActive = false
     private var session = TranslatorSessionConfig()
     private var lastRenderFrame: InPlaceRenderFrame? = null
     private var lastCapturedMeta: FrameCaptureMetadata? = null
+    private var lastCleanCapturedMeta: FrameCaptureMetadata? = null
     private val scheduler = TranslationFrameScheduler(
         scope, coordinator,
         readerOpen = { FullTextReaderBridge.isReaderOpen || regionSelector != null },
@@ -322,6 +322,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         ball = FloatingBallView(
             context,
             onSingleTap = ::requestManualFrame,
+            onDoubleTap = ::toggleOverlayToolbar,
             onToggleAuto = {
                 val mode = if (session.isSmartIdleMode) TranslationTriggerMode.MANUAL
                     else TranslationTriggerMode.SMART_IDLE
@@ -370,7 +371,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setContentTitle(name)
-            .setContentText("${config.triggerMode.feedbackLabel(config.smartIdleDelayMs)}，点按悬浮球立即翻译，长按切换模式")
+            .setContentText("${config.triggerMode.feedbackLabel(config.smartIdleDelayMs)}，单击悬浮球翻译，双击显隐选项栏，长按切换模式")
             .setOnlyAlertOnce(true)
             .setContentIntent(open)
             .setOngoing(true)
@@ -515,7 +516,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     private fun updateDisplayedFrame(frame: InPlaceRenderFrame) {
         lastRenderFrame = frame
         if (overlay.isShowingOverlay() || restoreOverlayAfterCapture) {
-            overlay.showInPlaceFrame(frame, visibleForCapture = !cleanCaptureInProgress)
+            overlay.showInPlaceFrame(frame, visibleForCapture = !scanBallVisibility.cleanCaptureInProgress)
         }
     }
 
@@ -566,7 +567,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         val manualClearOnly = !session.isSmartIdleMode
         // All View state and coordinator host callbacks are confined to the main thread.
         if ((manualClearOnly && !overlay.isShowingOverlay() && !scheduler.hasFrame) ||
-            cleanCaptureInProgress || ball.interacting ||
+            scanBallVisibility.cleanCaptureInProgress || ball.interacting ||
             fast.capturedNanos < acceptFastSamplesAfterNanos
         ) return
         val rotation = displayRotationDegrees()
@@ -579,15 +580,19 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         val geometry = probe.geometry
         val source = geometry.screenBounds
         if (source.isEmpty) return
-        val sx = frameBounds.width.toDouble() / source.width
-        val sy = frameBounds.height.toDouble() / source.height
+        val contentInFrame = lastCleanCapturedMeta?.takeIf {
+            it.captureWidth == fast.frameWidth && it.captureHeight == fast.frameHeight &&
+                it.screenWidth == source.width && it.screenHeight == source.height
+        }?.contentBoundsInFrame ?: frameBounds
+        val sx = contentInFrame.width.toDouble() / source.width
+        val sy = contentInFrame.height.toDouble() / source.height
         fun map(box: PixelBox) = PixelBox(
-            ((box.left - source.left) * sx).roundToInt(),
-            ((box.top - source.top) * sy).roundToInt(),
-            ((box.right - source.left) * sx).roundToInt(),
-            ((box.bottom - source.top) * sy).roundToInt()
-        ).intersect(frameBounds)
-        val contentBounds = map(geometry.safeScreenBounds) ?: frameBounds
+            contentInFrame.left + ((box.left - source.left) * sx).roundToInt(),
+            contentInFrame.top + ((box.top - source.top) * sy).roundToInt(),
+            contentInFrame.left + ((box.right - source.left) * sx).roundToInt(),
+            contentInFrame.top + ((box.bottom - source.top) * sy).roundToInt()
+        ).intersect(contentInFrame)
+        val contentBounds = map(geometry.safeScreenBounds) ?: contentInFrame
         val excluded = geometry.excludedOverlayBoxes.mapNotNull(::map)
         // onFastProbeSample invalidates the version and hides the overlay synchronously.
         if (shouldIgnoreReturnProbe(fast.sample, contentBounds, excluded)) return
@@ -627,6 +632,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         acceptFastSamplesAfterNanos = System.nanoTime()
         pendingFastProbe.set(null)
         lastCapturedMeta = null
+        lastCleanCapturedMeta = null
         lastRenderFrame = null
         if (::overlay.isInitialized) {
             overlay.clearBlocks()
@@ -747,6 +753,14 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         scheduler.requestManual()
     }
 
+    private fun toggleOverlayToolbar() {
+        if (regionSelector != null || FullTextReaderBridge.isReaderOpen) return
+        when (overlay.toggleToolbarVisibility()) {
+            null -> toast("当前暂无译文，单击悬浮球开始翻译")
+            true, false -> refreshProbeExclusions()
+        }
+    }
+
     private fun detachRegionSelector() {
         val selector = regionSelector
         regionSelector = null
@@ -859,7 +873,13 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     private fun occupiedOverlayBoxes(): List<PixelBox> = buildList {
-        ball.getScreenBounds().takeUnless { it.isEmpty }?.let(::add)
+        // 恢复可见到窗口完成布局之间，View 的两个边界查询都可能暂时为空。
+        val current = ball.getScreenBounds()
+        val known = ball.getLastKnownScreenBounds()
+        lastProbeBallBox = scanBallVisibility.resolveProbeExcludedBallBox(
+            current, if (known.isEmpty) lastProbeBallBox ?: known else known, System.nanoTime()
+        )
+        lastProbeBallBox?.let(::add)
         addAll(overlay.getOccupiedScreenBoxes())
     }
 
@@ -919,13 +939,13 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
      */
     private fun getFilterOverlayChromeBoxes(): List<PixelBox> {
         val chromeBoxes = buildList {
-            ball.getScreenBounds().takeUnless { it.isEmpty }?.let(::add)
+            scanBallVisibility.resolveOcrChromeFilterBallBox(ball.getScreenBounds())?.let(::add)
             addAll(overlay.getChromeScreenBoxes())
         }
         return mapScreenBoxesToFrame(chromeBoxes)
     }
 
-    override fun extractSample(frame: CapturedFrame): GrayscaleSample = detector.extractSample(frame.bitmap)
+    override fun extractSample(frame: CapturedFrame): GrayscaleSample = frame.captureSample
 
     override fun recycleFrame(frame: CapturedFrame) {
         if (!frame.bitmap.isRecycled) frame.bitmap.recycle()
@@ -966,9 +986,10 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         if (FullTextReaderBridge.isReaderOpen) return null
         val startVer = coordinator.currentContentVersion()
         restoreOverlayAfterCapture = overlay.isShowingOverlay()
-        cleanCaptureInProgress = true
+        scanBallVisibility.onCleanCaptureChanged(true, System.nanoTime())
         try {
             capture.setCleanCapturePaused(true)
+            pendingFastProbe.set(null)
             ball.setVisibleForCapture(false)
             overlay.setVisibleForCapture(false)
             refreshProbeExclusions()
@@ -978,9 +999,13 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
             return capture.captureFrameWithMeta(
                 waitForFreshFrame = true,
                 safeScreenBounds = requireNotNull(cachedProbeGeometry).safeScreenBounds
-            )?.also { lastCapturedMeta = it.meta }
+            )?.also {
+                lastCapturedMeta = it.meta
+                lastCleanCapturedMeta = it.meta
+            }
         } finally {
             try {
+                scanBallVisibility.onCleanCaptureChanged(false, System.nanoTime())
                 ball.setVisibleForCapture(true)
                 if (restoreOverlayAfterCapture && coordinator.currentContentVersion() == startVer &&
                     !coordinator.isCurrentPageDismissed() && !FullTextReaderBridge.isReaderOpen
@@ -991,7 +1016,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
             } finally {
                 restoreOverlayAfterCapture = false
                 acceptFastSamplesAfterNanos = System.nanoTime()
-                cleanCaptureInProgress = false
+                pendingFastProbe.set(null)
                 capture.setCleanCapturePaused(false)
             }
         }
@@ -1352,7 +1377,12 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         syncFastSampling()
     }
 
-    override fun setBusy(busy: Boolean) = ball.setBusy(busy)
+    override fun setBusy(busy: Boolean) {
+        scanBallVisibility.onBusyChanged(busy, System.nanoTime())
+        ball.setBusy(busy)
+        ball.setHiddenForScan(scanBallVisibility.shouldHideBallForScan)
+        refreshProbeExclusions()
+    }
 
     override fun notifyError(message: String, automatic: Boolean) {
         toast(when (message) {
@@ -1376,11 +1406,22 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
     }
 
+    private fun resetScanBallVisibility() {
+        scanBallVisibility.reset(System.nanoTime())
+        lastProbeBallBox = null
+        if (::ball.isInitialized) {
+            ball.setBusy(false)
+            ball.setHiddenForScan(false)
+            ball.setVisibleForCapture(true)
+        }
+    }
+
     private fun stopSession() {
         detachRegionSelector()
         FullTextReaderBridge.closeExternally()
         scheduler.cancelFrame()
         scope.cancel()
+        resetScanBallVisibility()
         stopSelf()
     }
 
@@ -1391,6 +1432,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         pendingFastProbe.set(null)
         scheduler.cancelFrame()
         scope.cancel()
+        resetScanBallVisibility()
         lastRenderFrame = null
         if (::capture.isInitialized) capture.release()
         if (ocrLazy.isInitialized()) {

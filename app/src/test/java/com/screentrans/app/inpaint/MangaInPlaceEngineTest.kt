@@ -825,6 +825,110 @@ class MangaInPlaceEngineTest {
         assertTrue("无异常墨迹的闭合边应保留", safe.left < source.left - 31)
     }
 
+    @Test
+    fun voronoiClampedOpenGrayAttributePanelsLeaveSourceUntouched() {
+        val source = PixelBox(100, 130, 198, 184)
+        val neighbor = PixelBox(202, 125, 240, 184)
+        val region = makeRegion("attributes", source, listOf(source), TextOrientation.HORIZONTAL, "MP 6")
+            .copy(rawOcrText = "MP 6ようい", mergedSourceText = "MP 6ようい")
+        for (openField in listOf(true, false)) {
+            val image = blankImage(360, 300, 0xff202020.toInt())
+            val panel = if (openField) PixelBox(0, 0, 360, 300) else PixelBox(55, 30, 250, 224)
+            for (y in panel.top until panel.bottom) for (x in panel.left until panel.right) {
+                val gray = (104 + (y - 135) / 4).coerceIn(80, 132)
+                image.setPixel(x, y, packArgb(255, gray, gray, gray))
+            }
+            drawSyntheticHorizontalGlyphs(image, source, -1)
+            val bubble = BubbleMaskDetector.detect(image, region, otherRegionBoxes = listOf(neighbor))
+            assertEquals(bubble.boundaryEvidence, "complex_bg:open_neutral_gray_panel", bubble.reason)
+            assertEquals(BackgroundKind.COMPLEX_OR_UNSAFE, bubble.kind)
+            assertTrue(bubble.bgLuminance in 95f..112f)
+            assertTrue(bubble.dominantColorRatio < 0.92f || bubble.bgVariance > 45f)
+            assertTrue(bubble.cropReason.contains("voronoi_partition;open_clamp"))
+            val expectedContour = if (openField) "type=open_or_connected" else "sides=1"
+            assertTrue(bubble.boundaryEvidence, bubble.boundaryEvidence.contains(expectedContour))
+            val item = renderWithNeighbor(image, region, neighbor)
+            assertEquals(RegionStatus.FALLBACK_COMPLEX_BG, item.region.status)
+            assertNull(item.patchArgb)
+            assertTrue(item.lines.isEmpty())
+        }
+    }
+
+    @Test
+    fun severeVoronoiCutsOnEitherAxisNeverErasePartOfTheSource() {
+        val source = PixelBox(100, 95, 200, 155)
+        val image = blankImage(300, 250, 0xff202020.toInt())
+        fillRect(image, 48, 45, 252, 205, -1)
+        drawSyntheticHorizontalGlyphs(image, source, 0xff101010.toInt())
+        val region = makeRegion("cut", source, listOf(source), TextOrientation.HORIZONTAL, "等等")
+        for ((neighbor, crop) in listOf(
+            PixelBox(38, 124, 272, 182) to "mask_bottom_clamped",
+            PixelBox(153, 45, 260, 215) to "mask_right_clamped"
+        )) {
+            val bubble = BubbleMaskDetector.detect(image, region, otherRegionBoxes = listOf(neighbor))
+            assertEquals(bubble.cropReason, "unreliable_bubble:source_mask_truncated", bubble.reason)
+            assertTrue(bubble.cropReason, bubble.cropReason.contains(crop))
+            val item = renderWithNeighbor(image, region, neighbor)
+            assertEquals(RegionStatus.FALLBACK_UNRELIABLE_BUBBLE, item.region.status)
+            assertNull(item.patchArgb)
+            assertTrue(item.lines.isEmpty())
+        }
+    }
+
+    @Test
+    fun upperFlankWithFloodFilledTextureIsTrimmedEvenWhenOnlyLeftSideLeaks() {
+        val ink = 0xff101010.toInt()
+        val image = blankImage(250, 460, ink)
+        val source = PixelBox(54, 155, 119, 311)
+        fillRect(image, 20, 36, 181, 331, -1)
+        fillRect(image, 0, 214, 22, 250, -1)
+        val art = PixelBox(23, 39, 178, 112)
+        for (y in art.top until art.bottom) for (x in art.left until art.right) {
+            // Each stripe joins the background smoothly below, but the flanks have abrupt changes.
+            val level = minOf(255, 201 + (x / 3 % 2) * 13 + ((y - 92).coerceAtLeast(0) * 3))
+            image.setPixel(x, y, packArgb(255, level, level, level))
+        }
+        val safe = renderLeakingBubble(image, source, "不是韩吗？", art)
+        assertTrue(safe.toString(), safe.top >= source.top - 44 + 2)
+    }
+
+    @Test
+    fun oversizedClosedBubblesKeepSmoothWhitePastelAndDarkMargins() {
+        val source = PixelBox(144, 139, 220, 270)
+        val region = makeRegion("closed", source, listOf(source), TextOrientation.VERTICAL, "继续走吧")
+        val interior = PixelBox(66, 45, 297, 363)
+        for (color in listOf(-1, 0xfff8d9e6.toInt(), 0xffdadada.toInt(), 0xff111111.toInt())) {
+            val dark = color == 0xff111111.toInt()
+            val image = blankImage(380, 420, if (dark) 0xffa9a7a0.toInt() else 0xff161616.toInt())
+            for (y in interior.top until interior.bottom) {
+                val shade = if (color == -1 || dark) 0 else (y - interior.top) / 5
+                val bg = packArgb(255, argbRed(color) - shade, argbGreen(color) - shade, argbBlue(color) - shade)
+                image.pixels.fill(bg, y * image.width + interior.left, y * image.width + interior.right)
+            }
+            drawSyntheticGlyphColumn(image, source, if (dark) -1 else 0xff101010.toInt())
+            val bubble = BubbleMaskDetector.detect(image, region)
+            assertTrue(bubble.boundaryEvidence, bubble.boundaryEvidence.contains("sides=0"))
+            assertFalse(bubble.cropReason, bubble.cropReason.contains("open_clamp"))
+            assertEquals(interior.top + 3, requireNotNull(bubble.erodedMask).bounds.top)
+            val item = renderSynthetic(image, region, false)
+            assertEquals(item.region.fallbackReason, RegionStatus.TYPESET_READY, item.region.status)
+            assertNotNull(item.patchArgb)
+        }
+    }
+
+    private fun renderWithNeighbor(image: ArgbImage, region: TextRegion, neighbor: PixelBox) =
+        MangaInPlaceEngine.buildRenderFrameFromArgb(
+            image, defaultMeta(image.width, image.height),
+            listOf(
+                region,
+                region.copy(
+                    regionId = "neighbor", sourceBoundsInFrame = neighbor,
+                    sourceLineBoxesInFrame = listOf(neighbor), translatedText = ""
+                )
+            ),
+            "test", DisplayMode.MANGA_INPLACE, false, 1.5f, ::measureWidth, ::lineHeight
+        ).items.first()
+
     private fun renderLeakingBubble(image: ArgbImage, source: PixelBox, text: String, art: PixelBox): PixelBox {
         val column = source.copy(left = source.centerX - 12, right = source.centerX + 12)
         val glyphs = drawSyntheticGlyphColumn(image, column, 0xff101010.toInt())

@@ -46,7 +46,7 @@ import kotlin.math.roundToInt
 /**
  * 三窗口协同覆盖层（零阻断漫画阅读交互）：
  * 1. 主渲染层（本 View 自身）：全屏透传（FLAG_NOT_TOUCHABLE），单次 onDraw 以同一窗口原点原子绘制局部修复补丁、中文原位嵌字与同帧调试图层；
- * 2. 紧凑可点击控制条窗口：默认贴顶部安全区居中，自动避让嵌字与旁注，仅控制条本身消费点击；
+ * 2. 顶部选项栏窗口：新译文默认隐藏，双击悬浮球切换显隐，展开时自动避让嵌字与旁注，仅选项栏本身消费点击；
  * 3. 可滚动「横排全文」逐段原文对照模态窗口：仅用户主动点开时挂载，关闭即卸载不拦截任何阅读手势。
  */
 class TranslationOverlayView(
@@ -123,6 +123,7 @@ class TranslationOverlayView(
     private var windowManager: WindowManager? = null
     private var mainWindowParams: WindowManager.LayoutParams? = null
     private var mainAttached = false
+    private val toolbarController = OverlayToolbarVisibilityController()
     private var toolbarAttached = false
     private var pendingToolbarBox: PixelBox? = null
     private var readerAttached = false
@@ -147,7 +148,6 @@ class TranslationOverlayView(
     private var debugControlPinned = false
     private var debugPinnedFrameId = -1L
     private var debugOpaqueControlBitmap: Bitmap? = null
-    private var peekHidden = false
     private var fullEngineLabel = ""
 
     private val patchPaint = Paint().apply {
@@ -473,8 +473,8 @@ class TranslationOverlayView(
     fun clearBlocks() {
         visibility = GONE
         hideAllSliceWindows(clearSpecs = true)
-        toolbarWindow.visibility = GONE
-        pendingToolbarBox = null
+        toolbarController.onCleared()
+        hideToolbarWindow()
         readerWindow.visibility = GONE
         windowManager?.let(::detachReaderWindow)
         readerCards.removeAllViews()
@@ -488,7 +488,6 @@ class TranslationOverlayView(
         lastDebugHudBox = null
         debugControlPinned = false
         debugPinnedFrameId = -1L
-        peekHidden = false
         fullEngineLabel = ""
         engineBadge.text = ""
         updatePeekToggleUi()
@@ -500,10 +499,16 @@ class TranslationOverlayView(
 
     fun setVisibleForCapture(visible: Boolean) {
         val hasContent = hasRenderableContent()
+        if (toolbarController.shouldShowToolbar(visible, hasContent, readerAttached)) {
+            updatePeekToggleUi()
+            toolbarWindow.visibility = VISIBLE
+            updateToolbarPosition(syncLayout = true)
+        } else {
+            hideToolbarWindow()
+        }
         if (!visible || !hasContent) {
             visibility = GONE
             hideAllSliceWindows(clearSpecs = false)
-            toolbarWindow.visibility = GONE
             if (readerAttached) readerWindow.visibility = GONE
             onOccupiedScreenBoxesChanged?.invoke()
             return
@@ -511,13 +516,11 @@ class TranslationOverlayView(
         if (readerAttached) {
             visibility = GONE
             hideAllSliceWindows(clearSpecs = false)
-            toolbarWindow.visibility = GONE
             readerWindow.visibility = VISIBLE
         } else {
-            updatePeekToggleUi()
-            updateToolbarPosition(syncLayout = true)
-            toolbarWindow.visibility = VISIBLE
-            if (peekHidden) {
+            // 选项栏位置确定后再排版，主窗口和独立气泡窗口使用同一份卡片坐标。
+            if (needsCompatLayout()) ensureCompatLayout()
+            if (toolbarController.peekHidden) {
                 visibility = GONE
                 hideAllSliceWindows(clearSpecs = false)
             } else if (shouldUseTightSliceWindows() && syncTightSliceWindows()) {
@@ -526,20 +529,41 @@ class TranslationOverlayView(
                 hideAllSliceWindows(clearSpecs = false)
                 syncMainWindowAlphaForTouchPassThrough()
                 visibility = VISIBLE
-                invalidate()
             }
+            invalidate()
         }
         onOccupiedScreenBoxesChanged?.invoke()
     }
 
+    /**
+     * 切换顶部选项栏显示/隐藏。
+     * @return true=切换为显示，false=切换为隐藏，null=当前无译文或正处于全文阅读器状态无法切换
+     */
+    fun toggleToolbarVisibility(): Boolean? {
+        val visible = toolbarController.toggleToolbar(hasRenderableContent(), readerAttached) ?: return null
+        if (needsCompatLayout()) plannedBounds = null
+        // 同步重排、刷新窗口并通知快速翻页排除区变化。
+        setVisibleForCapture(true)
+        return visible
+    }
+
+    fun isToolbarVisible(): Boolean =
+        toolbarAttached && toolbarWindow.visibility == VISIBLE && toolbarWindow.isAttachedToWindow
+
+    private fun hideToolbarWindow() {
+        toolbarWindow.visibility = GONE
+        pendingToolbarBox = null
+    }
+
     private fun togglePeekHidden() {
-        if (!hasRenderableContent()) return
-        peekHidden = !peekHidden
+        val hasContent = hasRenderableContent()
+        if (!hasContent) return
+        toolbarController.togglePeekHidden(hasContent)
         setVisibleForCapture(true)
     }
 
     private fun updatePeekToggleUi() {
-        if (peekHidden) {
+        if (toolbarController.peekHidden) {
             peekToggleButton.text = "译文"
             peekToggleButton.contentDescription = "已暂隐译层以查看原图或直接翻页，点击恢复译文"
             peekToggleButton.setTextColor(Color.WHITE)
@@ -556,9 +580,8 @@ class TranslationOverlayView(
         if (!hasRenderableContent()) return false
         val mainShowing = visibility == VISIBLE && isAttachedToWindow
         val sliceShowing = bubbleSlicePool.any { it.attached && it.view.visibility == VISIBLE && it.view.isAttachedToWindow }
-        val toolbarShowing = toolbarAttached && toolbarWindow.visibility == VISIBLE && toolbarWindow.isAttachedToWindow
         val readerShowing = readerAttached && readerWindow.visibility == VISIBLE && readerWindow.isAttachedToWindow
-        return mainShowing || sliceShowing || toolbarShowing || readerShowing
+        return mainShowing || sliceShowing || isToolbarVisible() || readerShowing
     }
 
     fun getOverlayWindowOrigin(): Point2i {
@@ -710,7 +733,7 @@ class TranslationOverlayView(
         planned = emptyList()
         plannedBounds = null
         lastDebugHudBox = null
-        peekHidden = false
+        toolbarController.onInPlaceFrameCommitted(frame.frameId)
 
         if (frame.debugEnabled) {
             debugControlPinned = true
@@ -729,9 +752,7 @@ class TranslationOverlayView(
             showDebugToggle = frame.debugEnabled || (debugControlPinned && frame.frameId == debugPinnedFrameId)
         )
 
-        if (frame.displayMode == DisplayMode.COMPAT_CARD && width > 0 && height > 0) {
-            ensureCompatLayout()
-        } else {
+        if (frame.displayMode != DisplayMode.COMPAT_CARD || width <= 0 || height <= 0) {
             requestLayout()
         }
         invalidate()
@@ -739,6 +760,7 @@ class TranslationOverlayView(
 
     private fun commitLegacyContent(next: LegacyContent) {
         recycleCachedBitmaps()
+        toolbarController.onLegacyContentCommitted()
         currentFrame = null
         legacyContent = next
         planned = emptyList()
@@ -755,9 +777,7 @@ class TranslationOverlayView(
             showDebugToggle = false
         )
 
-        if (width > 0 && height > 0) {
-            ensureCompatLayout()
-        } else {
+        if (width <= 0 || height <= 0) {
             requestLayout()
         }
         invalidate()
@@ -990,7 +1010,6 @@ class TranslationOverlayView(
             }
         }
         if (needsCompatLayout()) {
-            ensureCompatLayout()
             return specs + planned.mapNotNull { layout ->
                 val windowBox = layout.box.expand(2, 2).intersect(screen) ?: return@mapNotNull null
                 if (windowBox.isEmpty) null else SliceRenderSpec.CompatCard(windowBox, layout)
@@ -1327,10 +1346,10 @@ class TranslationOverlayView(
             (safe.left + dp(6)).toFloat(),
             (safe.right - hudW - dp(6)).coerceAtLeast((safe.left + dp(6)).toFloat())
         )
-        val hudTop = if (!toolbarBox.isEmpty && toolbarBox.centerY <= safe.centerY) {
-            (toolbarBox.bottom + dp(6)).toFloat()
-        } else {
-            (safe.top + dp(52)).toFloat()
+        val hudTop = when {
+            toolbarBox.isEmpty -> (safe.top + dp(6)).toFloat()
+            toolbarBox.centerY <= safe.centerY -> (toolbarBox.bottom + dp(6)).toFloat()
+            else -> (safe.top + dp(52)).toFloat()
         }
         val hudRight = hudLeft + hudW
         val hudBottom = hudTop + hudH
@@ -1381,11 +1400,10 @@ class TranslationOverlayView(
         } else {
             PixelBox(0, 0, 0, 0)
         }
-        val layoutBounds = if (!toolbarBox.isEmpty && toolbarBox.centerY > safe.centerY) {
-            safe.copy(bottom = (toolbarBox.top - dp(6)).coerceIn(safe.top, safe.bottom))
-        } else {
-            val barBottom = if (!toolbarBox.isEmpty) toolbarBox.bottom else safe.top + dp(46)
-            safe.copy(top = (barBottom + dp(6)).coerceIn(safe.top, safe.bottom))
+        val layoutBounds = when {
+            toolbarBox.isEmpty -> safe.copy(top = (safe.top + dp(6)).coerceIn(safe.top, safe.bottom))
+            toolbarBox.centerY > safe.centerY -> safe.copy(bottom = (toolbarBox.top - dp(6)).coerceIn(safe.top, safe.bottom))
+            else -> safe.copy(top = (toolbarBox.bottom + dp(6)).coerceIn(safe.top, safe.bottom))
         }
         if (layoutBounds == plannedBounds && density == plannedDensity && planned.isNotEmpty()) return
         plannedBounds = layoutBounds
@@ -1495,7 +1513,7 @@ class TranslationOverlayView(
         val frame = currentFrame ?: return emptyList()
         val inPlace = frame.displayMode == DisplayMode.MANGA_INPLACE
         val stage = if (frame.debugEnabled) frame.debugPreviewStage else DebugPreviewStage.FINAL_TYPESET
-        if (peekHidden || stage == DebugPreviewStage.ERASE_ONLY ||
+        if (toolbarController.peekHidden || stage == DebugPreviewStage.ERASE_ONLY ||
             (inPlace && stage != DebugPreviewStage.FINAL_TYPESET)) return emptyList()
         return buildList {
             for (item in frame.items) {
@@ -1512,7 +1530,7 @@ class TranslationOverlayView(
     }
 
     private fun updateToolbarPosition(syncLayout: Boolean) {
-        if (!hasRenderableContent()) return
+        if (toolbarWindow.visibility != VISIBLE || !hasRenderableContent()) return
         val full = fullScreenBounds()
         val safe = safeScreenBounds(full)
         if (safe.isEmpty) return
@@ -1563,10 +1581,7 @@ class TranslationOverlayView(
         val externalOpener = onOpenFullTextReader
         if (externalOpener != null) {
             val snapshot = buildFullTextReaderSnapshot() ?: return
-            visibility = GONE
-            hideAllSliceWindows(clearSpecs = false)
-            toolbarWindow.visibility = GONE
-            onOccupiedScreenBoxesChanged?.invoke()
+            setVisibleForCapture(false)
             externalOpener(snapshot)
             return
         }
@@ -1590,10 +1605,8 @@ class TranslationOverlayView(
         readerWindow.visibility = VISIBLE
         wm.addView(readerWindow, readerParams)
         readerAttached = true
-        visibility = GONE
-        toolbarWindow.visibility = GONE
         readerScroll.scrollTo(0, 0)
-        onOccupiedScreenBoxesChanged?.invoke()
+        setVisibleForCapture(true)
     }
 
     fun buildFullTextReaderSnapshot(): FullTextReaderSnapshot? {

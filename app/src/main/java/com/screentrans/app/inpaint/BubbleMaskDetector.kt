@@ -67,6 +67,7 @@ object BubbleMaskDetector {
 
     private const val DARK_BG_LUMINANCE_THRESHOLD = 0.20
     private const val MIN_INK_PIXELS = 24
+    private const val MIN_SOURCE_AXIS_COVERAGE = 0.60
 
     private fun isInk(luma: Int, bg: Int, darkBackground: Boolean): Boolean =
         (if (darkBackground) luma - bg else bg - luma) >= 36
@@ -478,7 +479,8 @@ object BubbleMaskDetector {
         var effectiveInterior = ownedInterior
         val hasSevereLeak = leakedSides >= 3 || leakRatio > 0.22
         val cropNotes = ArrayList<String>(4)
-        if (activeOtherBoxes.isNotEmpty() && ownedInterior !== filledInterior) {
+        val voronoiPartitioned = ownedInterior !== filledInterior
+        if (voronoiPartitioned) {
             cropNotes.add("voronoi_partition")
         }
         if (hasSevereLeak && region.role == RegionRole.SFX_OR_DISPLAY) {
@@ -500,30 +502,34 @@ object BubbleMaskDetector {
             val near = sourceBox.expand(clampPadX * distance, clampPadY * distance)
             val bg = fastLuma(seedColor)
             var sourceInk = 0
-            var leftInk = 0
-            var rightInk = 0
-            var topInk = 0
-            var bottomInk = 0
+            val sides = listOf(LEFT, RIGHT, TOP, BOTTOM)
+            val farInk = Array(sides.size) { FarInk() }
             for (idx in ownedInterior.indices) {
-                if (!ownedInterior[idx] || bgVisited[idx]) continue
-                if (!isInk(roiLuma[idx], bg, isDarkBg)) continue
-                val x = roi.left + idx % roiW
-                val y = roi.top + idx / roiW
-                if (x in sourceBox.left until sourceBox.right && y in sourceBox.top until sourceBox.bottom) {
-                    sourceInk++
-                } else if (!textZone[idx]) {
-                    if (x < near.left) leftInk++
-                    if (x >= near.right) rightInk++
-                    if (y < near.top) topInk++
-                    if (y >= near.bottom) bottomInk++
+                if (!ownedInterior[idx]) continue
+                val lx = idx % roiW
+                val ly = idx / roiW
+                if (lx in srcLeft until srcRight && ly in srcTop until srcBottom) {
+                    if (!bgVisited[idx] && isInk(roiLuma[idx], bg, isDarkBg)) sourceInk++
+                    continue
                 }
+                if (textZone[idx]) continue
+                val x = roi.left + lx
+                val y = roi.top + ly
+                if (x in near.left until near.right && y in near.top until near.bottom) continue
+                val ink = isInk(roiLuma[idx], bg, isDarkBg)
+                val holeInk = ink && !bgVisited[idx]
+                // 平滑步进能沿画作灰阶进入网点。只补计有局部色差的连通墨迹，保留平滑渐变。
+                val texturedInk = ink && bgVisited[idx] && maxNeighborDiff4(roiPixels, roiW, roiH, lx, ly) >= 12
+                if (x < near.left) farInk[0].add(holeInk, texturedInk)
+                if (x >= near.right) farInk[1].add(holeInk, texturedInk)
+                if (y < near.top) farInk[2].add(holeInk, texturedInk)
+                if (y >= near.bottom) farInk[3].add(holeInk, texturedInk)
             }
             // 该侧远端墨迹至少占它与原文字墨迹之和的四分之一，同时排除零星噪点。
             val minInk = maxOf(MIN_INK_PIXELS, (sourceInk + 2) / 3)
-            if (leftInk >= minInk) clampSides = clampSides or LEFT
-            if (rightInk >= minInk) clampSides = clampSides or RIGHT
-            if (topInk >= minInk) clampSides = clampSides or TOP
-            if (bottomInk >= minInk) clampSides = clampSides or BOTTOM
+            for ((i, side) in sides.withIndex()) {
+                if (farInk[i].isSignificant(minInk)) clampSides = clampSides or side
+            }
         }
         if (clampSides != 0) {
             val padded = sourceBox.expand(clampPadX, clampPadY)
@@ -862,6 +868,29 @@ object BubbleMaskDetector {
         if (erodedMask.bounds.top > sourceBox.top) {
             cropNotes.add("mask_top_clamped(${erodedMask.bounds.top}>${sourceBox.top},diff=${erodedMask.bounds.top - sourceBox.top})")
         }
+        if (erodedMask.bounds.left > sourceBox.left) {
+            cropNotes.add("mask_left_clamped(${erodedMask.bounds.left}>${sourceBox.left},diff=${erodedMask.bounds.left - sourceBox.left})")
+        }
+        if (erodedMask.bounds.right < sourceBox.right) {
+            cropNotes.add("mask_right_clamped(${erodedMask.bounds.right}<${sourceBox.right},diff=${sourceBox.right - erodedMask.bounds.right})")
+        }
+
+        val coveredSource = erodedMask.bounds.intersect(sourceBox)
+        val coveredWidth = coveredSource?.width ?: 0
+        val coveredHeight = coveredSource?.height ?: 0
+        val sourceTruncated = sourceBox.width - coveredWidth > erodeRadius ||
+            sourceBox.height - coveredHeight > erodeRadius
+        // 局部裁剪可把半透明属性面板裁成近似平滑的灰色块，仍须保留裁剪前的泄漏证据。
+        val openNeutralGray = lumaMean in 50.0..150.0 && rgbChroma(finalBgColor) <= 20 &&
+            leakedSides > 0 && (hasSevereLeak || leakRatio > 0.05 || (voronoiPartitioned && clampSides != 0))
+        if (openNeutralGray && (dominantColorRatio < 0.92f || lumaVariance > 45.0 || sourceTruncated)) {
+            return reject("complex_bg:open_neutral_gray_panel")
+        }
+        if (coveredWidth < sourceBox.width * MIN_SOURCE_AXIS_COVERAGE ||
+            coveredHeight < sourceBox.height * MIN_SOURCE_AXIS_COVERAGE
+        ) {
+            return tryCrossPanelFallback() ?: reject("unreliable_bubble:source_mask_truncated")
+        }
 
         // 若多行对白中存在未覆盖的行（例如跨分镜黑线将气泡切开），补充逐行局部安全检测以保护分镜线
         if (lineBoxes.size >= 2 && lineBoxes.any { lineMaskOverlapRatio(erodedMask, it) < 0.35 }) {
@@ -1059,6 +1088,22 @@ object BubbleMaskDetector {
         val borderPixels: Int,
         val touchedSidesMask: Int
     )
+
+    private class FarInk {
+        private var pixels = 0
+        private var holes = 0
+        private var textured = 0
+
+        fun add(holeInk: Boolean, texturedInk: Boolean) {
+            pixels++
+            if (holeInk) holes++
+            if (texturedInk) textured++
+        }
+
+        // 少量渐变边缘或抗锯齿不能触发裁剪。连通墨迹至少覆盖该侧远端的 8%。
+        fun isSignificant(minInk: Int): Boolean = holes >= minInk ||
+            (textured >= MIN_INK_PIXELS && textured >= pixels * 0.08 && holes + textured >= minInk)
+    }
 
     private data class SeedEstimate(
         val bgColor: Int,

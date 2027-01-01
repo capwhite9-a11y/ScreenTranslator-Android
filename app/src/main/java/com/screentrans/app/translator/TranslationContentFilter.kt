@@ -396,16 +396,23 @@ object TranslationContentFilter {
         val lineThickness = thicknesses.getOrNull(thicknesses.size / 2) ?: min(box.width, box.height)
         val edgeTol = max(6, (lineThickness * 0.35f).roundToInt()).coerceAtMost(24)
         val top = if (topGap <= edgeTol) {
-            probeEdge(image, box, viewport.top, 1, topGap)
+            probeEdge(image, viewport, box, viewport.top, 1, topGap)
         } else EdgeEvidence.CLEAR
         val bottom = if (bottomGap <= edgeTol) {
-            probeEdge(image, box, viewport.bottom - 1, -1, bottomGap)
+            probeEdge(image, viewport, box, viewport.bottom - 1, -1, bottomGap)
         } else EdgeEvidence.CLEAR
         return maxOf(top, bottom)
     }
 
     /** 从视口边缘向内扫描。gap 是字框外的像素行数，底边坐标已转为闭区间。 */
-    private fun probeEdge(image: ArgbImage, box: PixelBox, edgeY: Int, inward: Int, gap: Int): EdgeEvidence {
+    private fun probeEdge(
+        image: ArgbImage,
+        viewport: PixelBox,
+        box: PixelBox,
+        edgeY: Int,
+        inward: Int,
+        gap: Int
+    ): EdgeEvidence {
         fun brightness(x: Int, y: Int): Int {
             val p = image.getPixel(x, y)
             return ((p ushr 16 and 255) * 77 + (p ushr 8 and 255) * 150 + (p and 255) * 29) ushr 8
@@ -419,6 +426,42 @@ object TranslationContentFilter {
         }
         samples.sort()
         val background = samples[samples.size / 2]
+        val rimRows = min(TIGHT_EDGE_GAP_PX, if (gap > 0) gap else box.height)
+        // A resampled viewport can darken its outer rows across unrelated panels and bubbles.
+        // Compare four distant spans to an inner row so a local bubble outline still counts.
+        val shadedRim = BooleanArray(rimRows) { offset ->
+            viewport.height > offset + 3 && (0 until 4).all { span ->
+                (span * 16 until (span + 1) * 16).count { i ->
+                    val x = viewport.left + ((2L * i + 1) * viewport.width / 128).toInt()
+                    val y = edgeY + inward * offset
+                    brightness(x, y + inward * 3) - brightness(x, y) >= 16
+                } >= 10
+            }
+        }
+        fun usable(offset: Int) = !shadedRim.getOrElse(offset) { false }
+        fun contrast(x: Int, offset: Int) = abs(brightness(x, edgeY + inward * offset) - background)
+        fun crossesOutline(x: Int) = (0 until gap).any { usable(it) && contrast(x, it) >= 90 }
+
+        fun hasOutlineSupport(from: Int, to: Int): Boolean {
+            if (gap > TIGHT_EDGE_GAP_PX) return true
+            val supportingColumns = (from until to).count { x ->
+                val line = (0 until gap).firstOrNull { usable(it) && contrast(x, it) >= 90 }
+                line != null && (0 until line).any { usable(it) && contrast(x, it) <= 32 }
+            }
+            if (supportingColumns * 2 >= to - from) return true
+            // A local outline on the last visible row can have no outside pixels. Look
+            // for both a lighter/darker inner margin and continuation past the OCR box.
+            val step = max(1, min(3, box.width / 12))
+            val left = box.left - step
+            val right = box.right - 1 + step
+            if (left < viewport.left || right >= viewport.right || !crossesOutline(left) || !crossesOutline(right)) {
+                return false
+            }
+            return (from until to).count { x ->
+                contrast(x, gap) <= 32 || (box.height >= 2 && contrast(x, gap + 1) <= 32)
+            } * 2 >= to - from
+        }
+
         // 只剩 1–3 行时，单字的一横就能占满中央半幅，需跨过大部分字框才算闭合边。
         val inset = if (gap <= TIGHT_EDGE_GAP_PX) 0 else box.width / 4
         val bandWidth = box.width - 2 * inset
@@ -427,25 +470,43 @@ object TranslationContentFilter {
         for (x in box.left + inset until box.right - inset) {
             var maxContrast = 0
             for (offset in 0 until max(1, gap)) {
-                maxContrast = max(maxContrast, abs(brightness(x, edgeY + inward * offset) - background))
+                if (usable(offset)) maxContrast = max(maxContrast, contrast(x, offset))
             }
             // 连续多列都穿过边线即可，允许弧形轮廓落在不同的行。闭合优先于边缘墨迹。
             borderRun = if (maxContrast >= 90) borderRun + 1 else 0
-            if (gap > 0 && borderRun >= bandWidth * 0.8f) return EdgeEvidence.CLEAR
+            if (gap > 0 && borderRun >= bandWidth * 0.8f && hasOutlineSupport(x + 1 - borderRun, x + 1)) {
+                return EdgeEvidence.CLEAR
+            }
             if (maxContrast <= 32) uniformColumns++
         }
 
         // 只在最外侧 1–3 行找断笔，排除孤立坏点和留有空隙时字框内的正常笔画。
-        val rimRows = min(3, if (gap > 0) gap else box.height)
         for (offset in 0 until rimRows) {
-            val y = edgeY + inward * offset
+            if (!usable(offset)) continue
             var previousInk = false
             for (x in box.left until box.right) {
-                val ink = abs(brightness(x, y) - background) >= 90
-                if (ink && (previousInk || (offset > 0 && abs(brightness(x, y - inward) - background) >= 90))) {
+                val ink = contrast(x, offset) >= 90
+                if (ink && (previousInk || (offset > 0 && usable(offset - 1) && contrast(x, offset - 1) >= 90))) {
                     return EdgeEvidence.CUT_INK
                 }
                 previousInk = ink
+            }
+        }
+        if (gap <= TIGHT_EDGE_GAP_PX && background >= 205 && shadedRim.any { it }) {
+            // In a shaded rim absolute contrast measures the resampling border itself.
+            // Use the local row's bright background and require the same ink to cross
+            // from the inside of the OCR box to the actual viewport edge.
+            val rowBackgrounds = IntArray(gap + 1) { offset ->
+                IntArray(box.width) { x -> brightness(box.left + x, edgeY + inward * offset) }
+                    .apply { sort() }[box.width * 3 / 4]
+            }
+            var run = 0
+            for (x in box.left until box.right) {
+                val continuousInk = rowBackgrounds.indices.all { offset ->
+                    rowBackgrounds[offset] - brightness(x, edgeY + inward * offset) >= 48
+                }
+                run = if (continuousInk) run + 1 else 0
+                if (run >= 2) return EdgeEvidence.CUT_INK
             }
         }
         if (gap <= TIGHT_EDGE_GAP_PX) return EdgeEvidence.POSSIBLE

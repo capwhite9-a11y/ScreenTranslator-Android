@@ -729,11 +729,13 @@ object MangaInPlaceEngine {
         "complex_bg:high_local_variance" -> "复杂背景：局部纹理方差/拉普拉斯过高"
         "complex_bg:unframed_boundary_leak" -> "边界不可靠：开口区域局部背景既非均匀纯色也非平滑渐变"
         "complex_bg:partial_leak_textured" -> "复杂背景：部分开口且背景含纹理"
+        "complex_bg:open_neutral_gray_panel" -> "复杂背景：开放暗灰面板，裁剪后底色仍不可靠"
         "complex_bg:sfx_boundary_leak",
         "complex_bg:sfx_partial_leak",
         "complex_bg:sfx_requires_closed_solid_bubble" -> "复杂背景：拟声词/艺术字背景保护"
         "complex_bg:non_uniform_background" -> "复杂背景：非均匀渐变或复杂底图"
         "unreliable_bubble:coverage_too_low" -> "边界不可靠：气泡连通域覆盖文本不足"
+        "unreliable_bubble:source_mask_truncated" -> "边界不可靠：安全遮罩严重截断原字框"
         "unreliable_bubble:incomplete_line_coverage" -> "边界不可靠：未能为每行确定安全擦字区域"
         "unreliable_bubble:eroded_mask_too_small" -> "边界不可靠：保护边线腐蚀后安全内区过小"
         "unreliable_bubble:too_few_background_pixels" -> "采样不足：有效背景采样像素不足"

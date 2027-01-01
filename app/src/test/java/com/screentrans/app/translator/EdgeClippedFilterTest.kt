@@ -101,6 +101,45 @@ class EdgeClippedFilterTest {
     }
 
     @Test
+    fun twoPixelGapWithFullWidthShadingAndContinuousInkBlocksF6R10() {
+        val w = 1080
+        val h = 1263
+        val full = FrameCaptureMetadata(6L, 0L, w, h, PixelBox(0, 0, w, h))
+        val clipped = region("f6_r10", "拉逃げ", PixelBox(204, 1198, 263, 1261)).copy(frameId = 6L)
+        val frame = ArgbImage(w, h, IntArray(w * h) { white })
+        fun gray(value: Int) = 0xff000000.toInt() or (value * 0x010101)
+        for ((y, value) in listOf(1262 to 110, 1261 to 145, 1260 to 200)) {
+            for (x in 0 until w) frame.setPixel(x, y, gray(value))
+        }
+        // MuMu's frame-wide dark rows still contain local strokes from inside the OCR box to the rim.
+        for (y in 1255 until h) {
+            for (x in 217..221) frame.setPixel(x, y, gray(35))
+            for (x in 245..248) frame.setPixel(x, y, gray(45))
+        }
+        val result = TranslationContentFilter.filterRegionsForTranslation(listOf(clipped, body), full, image = frame)
+        assertEquals(listOf(body), result.translatableRegions)
+        assertEquals(listOf("body"), result.translationItems().map { it.regionId })
+        assertEquals(ContentFilterCategory.EDGE_CLIPPED_INCOMPLETE, result.filteredEntries.single().category)
+        val alone = TranslationContentFilter.filterRegionsForTranslation(listOf(clipped), full, image = frame)
+        assertTrue(alone.translationItems().isEmpty())
+    }
+
+    @Test
+    fun curvedLocalOutlineKeepsCompleteBubbleWithTwoPixelBottomGap() {
+        val clipped = region("end", "次の日", PixelBox(204, 416, 263, height - 2))
+        // The same near-edge region has an interior margin, a curved outline wider than
+        // the OCR box and pixels outside the outline wherever it curves inwards.
+        for (x in 195 until 272) {
+            val outlineY = if (x < 215 || x >= 252) height - 2 else height - 1
+            paint(PixelBox(x, 405, x + 1, outlineY), white)
+            paint(PixelBox(x, outlineY, x + 1, outlineY + 1), black)
+        }
+        val result = TranslationContentFilter.filterRegionsForTranslation(listOf(body, clipped), meta, image = image)
+        assertEquals(listOf(body, clipped), result.translatableRegions)
+        assertTrue(result.filteredEntries.isEmpty())
+    }
+
+    @Test
     fun tinyTopAndBottomGapsAreWeakEvidenceEvenWithUnevenOrMissingPixels() {
         for (gap in 1..3) {
             val top = region("top", "逃げ", PixelBox(40, gap, 78, gap + 64))

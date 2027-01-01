@@ -1,5 +1,7 @@
 package com.screentrans.app.service
 
+import com.screentrans.app.capture.CaptureFrameGate
+import com.screentrans.app.capture.FrameContent
 import com.screentrans.app.capture.sampleRgbaPlane
 import com.screentrans.app.model.PixelBox
 import com.screentrans.app.ocr.FrameDiffEngine
@@ -277,6 +279,44 @@ class P0AutoTranslateRegressionTest {
         for (sensitive in listOf(PAGE_1.ocrText, PAGE_1.translation, host.fixtureApiKey)) {
             assertFalse(events.any { sensitive in it.toString() })
         }
+    }
+
+    @Test
+    fun cleanCaptureResumeKeepsFirstManualTranslationOnTheSamePage() = runTest {
+        val (host, coordinator, diagnostics) = fixture()
+        host.page = PAGE_1.copy(level = 169)
+        val gate = CaptureFrameGate()
+        assertFalse(gate.canFinishCleanCapture(FrameContent.TRANSPARENT, timedOut = false))
+        assertFalse(gate.canFinishCleanCapture(FrameContent.BLACK, timedOut = false))
+        gate.onImage(FrameContent.VISIBLE)
+        assertTrue(gate.canFinishCleanCapture(FrameContent.VISIBLE, timedOut = false))
+        val late = host.holdNextTranslation()
+        val firstTranslation = launch { coordinator.onManualTrigger() }
+        advanceTimeBy(CLEAN_SETTLE_MS)
+        runCurrent()
+        assertTrue(late.isWaiting)
+        val version = coordinator.currentContentVersion()
+        gate.onCleanFrameCaptured()
+        gate.discardFastSamplesThrough(sequence = 3, imageTimestamp = 100)
+
+        fun report(sequence: Long, timestamp: Long, content: FrameContent, sample: GrayscaleSample) {
+            if (!gate.canDispatchFastSample(sequence, timestamp, content)) return
+            coordinator.onFastProbeSample(
+                sample, CONTENT, host.getExcludedOverlayBoxes(), sequence, timestamp, scheduleFollowUp = false
+            )
+        }
+
+        val black = GrayscaleSample(GRID, GRID, GRID, IntArray(GRID * GRID))
+        report(3, 99, FrameContent.BLACK, black) // Acquired while draining the queue.
+        report(4, 100, FrameContent.BLACK, black) // Acquired later, but produced before resume.
+        report(5, 101, FrameContent.VISIBLE, host.makeSample(withOverlays = true))
+
+        late.deliver()
+        firstTranslation.join()
+        assertEquals(version, coordinator.currentContentVersion())
+        assertEquals(0, diagnostics.countOf(EVT_FAST_CHANGE_DETECTED))
+        assertEquals(1, host.counts.translationDispatches)
+        assertEquals(PAGE_1.translation, host.visibleTranslation)
     }
 
     @Test

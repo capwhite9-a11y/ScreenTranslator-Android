@@ -20,11 +20,11 @@ import android.view.WindowManager
 import com.screentrans.app.model.FrameCaptureMetadata
 import com.screentrans.app.model.PixelBox
 import com.screentrans.app.ocr.GrayscaleSample
-import com.screentrans.app.ocr.sampleLumaGrid
 import java.nio.ByteBuffer
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CompletableDeferred
@@ -42,7 +42,8 @@ import kotlinx.coroutines.sync.withLock
 data class CapturedFrame(
     val bitmap: Bitmap,
     val meta: FrameCaptureMetadata,
-    val displayRotationDegrees: Int = 0
+    val displayRotationDegrees: Int = 0,
+    internal val captureSample: GrayscaleSample
 )
 
 data class FastFrameSample(
@@ -53,29 +54,6 @@ data class FastFrameSample(
     val frameHeight: Int,
     val displayRotationDegrees: Int
 )
-
-internal fun sampleRgbaPlane(
-    buffer: ByteBuffer,
-    width: Int,
-    height: Int,
-    pixelStride: Int,
-    rowStride: Int
-): GrayscaleSample? {
-    if (width <= 0 || height <= 0 || pixelStride < 4) return null
-    // Validate in Long before using Int offsets. The final row may have no padding.
-    val visibleBytes = (width - 1L) * pixelStride + 4L
-    if (rowStride < visibleBytes || (height - 1L) * rowStride + visibleBytes > buffer.remaining()) {
-        return null
-    }
-    val start = buffer.position()
-    return sampleLumaGrid(width, height) { x, y ->
-        val offset = start + y * rowStride + x * pixelStride
-        val red = buffer.get(offset).toInt() and 255
-        val green = buffer.get(offset + 1).toInt() and 255
-        val blue = buffer.get(offset + 2).toInt() and 255
-        (77 * red + 150 * green + 29 * blue + 128) shr 8
-    }
-}
 
 /** One consent token owns one projection and at most one virtual display. */
 class ScreenCaptureManager(
@@ -94,7 +72,7 @@ class ScreenCaptureManager(
     private val stopped = CompletableDeferred<Unit>()
     private val captureLock = Mutex()
     private val frameIdSeq = AtomicLong(0L)
-    private val cleanCapturePaused = AtomicBoolean(false)
+    private val cleanCapturePause = AtomicReference<Any?>(null)
 
     private class FastSubscription(
         val intervalNanos: Long,
@@ -122,7 +100,9 @@ class ScreenCaptureManager(
     private var reader: ImageReader? = null
     private var readerGeometry: Geometry? = null
     private var reportedContent: Pair<Geometry, Size>? = null
+    private val frameGate = CaptureFrameGate()
     private var latestImage: Image? = null
+    private var latestContent = FrameContent.TRANSPARENT
     private var latestImageSeq = 0L
     private var lastCleanConsumedSeq = 0L
     private var pending: PendingCapture? = null
@@ -165,14 +145,28 @@ class ScreenCaptureManager(
     }
 
     fun setCleanCapturePaused(paused: Boolean) {
-        val wasPaused = cleanCapturePaused.getAndSet(paused)
-        if (wasPaused && !paused) {
-            handler.post {
-                if (!released.get() && !cleanCapturePaused.get() &&
-                    latestImage != null && latestImageSeq > lastCleanConsumedSeq
-                ) {
-                    dispatchFastSample(ignoreThrottle = true)
-                }
+        if (paused) {
+            cleanCapturePause.set(Any())
+            return
+        }
+        val pause = cleanCapturePause.get() ?: return
+        handler.post {
+            if (released.get() || cleanCapturePause.get() !== pause) return@post
+            // VirtualDisplay queues RGBA buffers on the monotonic clock. Keep the timestamp
+            // cutoff as well as the sequence cutoff for buffers delivered after the drain.
+            val resumedAfterNanos = System.nanoTime()
+            try {
+                // Drain buffers already queued, even if their image callbacks haven't run yet.
+                reader?.let { cacheLatest(it) }
+            } catch (_: RuntimeException) {
+                clearLatest()
+            } finally {
+                frameGate.discardFastSamplesThrough(
+                    maxOf(latestImageSeq, lastCleanConsumedSeq), resumedAfterNanos
+                )
+                fastSubscription?.lastSampleNanos = null
+                // An old resume cannot unpause a newer capture.
+                cleanCapturePause.compareAndSet(pause, null)
             }
         }
     }
@@ -234,7 +228,7 @@ class ScreenCaptureManager(
                         if (pending?.continuation === request) {
                             try {
                                 reader?.let { cacheLatest(it) }
-                                finishFromLatest()
+                                finishFromLatest(timedOut = true)
                             } catch (_: RuntimeException) {
                                 finish(null)
                             }
@@ -320,31 +314,47 @@ class ScreenCaptureManager(
         reader = next
         readerGeometry = geometry
         clearLatest()
+        frameGate.onReaderChanged()
         previous?.let(::closeReader)
         return next
     }
 
     private fun cacheLatest(source: ImageReader): Boolean {
         val image = source.acquireLatestImage() ?: return false
+        val content = try {
+            image.rgbaPlane()?.content() ?: FrameContent.TRANSPARENT
+        } catch (error: RuntimeException) {
+            image.close()
+            throw error
+        }
+        if (content == FrameContent.TRANSPARENT) {
+            // Keep any usable fallback. An uninitialized surface isn't a black page.
+            image.close()
+            return false
+        }
         clearLatest()
         latestImage = image
+        latestContent = content
         latestImageSeq++
+        frameGate.onImage(content)
         return true
     }
 
-    private fun dispatchFastSample(ignoreThrottle: Boolean = false) {
+    private fun Image.rgbaPlane(): RgbaPlane? = planes.firstOrNull()?.let { plane ->
+        RgbaPlane.wrap(plane.buffer, width, height, plane.pixelStride, plane.rowStride)
+    }
+
+    private fun dispatchFastSample() {
         val subscription = fastSubscription ?: return
-        if (cleanCapturePaused.get()) return
+        if (cleanCapturePause.get() != null) return
         val capturedNanos = System.nanoTime()
         val last = subscription.lastSampleNanos
-        if (!ignoreThrottle && last != null && capturedNanos - last < subscription.intervalNanos) return
+        if (last != null && capturedNanos - last < subscription.intervalNanos) return
         val image = latestImage ?: return
+        if (!frameGate.canDispatchFastSample(latestImageSeq, image.timestamp, latestContent)) return
         val geometry = readerGeometry ?: return
-        val plane = image.planes.firstOrNull() ?: return
-        val sample = sampleRgbaPlane(
-            plane.buffer, image.width, image.height, plane.pixelStride, plane.rowStride
-        ) ?: return
-        if (released.get() || cleanCapturePaused.get() || fastSubscription !== subscription) return
+        val sample = image.rgbaPlane()?.sample() ?: return
+        if (released.get() || cleanCapturePause.get() != null || fastSubscription !== subscription) return
         subscription.lastSampleNanos = capturedNanos
         val frame = FastFrameSample(
             frameIdSeq.incrementAndGet(), capturedNanos, sample, image.width, image.height,
@@ -358,16 +368,20 @@ class ScreenCaptureManager(
         latestImage = null
     }
 
-    private fun finishFromLatest() {
+    private fun finishFromLatest(timedOut: Boolean = false) {
         val current = pending
         val frame = if (current != null && current.continuation.isActive && !released.get()) {
             latestImage?.let { image ->
+                if (current.waitForFreshFrame && !frameGate.canFinishCleanCapture(latestContent, timedOut)) return
+                val sample = requireNotNull(image.rgbaPlane()).sample()
                 val bitmap = copyPixels(image)
-                if (current.waitForFreshFrame) {
-                    lastCleanConsumedSeq = latestImageSeq
-                }
                 try {
-                    buildCapturedFrame(bitmap, current)
+                    buildCapturedFrame(bitmap, current, sample).also {
+                        if (current.waitForFreshFrame) {
+                            lastCleanConsumedSeq = latestImageSeq
+                            frameGate.onCleanFrameCaptured()
+                        }
+                    }
                 } catch (error: RuntimeException) {
                     bitmap.recycle()
                     throw error
@@ -379,7 +393,11 @@ class ScreenCaptureManager(
         finish(frame)
     }
 
-    private fun buildCapturedFrame(bitmap: Bitmap, request: PendingCapture): CapturedFrame {
+    private fun buildCapturedFrame(
+        bitmap: Bitmap,
+        request: PendingCapture,
+        sample: GrayscaleSample
+    ): CapturedFrame {
         val frameId = frameIdSeq.incrementAndGet()
         val timestampMs = System.currentTimeMillis()
         val captureWidth = bitmap.width
@@ -421,7 +439,8 @@ class ScreenCaptureManager(
         return CapturedFrame(
             bitmap = bitmap,
             meta = meta,
-            displayRotationDegrees = displayRotationDegrees
+            displayRotationDegrees = displayRotationDegrees,
+            captureSample = sample
         )
     }
 
