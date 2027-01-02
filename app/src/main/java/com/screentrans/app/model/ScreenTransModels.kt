@@ -188,7 +188,9 @@ data class TranslatorConfig(
     val earlyTranslationEnabled: Boolean = false,
     val repairTranslationEnabled: Boolean = false,
     /** Explicit opt-in for online-only screen translation and a bounded text-only recovery. */
-    val onlineOnlyEnabled: Boolean = false
+    val onlineOnlyEnabled: Boolean = false,
+    /** Opt-in. Only the built-in OpenAI-compatible page route can use this strategy. */
+    val fastTextEnabled: Boolean = false
 ) {
     /** The same effective policy is used by settings, frame routing and the final fallback gate. */
     val requiresOnlineTranslation: Boolean

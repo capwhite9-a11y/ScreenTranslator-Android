@@ -160,6 +160,10 @@
     <string name="history_context_detail">按对话轮次携带近几页已翻译正文，提升角色语气、代词与称谓连贯性。</string>
     <string name="history_max_pages_label">保留历史页数</string>
     <string name="history_pages_0">0 页（仅当前页）</string>
+    <string name="history_pages_1">1 页</string>
+    <string name="fast_text_title">快速文字模式</string>
+    <string name="fast_text_detail">仅发送确认后的文字，不附图。历史最多带 1 页，暂停自动提取术语和提前翻译。对白多时分两批并行，可能增加费用、触发限流或影响上下文连贯性。关闭后恢复原有设置。</string>
+    <string name="fast_text_status">快速文字模式已开启，翻译不附图。</string>
     <string name="history_pages_2">2 页</string>
     <string name="history_pages_3_recommended">3 页（推荐）</string>
     <string name="history_pages_5">5 页</string>
@@ -180,8 +184,8 @@
     <string name="glossary_status_with_warnings">已解析 %1$d 条词条（%2$s 格式），另有 %3$d 条提示：\n%4$s</string>
     <string name="glossary_status_warnings_only">未解析到有效词条，共 %1$d 条提示：\n%2$s</string>
     <string name="glossary_status_warnings_more">…另有 %1$d 条提示</string>
-    <string name="auto_glossary_title">边看边自动攒术语草稿（零额外请求）</string>
-    <string name="auto_glossary_detail">默认关闭。开启后随正式翻译顺带提取人名与专有名词进入待确认草稿箱，确认后才写入正式术语表。</string>
+    <string name="auto_glossary_title">自动提取术语（存为草稿）</string>
+    <string name="auto_glossary_detail">随翻译提取人名与专有名词，无需单独请求。审核后才加入术语表。开启时暂停「识别时提前翻译」。</string>
     <string name="glossary_draft_status_count">待确认术语草稿：%1$d 条</string>
     <string name="glossary_draft_review_button">审核草稿</string>
     <string name="glossary_draft_empty_toast">当前没有待确认的术语草稿</string>
@@ -201,7 +205,7 @@
     <string name="reader_glossary_accepted_toast">已写入正式术语表，后续翻译自动生效</string>
 
     <string name="vision_context_title">视觉辅助翻译（实验性）</string>
-    <string name="vision_privacy_hint">默认关闭。开启后，正式在线翻译会尝试发送裁剪并缩放的阅读区图片，可能产生额外费用。会排除系统栏和识别到的地址栏，无法确定裁剪范围时仅发送文字。图片仍可能包含未识别的界面内容，请避免在敏感页面开启。</string>
+    <string name="vision_privacy_hint">开启后，正式翻译会尝试发送裁剪并缩放的阅读区图片，可能增加耗时和费用。带图请求不读取文字缓存。会排除系统栏和识别到的地址栏，无法确定裁剪范围时仅发送文字。图片仍可能包含未识别的界面内容，请避免在敏感页面开启。</string>
     <string name="early_translation_title">识别时提前翻译</string>
     <string name="early_translation_detail">漫画模式下，可将初步识别、已通过过滤的正文提前发往当前接口。最终识别有变化时会重译，可能增加费用。视觉辅助或自动提取术语开启时停用。</string>
     <string name="online_only_title">仅用在线翻译</string>

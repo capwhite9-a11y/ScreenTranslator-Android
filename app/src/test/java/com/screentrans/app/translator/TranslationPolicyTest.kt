@@ -132,4 +132,24 @@ class TranslationPolicyTest {
             assertEquals(2, server.requestCount)
         }
     }
+
+    @Test fun speedSwitchAffectsTheActiveRouteOnlyAndKeepsOnlinePolicy() {
+        val context = Preferences()
+        val saved = strict.copy(visionContextEnabled = true, autoGlossaryExtractEnabled = true,
+            earlyTranslationEnabled = true, fastTextEnabled = true, historyMaxPages = 3)
+        TranslatorRegistry.saveConfig(context, saved)
+        assertEquals(saved, TranslatorRegistry.loadConfig(context))
+        val route = TranslatorRegistry.pageRoute(context, TranslatorRegistry.PROVIDER_AUTO)
+        assertFalse(route.config.visionContextEnabled)
+        assertFalse(route.config.autoGlossaryExtractEnabled)
+        assertFalse(route.config.earlyTranslationEnabled)
+        assertEquals(1, route.config.historyMaxPages)
+        assertFalse(route.allowsFallback(route.revision, saved))
+        TranslatorRegistry.saveConfig(context, saved.copy(fastTextEnabled = false))
+        val restored = TranslatorRegistry.pageRoute(context, TranslatorRegistry.PROVIDER_AUTO)
+        assertTrue(restored.config.visionContextEnabled)
+        assertTrue(restored.config.autoGlossaryExtractEnabled)
+        assertTrue(restored.config.earlyTranslationEnabled)
+        assertEquals(3, restored.config.historyMaxPages)
+    }
 }

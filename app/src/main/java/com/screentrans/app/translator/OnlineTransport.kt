@@ -67,7 +67,8 @@ internal class CompactPageIds private constructor(
 internal data class HttpSample(
     val startNs: Long, val endNs: Long, val headersNs: Long?, val count: Int,
     val stream: Boolean, val head: Boolean, val completed: Boolean, val idChars: Int,
-    val status: Int, val failure: String?
+    val status: Int, val failure: String?,
+    val uploadStarted: Boolean = false, val uploaded: Boolean = false
 )
 
 /** Share the safe client's pool, dispatcher, timeouts and DNS policy. */
@@ -83,6 +84,10 @@ internal class HttpTimings(
             @Volatile private var start: Long? = null
             @Volatile private var headers: Long? = null
             @Volatile private var status = 0
+            @Volatile private var uploading = false
+            @Volatile private var uploaded = false
+            override fun requestBodyStart(call: Call) { uploading = true }
+            override fun requestBodyEnd(call: Call, byteCount: Long) { uploaded = true }
             override fun callStart(call: Call) { start = System.nanoTime() }
             override fun responseHeadersEnd(call: Call, response: Response) {
                 headers = System.nanoTime()
@@ -93,7 +98,7 @@ internal class HttpTimings(
                 val begin = start ?: return
                 if (!finished.compareAndSet(false, true)) return
                 try {
-                    report(HttpSample(begin, end, headers, count, stream, head, ok, idChars, status, failure))
+                    report(HttpSample(begin, end, headers, count, stream, head, ok, idChars, status, failure, uploading, uploaded))
                 } catch (_: Exception) {
                     // An observation must not affect response handling.
                 }

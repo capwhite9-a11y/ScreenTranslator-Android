@@ -213,6 +213,7 @@ class ApiConfigActivity : AppCompatActivity() {
         extraHeadersInput.doAfterTextChanged { extraHeadersLayout.error = null }
         timeoutInput.doAfterTextChanged { timeoutLayout.error = null }
         testSampleInput.doAfterTextChanged { testSampleLayout.error = null }
+        fastTextSwitch.setOnCheckedChangeListener { _, _ -> updateSpeedOptions() }
         historyContextSwitch.setOnCheckedChangeListener { _, isChecked ->
             historyMaxPagesLayout.isVisible = isChecked
             chunkedHistoryRow.isVisible = isChecked
@@ -286,6 +287,7 @@ class ApiConfigActivity : AppCompatActivity() {
         visionContextSwitch.isChecked = saved.visionContextEnabled
         earlyTranslationSwitch.isChecked = saved.earlyTranslationEnabled
         repairTranslationSwitch.isChecked = saved.repairTranslationEnabled
+        fastTextSwitch.isChecked = saved.fastTextEnabled
         onlineOnlySwitch.isChecked = saved.onlineOnlyEnabled
 
         updateHistoryStatus()
@@ -295,7 +297,17 @@ class ApiConfigActivity : AppCompatActivity() {
         updateHttpWarning()
     }
 
+    // Retain the original preferences. The page route derives the effective settings.
+    private fun updateSpeedOptions() = with(binding) {
+        val normal = !fastTextSwitch.isChecked
+        visionContextSwitch.isEnabled = normal
+        autoGlossarySwitch.isEnabled = normal
+        earlyTranslationSwitch.isEnabled = normal
+        visionPrivacyHint.isVisible = normal
+    }
+
     private fun updateFieldVisibility() = with(binding) {
+        updateSpeedOptions()
         val isOpenAi = selectedProtocol == ApiProtocol.OPENAI_COMPAT
         val isCustom = selectedProtocol == ApiProtocol.CUSTOM_JSON
         authHeaderLayout.isVisible = selectedAuthMode == AuthMode.CUSTOM_HEADER
@@ -600,6 +612,7 @@ class ApiConfigActivity : AppCompatActivity() {
             visionContextEnabled = visionContextSwitch.isChecked,
             earlyTranslationEnabled = earlyTranslationSwitch.isChecked,
             repairTranslationEnabled = repairTranslationSwitch.isChecked,
+            fastTextEnabled = fastTextSwitch.isChecked,
             onlineOnlyEnabled = onlineOnlySwitch.isChecked
         )
     }
@@ -889,6 +902,7 @@ class ApiConfigActivity : AppCompatActivity() {
         visionContextSwitch.isChecked = defaults.visionContextEnabled
         earlyTranslationSwitch.isChecked = defaults.earlyTranslationEnabled
         repairTranslationSwitch.isChecked = defaults.repairTranslationEnabled
+        fastTextSwitch.isChecked = defaults.fastTextEnabled
         onlineOnlySwitch.isChecked = defaults.onlineOnlyEnabled
         updateHistoryStatus()
         updateGlossaryStatus(defaults.glossaryRawText)
@@ -930,6 +944,7 @@ class ApiConfigActivity : AppCompatActivity() {
         private const val MAX_GLOSSARY_WARNING_PREVIEW = 3
         private val HISTORY_PAGE_OPTIONS = listOf(
             HistoryPageOption(0, R.string.history_pages_0),
+            HistoryPageOption(1, R.string.history_pages_1),
             HistoryPageOption(2, R.string.history_pages_2),
             HistoryPageOption(3, R.string.history_pages_3_recommended),
             HistoryPageOption(5, R.string.history_pages_5)

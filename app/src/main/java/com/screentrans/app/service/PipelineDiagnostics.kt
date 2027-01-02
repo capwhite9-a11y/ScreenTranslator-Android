@@ -63,8 +63,10 @@ class PipelineDiagnostics(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val nanoClock: () -> Long = { System.nanoTime() }
 ) {
-    internal fun httpTimings(head: Boolean, task: Long, generation: Long, frame: Long, geometry: Long) =
+    internal fun httpTimings(head: Boolean, task: Long, generation: Long, frame: Long, geometry: Long,
+        page: PageHttpStatus? = null) =
         com.screentrans.app.translator.HttpTimings(head) { sample ->
+            page?.record(sample)
             val headers = sample.headersNs?.let { (it - sample.startNs) / 1_000L }
             val elapsed = (sample.endNs - sample.startNs) / 1_000L
             record(

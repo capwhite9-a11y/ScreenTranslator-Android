@@ -1205,6 +1205,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         if (!isStillValid()) return null
         val activeEngine = route.engine
         val activeConfig = route.config
+        val httpStatus = PageHttpStatus()
         val isOnlineTarget = activeEngine.id == TranslatorRegistry.PROVIDER_ONLINE
         val excludedBoxes = getFilterOverlayChromeBoxes()
         val previousFamily = lastTranslatedLanguageFamily
@@ -1236,7 +1237,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
             }
             if (stable.isEmpty() || !isStillValid()) return@offer false
             early.translation = TranslatorRegistry.beginEarly(
-                early.scope + diagnostics.httpTimings(true, taskId, generation, frame.meta.frameId, startGeometryVersion),
+                early.scope + diagnostics.httpTimings(true, taskId, generation, frame.meta.frameId, startGeometryVersion, httpStatus),
                 regions, stable, source, config.targetLang, config.providerId, activeConfig,
                 isStillValid, { timing ->
                     diagnostics.recordOnlineStage(timing, taskId, generation, frame.meta.frameId, startGeometryVersion)
@@ -1536,7 +1537,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
                             recordStage(PipelineDiagnostics.EVT_EARLY_TRANSLATION_JOIN, null, attempted,
                                 "hits=$hits,misses=" + (attempted - hits))
                         }
-                        val networkTimer = diagnostics.httpTimings(false, taskId, generation, frame.meta.frameId, startGeometryVersion)
+                        val networkTimer = diagnostics.httpTimings(false, taskId, generation, frame.meta.frameId, startGeometryVersion, httpStatus)
                         val batchResult = withContext((confirmed ?: EmptyCoroutineContext) + networkTimer) {
                             TranslatorRegistry.translateRegionsWithCache(
                                 context = this@TranslatorForegroundService,
@@ -1571,8 +1572,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
                 } catch (_: TranslationException.NotConfigured) {
                     throw IllegalStateException(getString(R.string.engine_not_ready))
                 } catch (error: TranslationException.NetworkError) {
-                    val safe = error.message?.takeIf(TranslationFeedback::isSafe)
-                    throw IllegalStateException(safe ?: TranslationFeedback.NETWORK_FAILED)
+                    throw IllegalStateException(TranslationFeedback.withTimeoutDetail(error.message, httpStatus.timeout))
                 } catch (_: Exception) {
                     throw IllegalStateException(TRANSLATION_FAILED)
                 }
@@ -1586,6 +1586,10 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         if (translationItems.isEmpty()) progressController.onStage(ScanProgressStage.TYPESETTING)
         val effectiveEngineLabel = outcome?.let { res ->
             val tags = buildList {
+                if (isOnlineTarget && activeConfig.protocol == ApiProtocol.OPENAI_COMPAT) {
+                    if (activeConfig.fastTextEnabled) add("快速文字")
+                    httpStatus.label()?.let { add(it) }
+                }
                 res.cacheLabel()?.let { add(it) }
                 if (res.historyPagesUsed > 0) add("历史${res.historyPagesUsed}页")
                 if (res.matchedGlossaryCount > 0) add("术语${res.matchedGlossaryCount}")

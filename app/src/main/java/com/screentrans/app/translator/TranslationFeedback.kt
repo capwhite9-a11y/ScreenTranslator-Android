@@ -10,6 +10,12 @@ internal object TranslationFeedback {
     const val NETWORK_FAILED = "翻译请求失败，请检查网络和接口设置"
     const val ONLINE_TIMEOUT = "在线 API 请求超时，请检查网络或增大超时时间"
 
+    enum class TimeoutStage(val label: String) {
+        GATEWAY("网关超时 504"), REQUEST("请求超时 408"),
+        READ("接收响应时超时"), WAIT("等待响应头时超时"),
+        WRITE("发送请求时超时"), CONNECT("发送前超时")
+    }
+
     private enum class OnlineFailure(val label: String) {
         TIMEOUT("在线翻译超时"),
         NETWORK("在线翻译网络连接失败"),
@@ -30,10 +36,20 @@ internal object TranslationFeedback {
         add(NETWORK_FAILED)
         add(ONLINE_TIMEOUT)
         addAll(offlineMessages)
+        for (stage in TimeoutStage.entries) add(timeoutMessage(stage))
         for (failure in OnlineFailure.entries) {
             add("${failure.label}，已保留原文，请重试")
             for (offline in offlineMessages) add("${failure.label}，$offline")
         }
+    }
+
+    private fun timeoutMessage(stage: TimeoutStage) =
+        "在线翻译超时（${stage.label}），已保留原文，请重试"
+
+    fun withTimeoutDetail(message: String?, stage: TimeoutStage?): String {
+        if (message == null || !isSafe(message)) return NETWORK_FAILED
+        return if (stage != null && message == "${OnlineFailure.TIMEOUT.label}，已保留原文，请重试")
+            timeoutMessage(stage) else message
     }
 
     fun isSafe(message: String): Boolean = message in allowed

@@ -528,7 +528,9 @@ class MainActivity : AppCompatActivity() {
                 !route.engine.isConfigured(config) -> R.string.engine_policy_incomplete
                 else -> R.string.engine_policy_online_only
             }
-            getString(R.string.engine_summary_online, config.protocol.displayName, detail) + "\n" + getString(policy)
+            getString(R.string.engine_summary_online, config.protocol.displayName, detail) + "\n" + getString(policy) +
+                if (config.fastTextEnabled && config.protocol == com.screentrans.app.model.ApiProtocol.OPENAI_COMPAT)
+                    "\n" + getString(R.string.fast_text_status) else ""
         } else {
             engineModeText.setText(R.string.engine_badge_offline)
             engineModeBadge.setCardBackgroundColor(getColor(R.color.mode_offline))

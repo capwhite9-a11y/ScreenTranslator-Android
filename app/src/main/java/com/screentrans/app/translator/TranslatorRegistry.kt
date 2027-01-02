@@ -148,7 +148,9 @@ object TranslatorRegistry {
         if (providerId != PROVIDER_OFFLINE && (isOnlineApiActive(onlineConfig, online) ||
                 onlineConfig.requiresOnlineTranslation)) {
             // 服务层在编码前读取这份配置。只调整本次运行时开关，保留用户保存的偏好。
-            val effectiveConfig = if (online is ConfigurableApiTranslator &&
+            val effectiveConfig = if (online is ConfigurableApiTranslator && FastTextPage.enabled(onlineConfig)) {
+                FastTextPage.effective(onlineConfig)
+            } else if (online is ConfigurableApiTranslator &&
                 onlineConfig.protocol == ApiProtocol.OPENAI_COMPAT && onlineConfig.visionContextEnabled &&
                 !ConfigurableApiTranslator.supportsVision(onlineConfig)
             ) {
@@ -227,6 +229,7 @@ object TranslatorRegistry {
             visionContextEnabled = prefs.getBoolean("$providerId.visionContextEnabled", defaults.visionContextEnabled),
             earlyTranslationEnabled = prefs.getBoolean("$providerId.earlyTranslationEnabled", defaults.earlyTranslationEnabled),
             repairTranslationEnabled = prefs.getBoolean("$providerId.repairTranslationEnabled", defaults.repairTranslationEnabled),
+            fastTextEnabled = prefs.getBoolean("$providerId.fastTextEnabled", defaults.fastTextEnabled),
             onlineOnlyEnabled = prefs.getBoolean("$providerId.onlineOnlyEnabled", defaults.onlineOnlyEnabled)
         )
     }
@@ -270,6 +273,7 @@ object TranslatorRegistry {
             .putBoolean("$id.visionContextEnabled", config.visionContextEnabled)
             .putBoolean("$id.earlyTranslationEnabled", config.earlyTranslationEnabled)
             .putBoolean("$id.repairTranslationEnabled", config.repairTranslationEnabled)
+            .putBoolean("$id.fastTextEnabled", config.fastTextEnabled)
             .putBoolean("$id.onlineOnlyEnabled", config.onlineOnlyEnabled)
             .apply()
         clearCache()
@@ -580,6 +584,7 @@ object TranslatorRegistry {
             field(config.structuredJsonOutput.toString())
             field(config.autoGlossaryExtractEnabled.toString())
             if (config.repairTranslationEnabled) field("repair-v2")
+            if (FastTextPage.enabled(config)) field("fast-text-v1")
             field(glossaryMode.id)
             field(glossaryFingerprint)
             glossary.toSortedMap().forEach { (key, value) ->
@@ -902,9 +907,11 @@ object TranslatorRegistry {
                 glossaryMode = effectiveGlossaryMode,
                 visionImageDataUrl = allowedVisionDataUrl
             )
+            val parallel = engine is ConfigurableApiTranslator && FastTextPage.enabled(config) &&
+                FastTextPage.shouldSplit(pendingItems)
             val timing = onStageTiming?.takeIf { engine.id == PROVIDER_ONLINE }
                 ?.let { OnlineBatchTiming(hitRegionIds.size, it, logicalBatchSize =
-                    pendingItems.size.takeIf { config.protocol == ApiProtocol.CUSTOM_JSON }) }
+                    pendingItems.size.takeIf { parallel || config.protocol == ApiProtocol.CUSTOM_JSON }) }
             // One network ID can stand for several identical OCR regions. Never fan out
             // to a blocked region, and never store previews in the cache or history.
             val previews = if (streamObserver != null && isOnlineOpenAi && engine is ConfigurableApiTranslator) {
@@ -947,10 +954,20 @@ object TranslatorRegistry {
                 // 只保留每次请求的用量。成功时最后一次即采用的版本。
                 val translated = if (engine is ConfigurableApiTranslator) {
                     val usageLock = Any()
+                    val usedByPart = mutableMapOf<String, Pair<Int, Int>>()
                     suspend fun send(part: TranslationRequest, sink: TranslationStreamObserver?): Result<List<String>> {
                         // The confirmed head and tail are disjoint. A failure in one must
                         // never consume the recovery allowance of the other.
-                        val recovery = if (onlineOnly) OnlineRecovery() else null
+                        val recovery = if (onlineOnly) OnlineRecovery(alreadySplit = parallel) else null
+                        val partKey = part.items.first().regionId
+                        fun recordUsage(payload: AssembledOpenAiPayload) = synchronized(usageLock) {
+                            attemptedVision = attemptedVision || payload.usedVision
+                            attemptedPages = maxOf(attemptedPages, payload.includedHistoryPages)
+                            usedVision = payload.usedVision
+                            usedByPart[partKey] = payload.includedHistoryPages to payload.matchedGlossaryCount
+                            usedPages = usedByPart.values.maxOf { it.first }
+                            usedTerms = usedByPart.values.maxOf { it.second }
+                        }
                         val first = engine.translateBatchWithContext(
                             request = part,
                             config = config,
@@ -960,15 +977,7 @@ object TranslatorRegistry {
                                 timing?.onAttempt(count)
                             },
                             streamObserver = sink
-                        ) { payload ->
-                            synchronized(usageLock) {
-                                attemptedVision = attemptedVision || payload.usedVision
-                                attemptedPages = maxOf(attemptedPages, payload.includedHistoryPages)
-                                usedVision = payload.usedVision
-                                usedPages = payload.includedHistoryPages
-                                usedTerms = payload.matchedGlossaryCount
-                            }
-                        }
+                        ) { payload -> recordUsage(payload) }
                         if (first.isSuccess || recovery == null) return first
                         return recovery.recover(first, part, isStillValid, { count, batches ->
                             timing?.onRecovery(count, batches)
@@ -986,18 +995,14 @@ object TranslatorRegistry {
                                     retried = true
                                     timing?.onAttempt(count)
                                 }
-                            ) { payload ->
-                                synchronized(usageLock) {
-                                    usedVision = false
-                                    usedPages = payload.includedHistoryPages
-                                    usedTerms = payload.matchedGlossaryCount
-                                }
-                            }
+                            ) { payload -> recordUsage(payload) }
                         }
                     }
                     val early = currentCoroutineContext()[EarlyTranslation.Confirmed]
                     withContext(repairBudget) {
-                        if (isOnlineOpenAi && early != null && config.earlyTranslationEnabled) {
+                        if (parallel) {
+                            FastTextPage.translate(pendingRequest, previews, ::send)
+                        } else if (isOnlineOpenAi && early != null && config.earlyTranslationEnabled) {
                             early.join(pendingRequest, config, historyGeneration, previews,
                                 verifySourceHistory = { head ->
                                     history.currentGeneration() == historyGeneration &&
