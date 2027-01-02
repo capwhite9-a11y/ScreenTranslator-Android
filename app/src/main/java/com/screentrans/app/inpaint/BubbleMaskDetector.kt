@@ -103,6 +103,53 @@ object BubbleMaskDetector {
         contentBounds: PixelBox? = null,
         otherRegionBoxes: List<PixelBox> = emptyList()
     ): BubbleAnalysis {
+        val first = detectInBounds(image, region, contentBounds, otherRegionBoxes)
+        // 大范围统计会把远处的网点和插图归入开口气泡。仅当外圈纹理导致拒绝时，
+        // 对连续的正文框再做一次独立检测，仍保留邻框、腐蚀和原字覆盖检查。
+        if (first.reason != "complex_bg:screentone_or_artwork_holes" &&
+            first.reason != "complex_bg:high_outer_jump_rate" &&
+            first.reason != "complex_bg:high_edge_density" &&
+            first.reason != "complex_bg:high_local_variance") return first
+        if (region.role != RegionRole.DIALOGUE && region.role != RegionRole.NARRATION) return first
+        val source = region.sourceBoundsInFrame
+        val local = source.expand(9, 9)
+        if (local.intersect(PixelBox(0, 0, image.width, image.height)) != local ||
+            (contentBounds != null && local.intersect(contentBounds) != local) ||
+            otherRegionBoxes.any { it.intersect(local) != null }) return first
+        val lines = region.sourceLineBoxesInFrame.ifEmpty { listOf(source) }
+        val vertical = region.orientation == TextOrientation.VERTICAL
+        if (lines.any { it.intersect(source) != it } ||
+            lines.sortedBy { if (vertical) it.left else it.top }.zipWithNext().any { (a, b) ->
+                (if (vertical) b.left - a.right else b.top - a.bottom) > 4
+            }) return first
+        val retry = detectInBounds(image, region.copy(sourceLineBoxesInFrame = listOf(source)), local, otherRegionBoxes)
+        val safe = retry.erodedMask ?: return first
+        if (retry.kind != BackgroundKind.SOLID_BUBBLE || retry.bgLuminance < 235f ||
+            retry.dominantColorRatio < 0.94f || retry.bgVariance > 20f ||
+            lines.any { line -> lineMaskOverlapRatio(safe, line) < 0.90 ||
+                !coversSourceInk(image, line, retry) { x, y -> safe.isInside(x, y) }
+            }) return first
+        // 紧裁时外圈可能落入原有的文字排除带。逐像素复核实际可写区域，
+        // 圆角外的线稿不计入白底，行间空隙也必须干净，框外保留足够的纯色采样带。
+        val border = source.expand(4, 4)
+        var clear = 0
+        for (y in local.top until local.bottom) for (x in local.left until local.right) {
+            if (!safe.isInside(x, y)) continue
+            val insideSource = x in source.left until source.right && y in source.top until source.bottom
+            if (insideSource && lines.any { x in it.left until it.right && y in it.top until it.bottom }) continue
+            if (maxChannelDiff(image.getPixel(x, y), retry.bgColor) > 20) return first
+            if (!insideSource && x in border.left until border.right && y in border.top until border.bottom) clear++
+        }
+        if (clear < (border.width * border.height - source.width * source.height) * 0.80f) return first
+        return retry.copy(cropReason = "local_solid_roi;" + retry.cropReason)
+    }
+
+    private fun detectInBounds(
+        image: ArgbImage,
+        region: TextRegion,
+        contentBounds: PixelBox?,
+        otherRegionBoxes: List<PixelBox>
+    ): BubbleAnalysis {
         val imageBounds = PixelBox(0, 0, image.width, image.height)
         val effectiveBounds = contentBounds?.intersect(imageBounds) ?: imageBounds
         val sourceBox = region.sourceBoundsInFrame.intersect(effectiveBounds)
@@ -1054,7 +1101,7 @@ object BubbleMaskDetector {
         val padX = maxOf(14, (lb.width * 0.25f).roundToInt()).coerceAtMost(40)
         val padY = maxOf(10, (lb.height * 0.35f).roundToInt()).coerceAtMost(24)
         val tightBounds = lb.expand(padX, padY).intersect(effectiveBounds) ?: return null
-        return detect(image, singleLineRegion, tightBounds, otherBoxes)
+        return detectInBounds(image, singleLineRegion, tightBounds, otherBoxes)
     }
 
     private fun BooleanArray.anyInRow(row: Int, width: Int): Boolean =

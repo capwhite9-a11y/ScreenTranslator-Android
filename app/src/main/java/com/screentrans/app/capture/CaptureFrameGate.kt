@@ -28,6 +28,16 @@ internal class CaptureFrameGate {
         FrameContent.VISIBLE -> true
     }
 
+    // Keep the normal wait on a new reader. Its first nonblank buffer can
+    // still be a startup surface while the projection is settling.
+    // Only the frame acquired while the UI was hidden is eligible. A missing
+    // or unrelated producer clock must take the ordinary fresh-frame path.
+    fun usableDuringHide(
+        hiddenAt: Long, imageTime: Long, now: Long, sequence: Long,
+        lastConsumed: Long, content: FrameContent
+    ): Boolean = !awaitingFirstCleanFrame && hiddenAt > 0L && imageTime > hiddenAt && imageTime <= now &&
+        sequence > lastConsumed && canFinishCleanCapture(content, timedOut = false)
+
     fun onCleanFrameCaptured() {
         awaitingFirstCleanFrame = false
     }

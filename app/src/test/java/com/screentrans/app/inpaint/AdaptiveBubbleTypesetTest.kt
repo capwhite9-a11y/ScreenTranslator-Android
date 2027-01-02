@@ -219,6 +219,17 @@ class AdaptiveBubbleTypesetTest {
         assertEquals(36..40, safe.widestVerticalSpanAt(18, threshold = 127))
     }
 
+    @Test fun inflatedSourceEstimateRetriesWithinTheExistingReadableFloor() {
+        val safe = mask(116, 156)
+        val text = "请把这句话完整地放进气泡里面并且保持清晰可读"
+        val result = layout(text, safe, preferVertical = true, sourcePx = 55f)
+        assertFalse(layout(text, safe, compact = false, sourcePx = 55f).fit)
+        assertInside(result, safe)
+        assertEquals(6.5f * density, result.minFontSizePx, 0.001f)
+        assertTrue(result.fontSizePx >= result.minFontSizePx)
+        assertEquals(text, result.lines.joinToString("") { it.text })
+    }
+
     @Test fun tooSmallForEvenCompactTextNeverReturnsPartialLines() {
         val result = layout(longDialogue.repeat(4), mask(45, 68), preferVertical = true)
         assertFalse(result.fit)
@@ -277,5 +288,20 @@ class AdaptiveBubbleTypesetTest {
         assertEquals(27f, MangaInPlaceEngine.estimateSourceGlyphPx(horizontal, 2f, 1.5f), 0.001f)
         val merged = horizontal.copy(sourceLineBoxesInFrame = emptyList())
         assertEquals(195f, MangaInPlaceEngine.estimateSourceGlyphPx(merged, 2f, 1.5f), 0.001f)
+    }
+
+    @Test fun adjacentBubbleReservesItsInkBeforeFinalLayout() {
+        val m = mask(200, 120)
+        fun render(occupied: List<PixelBox>) = BubbleTypesetter.typeset(
+            "明天", m, -1, 1.5f, { text, size -> text.length * size },
+            occupiedText = occupied
+        )
+        val ready = render(emptyList())
+        assertInside(ready, m)
+        val used = requireNotNull(ready.typesetBoundsInFrame)
+        val again = render(listOf(used))
+        assertTrue(!again.fit || requireNotNull(again.typesetBoundsInFrame).intersect(used) == null)
+        assertFalse(render(listOf(m.bounds)).fit)
+        assertEquals(ready, render(listOf(PixelBox(250, 0, 270, 200))))
     }
 }

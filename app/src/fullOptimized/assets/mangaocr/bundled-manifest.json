@@ -1,0 +1,57 @@
+{
+  "schemaVersion": 1,
+  "flavor": "full",
+  "sharedDetectorSha256": "3880171617a5f65304e260396c9db910238e08e00f8a392c78b72f5b83bc4007",
+  "sharedDetectorSizeBytes": 4837296,
+  "packs": [
+    {
+      "id": "ppocrv5-jp-zh-mobile",
+      "version": "5.0.2",
+      "family": "JP_ZH_EN",
+      "modelFormat": "ort",
+      "minEngineVersion": 1,
+      "scripts": [
+        "JAPANESE",
+        "CHINESE"
+      ],
+      "detectorAsset": "common/detector.ort",
+      "detectorSha256": "3880171617a5f65304e260396c9db910238e08e00f8a392c78b72f5b83bc4007",
+      "detectorSizeBytes": 4837296,
+      "recognizerAsset": "jp-zh/recognizer.ort",
+      "recognizerSha256": "cd46136dc0ff4b6fb1462fae368493aa4c57eee0de8db036156513df0787b369",
+      "recognizerSizeBytes": 16671376,
+      "vocabAsset": "jp-zh/vocab.txt",
+      "vocabSha256": "e5f8ca61ba03d3a247d06b013119982fa6de2bd48a846018b67bca57ffc56de1",
+      "vocabSizeBytes": 74014,
+      "configAsset": "jp-zh/config.json",
+      "configSha256": "fbed168350f9d5283bf30d679366a877d3f2499cd03d6b998bb449deafda18fd",
+      "configSizeBytes": 419,
+      "sizeBytes": 21583105,
+      "uniqueSizeBytes": 16745809
+    },
+    {
+      "id": "ppocrv5-ko-mobile",
+      "version": "5.0.2",
+      "family": "KO_EN",
+      "modelFormat": "ort",
+      "minEngineVersion": 1,
+      "scripts": [
+        "KOREAN"
+      ],
+      "detectorAsset": "common/detector.ort",
+      "detectorSha256": "3880171617a5f65304e260396c9db910238e08e00f8a392c78b72f5b83bc4007",
+      "detectorSizeBytes": 4837296,
+      "recognizerAsset": "ko/recognizer.ort",
+      "recognizerSha256": "226e0751e639792408b56fcec3716f71a9c178e4aace6f8d532bb8f47d23c5fa",
+      "recognizerSizeBytes": 13528832,
+      "vocabAsset": "ko/vocab.txt",
+      "vocabSha256": "bced5f0a26181e5b728e7468d4ff17459824bab39798a952932edacf9ef6533a",
+      "vocabSizeBytes": 47453,
+      "configAsset": "ko/config.json",
+      "configSha256": "da05f487ba330a7ca77c5a5f289241928b29429423bb62d8db8134d3ff264b3f",
+      "configSizeBytes": 416,
+      "sizeBytes": 18413997,
+      "uniqueSizeBytes": 13576701
+    }
+  ]
+}

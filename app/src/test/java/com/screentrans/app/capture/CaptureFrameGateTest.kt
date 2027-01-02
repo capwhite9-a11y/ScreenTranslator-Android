@@ -9,6 +9,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CaptureFrameGateTest {
+    @org.junit.Test fun onlyNewUsablePostHideFramesCanSkipTheWait() {
+        val gate = CaptureFrameGate()
+        fun ready(time: Long, seq: Long = 9L, content: FrameContent = FrameContent.VISIBLE, cut: Long = 100L) =
+            gate.usableDuringHide(cut, time, 200, seq, 8, content)
+        check(!ready(150))
+        check(!ready(150, content = FrameContent.BLACK))
+        gate.onCleanFrameCaptured()
+        check(ready(150))
+        check(!ready(0) && !ready(99) && !ready(100) && !ready(201))
+        check(!ready(150, 8) && !ready(150, cut = 0L))
+        check(!ready(150, content = FrameContent.TRANSPARENT))
+        check(ready(150, content = FrameContent.BLACK))
+        gate.onReaderChanged()
+        check(!ready(150))
+        check(!ready(150, content = FrameContent.BLACK))
+    }
+
     @Test
     fun coldCleanCaptureWaitsPastTransparentAndBlackBuffers() {
         val gate = CaptureFrameGate()

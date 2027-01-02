@@ -123,13 +123,14 @@ class SlidingTranslationHistory @JvmOverloads constructor(
         langPairKey: String,
         currentPageSignature: String? = null,
         maxPages: Int = defaultMaxPages,
-        tokenBudget: Int = defaultTokenBudget
+        tokenBudget: Int = defaultTokenBudget,
+        recordStats: Boolean = true
     ): List<TranslationHistoryTurn> {
         val normalizedLang = langPairKey.trim()
         val clampedMaxPages = maxPages.coerceIn(0, TranslatorConfig.MAX_HISTORY_PAGES)
         val clampedBudget = tokenBudget.coerceAtLeast(MIN_TOKEN_BUDGET)
         if (clampedMaxPages <= 0 || normalizedLang.isEmpty() || normalizedLang != activeLangPairKey) {
-            return trackSnapshot(emptyList())
+            return if (recordStats) trackSnapshot(emptyList()) else emptyList()
         }
 
         val excludedSig = currentPageSignature?.trim()?.takeIf { it.isNotEmpty() }
@@ -147,7 +148,7 @@ class SlidingTranslationHistory @JvmOverloads constructor(
         }
 
         selectedReversed.reverse()
-        return trackSnapshot(selectedReversed)
+        return if (recordStats) trackSnapshot(selectedReversed) else selectedReversed
     }
 
     private fun trackSnapshot(selected: List<TranslationHistoryTurn>): List<TranslationHistoryTurn> {

@@ -23,18 +23,20 @@ import com.screentrans.app.model.TypesetLine
 import com.screentrans.app.model.boxToPolygon
 import com.screentrans.app.ocr.TextOrientation
 import com.screentrans.app.translator.TranslationContentFilter
+import com.screentrans.app.translator.TranslatorRegistry
+import com.screentrans.app.translator.isTranslationPlaceholder
+import com.screentrans.app.translator.hasRunawayTranslation
+import com.screentrans.app.translator.translationDisplayIssue
 import java.lang.Character.UnicodeScript
 import java.text.Normalizer
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 
 /** 帧内只读快照。候选补丁通过译文、排版和覆盖检查后才能提交给渲染层。 */
 data class PreparedInPlaceRegion internal constructor(
@@ -211,58 +213,77 @@ object MangaInPlaceEngine {
         concurrency: Int = 2,
         maxPreparedBytes: Long = 24L * 1024 * 1024,
         screenMeta: FrameCaptureMetadata = meta,
+        onPrepared: (suspend (PreparedInPlaceRegion) -> Unit)? = null,
         isStillValid: () -> Boolean = { true }
+    ): Map<String, PreparedInPlaceRegion> = orderedPreparation(
+        regions, concurrency, maxPreparedBytes, onPrepared, isStillValid
+    ) { i ->
+        val context = currentCoroutineContext()
+        fun checkActive() {
+            context.ensureActive()
+            if (!isStillValid()) throw CancellationException("Stale preparation")
+        }
+        checkActive()
+        val region = regions[i]
+        val prepared = if (!TranslationContentFilter.shouldEraseRegion(region)) marker(region) else {
+            prepareRegion(image, meta, region, otherBoxes(regions, i), debugEnabled, density, screenMeta, ::checkActive)
+        }
+        checkActive()
+        prepared
+    }
+
+    /** Admit in source order, independent of worker completion order. Only a bounded
+     * set of workers may hold uncharged patch data. Never publish beyond the budget. */
+    internal suspend fun orderedPreparation(
+        regions: List<TextRegion>,
+        concurrency: Int,
+        maxPreparedBytes: Long,
+        onPrepared: (suspend (PreparedInPlaceRegion) -> Unit)?,
+        isStillValid: () -> Boolean,
+        prepare: suspend (Int) -> PreparedInPlaceRegion
     ): Map<String, PreparedInPlaceRegion> = coroutineScope {
         fun checkVersion() {
+            coroutineContext.ensureActive()
             if (!isStillValid()) throw CancellationException("Stale preparation")
         }
         val limit = concurrency.coerceIn(1, 3)
-        val permits = Semaphore(limit)
         val results = LinkedHashMap<String, PreparedInPlaceRegion>(regions.size)
+        val pending = ArrayDeque<Deferred<PreparedInPlaceRegion>>(limit)
+        var next = 0
         var remaining = maxPreparedBytes
-        // 有界窗口按输入顺序扣减预算，不让已完成的 Deferred 持有整页的临时图。
-        for (start in regions.indices step limit) {
-            currentCoroutineContext().ensureActive()
-            checkVersion()
-            val end = minOf(start + limit, regions.size)
-            if (remaining <= 0L) {
-                for (i in start until end) {
-                    val region = regions[i]
-                    results[region.regionId] = marker(region, deferred = TranslationContentFilter.shouldEraseRegion(region))
-                }
-                continue
-            }
-            val window = (start until end).map { i ->
-                async(Dispatchers.Default) {
-                    permits.withPermit {
-                        val context = currentCoroutineContext()
-                        context.ensureActive()
-                        val region = regions[i]
-                        checkVersion()
-                        val prepared = if (!TranslationContentFilter.shouldEraseRegion(region)) {
-                            marker(region)
-                        } else {
-                            prepareRegion(image, meta, region, otherBoxes(regions, i), debugEnabled, density, screenMeta) {
-                                context.ensureActive()
-                                checkVersion()
-                            }
-                        }
-                        currentCoroutineContext().ensureActive()
-                        prepared
-                    }
-                }
-            }.awaitAll()
-            for ((offset, prepared) in window.withIndex()) {
-                val bytes = prepared.retainedBytes()
-                results[prepared.regionId] = if (bytes > remaining) {
-                    remaining = 0L
-                    marker(regions[start + offset], deferred = true)
-                } else {
-                    remaining -= bytes
-                    prepared
-                }
+        fun fill() {
+            while (remaining > 0L && next < regions.size && pending.size < limit) {
+                checkVersion()
+                val index = next++
+                pending.addLast(async(Dispatchers.Default) { prepare(index) })
             }
         }
+        fill()
+        for (region in regions) {
+            checkVersion()
+            val candidate = if (remaining > 0L) pending.removeFirst().await() else null
+            checkVersion()
+            if (candidate == null) {
+                results[region.regionId] = marker(region, deferred = TranslationContentFilter.shouldEraseRegion(region))
+                continue
+            }
+            val cost = candidate.retainedBytes()
+            val admitted = cost <= remaining
+            remaining = if (admitted) remaining - cost else 0L
+            results[region.regionId] = if (admitted) candidate else marker(region, deferred = true)
+            if (remaining == 0L) {
+                // Structured scope waits for worker exit, including cooperative cancellation.
+                while (pending.isNotEmpty()) pending.removeFirst().cancel()
+            } else {
+                // Refill before the potentially suspending layout/preview callback.
+                fill()
+            }
+            if (admitted && candidate.patchResult != null) {
+                checkVersion()
+                onPrepared?.invoke(candidate)
+            }
+        }
+        checkVersion()
         results
     }
 
@@ -277,7 +298,8 @@ object MangaInPlaceEngine {
         density: Float,
         measureWidth: (String, Float) -> Float,
         lineHeight: (Float) -> Float,
-        preparationMeta: FrameCaptureMetadata = meta
+        preparationMeta: FrameCaptureMetadata = meta,
+        streamingPreview: Boolean = false
     ): InPlaceRenderFrame {
         val mapper = FrameCoordinateMapper(meta)
         val (originSx, originSy) = mapper.rawFramePointToScreen(0f, 0f)
@@ -289,6 +311,7 @@ object MangaInPlaceEngine {
         val contentBounds = meta.contentBoundsInFrame.intersect(imageBounds) ?: imageBounds
 
         val renderItems = ArrayList<InPlaceRenderItem>(regions.size)
+        val placedText = ArrayList<PixelBox>(regions.size)
         val compatBlocks = ArrayList<TranslatedOverlayBlock>(regions.size)
 
         for ((index, region) in regions.withIndex()) {
@@ -304,8 +327,12 @@ object MangaInPlaceEngine {
                 else -> prepareRegion(image, preparationMeta, region, otherBoxes(regions, index), debugEnabled, density, meta)
             }
             val result = finalizeRegion(
-                prepared, region, mapper, density, measureWidth, lineHeight, frameToScreenScaleX, frameToScreenScaleY
+                prepared, region, mapper, density, measureWidth, lineHeight, frameToScreenScaleX, frameToScreenScaleY,
+                placedText
             )
+            if (result.region.status == RegionStatus.TYPESET_READY) {
+                result.region.typesetBoundsInFrame?.let(placedText::add)
+            }
             val columns = region.columnBoxesInOrder.map { mapper.rawFrameBoxToScreen(it) }
             val item = if (debugEnabled) {
                 val roi = (result.region.bubbleBoundsInFrame ?: region.sourceBoundsInFrame)
@@ -352,6 +379,15 @@ object MangaInPlaceEngine {
             }
         }
 
+        fun frame() = InPlaceRenderFrame(
+            frameId = meta.frameId, meta = meta, engineLabel = engineLabel,
+            displayMode = displayMode, debugEnabled = debugEnabled,
+            items = renderItems, compatBlocks = compatBlocks
+        )
+        // Preview windows can only commit an atomic patch + typeset pair. Neighbors are
+        // unknown until the full frame arrives, so never plan text-only overlays here.
+        if (streamingPreview || regions.any { it.frameId != meta.frameId }) return frame()
+
         // Place captions last so later bubble repairs can never cover them.
         // Mode changes reuse this frame, so prepare the same protected captions in either mode.
         val occupied = renderItems.flatMap {
@@ -359,24 +395,35 @@ object MangaInPlaceEngine {
         }.toMutableList()
         for ((index, item) in renderItems.withIndex()) {
             val r = item.region
-            if (r.role != RegionRole.SFX_OR_DISPLAY ||
-                (r.status != RegionStatus.FALLBACK_COMPLEX_BG && r.status != RegionStatus.FALLBACK_UNRELIABLE_BUBBLE) ||
-                evaluateTextQualityGuard(r, r.backgroundKind, r.unrecognizedInkRatio) != null) continue
-            val caption = SfxCaption.place(item, image, contentBounds, meta, occupied, density, measureWidth, lineHeight)
-                ?: continue
+            if (r.status != RegionStatus.FALLBACK_COMPLEX_BG && r.status != RegionStatus.FALLBACK_UNRELIABLE_BUBBLE &&
+                r.status != RegionStatus.FALLBACK_TEXT_OVERFLOW) continue
+            val qualityIssue = evaluateTextQualityGuard(r, r.backgroundKind, r.unrecognizedInkRatio)
+            if (qualityIssue != null) {
+                renderItems[index] = item.copy(region = r.copy(
+                    status = RegionStatus.FALLBACK_UNRELIABLE_TEXT,
+                    fallbackReason = qualityIssue,
+                    diagnostics = r.diagnostics?.copy(outcomeDetail = qualityIssue, finalFontSizePx = 0f)
+                ))
+                continue
+            }
+            // 先保留已有的韩文效果字旁注。正文及其他效果字只在完整帧上安排，不进入增量擦字窗口。
+            val effect = if (r.role == RegionRole.SFX_OR_DISPLAY) {
+                SfxCaption.place(item, image, contentBounds, meta, occupied, density, measureWidth, lineHeight)
+            } else null
+            val caption = effect ?: NearbyCaption.place(
+                item, image, contentBounds, meta, occupied, density, measureWidth, lineHeight
+            ) { slot ->
+                renderItems.none { other ->
+                    other !== item && (slot.intersect(other.screenSourceBox) != null ||
+                        other.screenTypesetBox?.intersect(slot) != null || other.patchScreenBox?.intersect(slot) != null)
+                }
+            } ?: continue
             renderItems[index] = caption
             occupied.add(requireNotNull(caption.screenTypesetBox))
         }
 
-        return InPlaceRenderFrame(
-            frameId = meta.frameId,
-            meta = meta,
-            engineLabel = engineLabel,
-            displayMode = displayMode,
-            debugEnabled = debugEnabled,
-            items = renderItems,
-            compatBlocks = compatBlocks
-        )
+        // The last pass only needs geometry. Texture can veto erasing, never lettering.
+        return SupplementalTranslation.layout(frame(), density, measureWidth, lineHeight)
     }
 
     private fun crop(image: ArgbImage, box: PixelBox): ArgbImage {
@@ -425,7 +472,8 @@ object MangaInPlaceEngine {
         measureWidth: (String, Float) -> Float,
         lineHeight: (Float) -> Float,
         scaleX: Float,
-        scaleY: Float
+        scaleY: Float,
+        placedText: List<PixelBox> = emptyList()
     ): InPlaceRenderItem {
         val region = translatedRegion
         val sourcePolygon = region.sourcePolygonInFrame.ifEmpty { boxToPolygon(region.sourceBoundsInFrame) }
@@ -449,11 +497,23 @@ object MangaInPlaceEngine {
             )
         }
 
-        // 0. 在气泡检测和旁注之前保留未译出的短碎片，避免把水印或关闭图标重画为大字。
+        // Apply the same protection to streaming and final frames, including
+        // solid bubbles whose erase patch has already been prepared.
         val failed = region.status == RegionStatus.FALLBACK_TRANSLATION_FAILED || region.translatedText.isBlank()
-        if (failed || isUnchangedShortFragment(region)) {
-            val detail = if (failed) region.fallbackReason ?: "translation_empty_or_failed" else "译文与短原文一致，保留原画"
+        val placeholder = !failed && isTranslationPlaceholder(region.translatedText)
+        val onlineIssue = if (!failed && !placeholder && region.translationEngineId == TranslatorRegistry.PROVIDER_ONLINE) {
+            translationDisplayIssue(region.mergedSourceText.ifBlank { region.rawOcrText }, region.translatedText)
+        } else null
+        if (failed || placeholder || onlineIssue != null || isUnchangedShortFragment(region)) {
+            val detail = when {
+                failed -> region.fallbackReason ?: "translation_empty_or_failed"
+                placeholder -> "译文含大量占位符，保留原画"
+                onlineIssue != null -> onlineIssue
+                else -> "译文与短原文一致，保留原画"
+            }
             val updated = region.copy(
+                // Keep the raw response for diagnostics. Don't let a placeholder into cards or SSE either.
+                translatedText = if (placeholder) "" else region.translatedText,
                 bubbleBoundsInFrame = null,
                 bubbleMask = null,
                 glyphMask = null,
@@ -461,7 +521,12 @@ object MangaInPlaceEngine {
                 status = if (failed) RegionStatus.FALLBACK_TRANSLATION_FAILED else RegionStatus.FALLBACK_UNRELIABLE_TEXT,
                 fallbackReason = detail,
                 diagnostics = RegionDiagnostics(
-                    protectionReason = if (failed) "translation_failed" else "unchanged_short_fragment",
+                    protectionReason = when {
+                        failed -> "translation_failed"
+                        placeholder -> "translation_placeholder"
+                        onlineIssue != null -> "online_no_replacement"
+                        else -> "unchanged_short_fragment"
+                    },
                     minFontSizePx = minFontPx,
                     finalFontSizePx = 0f,
                     outcomeDetail = if (failed) "保留原文（翻译失败：$detail）" else detail
@@ -629,7 +694,9 @@ object MangaInPlaceEngine {
             // 修复后底色可能改变对比度，所有可能触发描边的路径都预留实际字号对应的线宽。
             reserveStroke = bubble.crossPanelGrouped || bubble.kind == BackgroundKind.LIGHT_GRADIENT,
             typesetLimits = bubble.typesetLimits,
-            measureInk = inkMeasurer()
+            occupiedText = placedText.filter { it.intersect(bubble.erodedMask.bounds) != null },
+            measureInk = inkMeasurer(),
+            preferInset = region.role == RegionRole.DIALOGUE
         )
         val layoutMinPx = typeset.minFontSizePx.takeIf { it > 0f } ?: minFontPx
         if (!typeset.fit || typeset.lines.none { it.text.isNotBlank() }) {
@@ -873,31 +940,10 @@ object MangaInPlaceEngine {
         }
 
         // 4. 异常失控重复幻觉（连续 4 次以上短语死循环，或极端暴涨）
-        if (hasRunawayRepetition(translatedNonWs) ||
-            (sourceNonWs.length >= 6 && translatedNonWs.length >= 80 && translatedNonWs.length > sourceNonWs.length * 8)
-        ) {
+        if (hasRunawayTranslation(sourceNonWs, translatedNonWs)) {
             return "译文出现异常重复或极端膨胀（疑似幻觉输出）"
         }
         return null
-    }
-
-    private fun hasRunawayRepetition(text: String): Boolean {
-        if (text.length < 12) return false
-        val maxUnit = minOf(12, text.length / 4)
-        for (unitLen in 2..maxUnit) {
-            val limit = text.length - unitLen * 4
-            for (start in 0..limit) {
-                var allMatch = true
-                for (rep in 1 until 4) {
-                    if (!text.regionMatches(start, text, start + rep * unitLen, unitLen)) {
-                        allMatch = false
-                        break
-                    }
-                }
-                if (allMatch) return true
-            }
-        }
-        return false
     }
 
     private fun kanaRatio(text: String): Float {

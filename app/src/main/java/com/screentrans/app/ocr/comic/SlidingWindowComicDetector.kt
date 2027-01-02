@@ -11,6 +11,7 @@ import com.screentrans.app.model.PixelBox
 import com.screentrans.app.ocr.checkOcrFrame
 import com.screentrans.app.ocr.model.ModelLease
 import kotlin.math.roundToInt
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -43,10 +44,25 @@ class SlidingWindowComicDetector(
             else contentBounds
         // Keep toolbar pixels out of detector inputs, even on centred pages:
         // clipping its predictions afterwards cannot recover missed text.
-        val windows = planDetectionWindows(page, targetInputSize = fixedSize, topLeftPad = topLeftPad)
+        val planned = planDetectionWindows(page, targetInputSize = fixedSize, topLeftPad = topLeftPad)
         val bubbleThreshold = minOf(config.scoreThreshold, config.ctdBlockScoreThreshold)
         val bubbleCandidates = mutableListOf<Candidate>()
         val lineCandidates = mutableListOf<Candidate>()
+        val retry = coroutineContext[ComicRetryFrame]
+        val allowDetail = retry?.allowSmallPrint == true && tier == ThermalTier.NORMAL &&
+            script == OcrScript.JAPANESE && config.detectorOutputMode == "dbnet" &&
+            config.recognizerOutputIsProbabilities && fixedSize == null &&
+            planned.singleOrNull()?.inputSize == 640 && page.height >= SmallPrint.SIZE && page.width >= 640
+        val rectangular = runner as? RectangularDetectorRunner
+        val dense = allowDetail && lease.source == com.screentrans.app.ocr.model.ModelSource.BUNDLED &&
+            rectangular != null && config.detectorNormalization == "imagenet" &&
+            config.detectorInputSize == 640 && workspace.x.low.size >= DETAIL_SIDE &&
+            page.height >= DETAIL_SIDE && page.width < page.height
+        val windows = if (dense) {
+            listOf(planDetectionWindows(page, DETAIL_SIDE, topLeftPad).single().compact())
+        } else planned
+        val canRefine = allowDetail && !dense && workspace.x.low.size >= SmallPrint.SIZE
+        var refine = false
         for (window in windows) {
             checkOcrFrame(isStillValid)
             val input = fillLetterboxNchw(
@@ -55,8 +71,11 @@ class SlidingWindowComicDetector(
                 channelOrder = config.detectorChannelOrder
             )
             checkOcrFrame(isStillValid)
-            val output = runner.run(input, window.inputSize, tier.threadCount, lease)
+            val output = if (dense) {
+                requireNotNull(rectangular).runRect(input, window.inputWidth, window.inputHeight, tier.threadCount, lease)
+            } else runner.run(input, window.inputSize, tier.threadCount, lease)
             checkOcrFrame(isStillValid)
+            if (canRefine) refine = SmallPrint.needsDetail(output, window.inputSize)
             for (i in 0 until output.count) {
                 val score = output.scores[i]
                 val threshold = if (output.classIds[i] == 1) bubbleThreshold else config.scoreThreshold
@@ -82,13 +101,71 @@ class SlidingWindowComicDetector(
         val lines = if (script == OcrScript.KOREAN && config.detectorOutputMode == "dbnet" &&
             config.maxEdgeReOcrPerFrame > 0 && tier == ThermalTier.NORMAL) {
             GlowLettering.refine(image, page, rawLines, isStillValid)
+        } else if (dense) {
+            rawLines.map { hint ->
+                val b = hint.bounds
+                val span = maxOf(b.width, b.height)
+                if (span !in 8..16 || minOf(b.width, b.height) * 2 < span ||
+                    (hint.confidence ?: 0f) < 0.73f) return@map hint
+                // Preserve a small isolated glyph cut through by downsampling.
+                val pad = (span * .55f).roundToInt()
+                val search = b.expand(pad, pad).intersect(page) ?: return@map hint
+                if (rawLines.any { it !== hint && it.bounds.intersect(search) != null }) return@map hint
+                var n = 0
+                var left = b.left
+                var top = b.top
+                var right = b.right
+                var bottom = b.bottom
+                for (y in search.top until search.bottom) for (x in search.left until search.right) {
+                    val color = image.pixels[y * image.width + x]
+                    val tone = ((color shr 8) and 255)
+                    if (tone >= 150) continue
+                    if (x == search.left || x == search.right - 1 ||
+                        y == search.top || y == search.bottom - 1) return@map hint
+                    if (x >= b.left && x < b.right && y >= b.top && y < b.bottom) continue
+                    n++
+                    left = minOf(left, x)
+                    right = maxOf(right, x + 1)
+                    top = minOf(top, y)
+                    bottom = maxOf(bottom, y + 1)
+                }
+                if (n < 4) hint else {
+                    val expanded = PixelBox(left - 1, top - 1, right + 1, bottom + 1).intersect(page) ?: b
+                    // Preserve the original geometry for masking. An expanded
+                    // recognition crop is not evidence for extra erasure.
+                    hint.copy(bounds = expanded)
+                }
+            }
         } else rawLines
         checkOcrFrame(isStillValid)
+        // Keep this outside the primary detector result. A second scale must
+        // not change NMS, column joins, language probes or the primary crop.
+        if (refine && thermalProvider.currentTier() == ThermalTier.NORMAL) {
+            val detail = planDetectionWindows(page, SmallPrint.SIZE, topLeftPad).single()
+            val input = fillLetterboxNchw(image, detail, workspace, config.detectorNormalization, config.detectorChannelOrder)
+            checkOcrFrame(isStillValid)
+            val out = runner.run(input, detail.inputSize, tier.threadCount, lease)
+            checkOcrFrame(isStillValid)
+            val extra = mutableListOf<DetectorLineHint>()
+            for (i in (0 until out.count).sortedByDescending { out.scores[it] }) {
+                val score = out.scores[i]
+                if (out.classIds[i] != 0 || !score.isFinite() || score < maxOf(.90f, config.scoreThreshold)) continue
+                val box = mapInputBoxToFrame(out.lefts[i], out.tops[i], out.rights[i], out.bottoms[i], detail, page)
+                    ?: continue
+                if (!SmallPrint.plausible(box, detail, lines) || !SmallPrint.plausible(box, detail, extra)) continue
+                extra.add(DetectorLineHint(box, confidence = score, glyphMask = out.extractMask(box, detail)))
+                if (extra.size == SmallPrint.MAX_LINES) break
+            }
+            checkOcrFrame(isStillValid)
+            retry!!.smallPrint = extra
+        } else refine = false
         lastTelemetry = B2DetectorTelemetry(
-            windows.size, bubbles.size, lines.size, tier, (System.nanoTime() - start) / 1_000_000
+            windows.size + (if (refine) 1 else 0), bubbles.size, lines.size, tier, (System.nanoTime() - start) / 1_000_000
         )
         ComicDetectorHints(bubbles, lines)
     }
+
+    private companion object { const val DETAIL_SIDE = 1024 }
 
     private data class Candidate(val box: PixelBox, val score: Float, val mask: Mask2D? = null)
 
@@ -107,14 +184,14 @@ class SlidingWindowComicDetector(
         val prob = textMaskProb ?: return null
         if (maskWidth <= 0 || maskHeight <= 0 || maskWidth.toLong() * maskHeight > prob.size) return null
         // Project frame pixel centers into the probability grid before selecting the nearest cell.
-        fun cell(offset: Int, pad: Float, size: Int) =
-            (((offset + 0.5f) * window.scale + pad) * size / window.inputSize).toInt().coerceIn(0, size - 1)
+        fun cell(offset: Int, pad: Float, size: Int, extent: Int) =
+            (((offset + 0.5f) * window.scale + pad) * size / extent).toInt().coerceIn(0, size - 1)
 
-        val xs = IntArray(box.width) { cell(box.left + it - window.cropBox.left, window.padX, maskWidth) }
+        val xs = IntArray(box.width) { cell(box.left + it - window.cropBox.left, window.padX, maskWidth, window.inputWidth) }
         val alpha = ByteArray(box.width * box.height)
         var dest = 0
         for (y in box.top until box.bottom) {
-            val row = cell(y - window.cropBox.top, window.padY, maskHeight) * maskWidth
+            val row = cell(y - window.cropBox.top, window.padY, maskHeight, window.inputHeight) * maskWidth
             for (x in xs) {
                 val p = prob[row + x]
                 alpha[dest++] = if (p > 0f) (p.coerceAtMost(1f) * 255).roundToInt().toByte() else 0

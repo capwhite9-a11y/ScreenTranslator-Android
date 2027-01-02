@@ -15,6 +15,8 @@ internal object TranslationFeedback {
         NETWORK("在线翻译网络连接失败"),
         PARSE("在线译文解析失败"),
         AUTH("在线接口认证失败"),
+        REFUSED("在线接口拒绝了请求"),
+        LIMIT("在线接口已限流"),
         OTHER("在线翻译失败")
     }
 
@@ -26,24 +28,35 @@ internal object TranslationFeedback {
         add(ONLINE_TIMEOUT)
         addAll(offlineMessages)
         for (failure in OnlineFailure.entries) {
+            add("${failure.label}，已保留原文，请重试")
             for (offline in offlineMessages) add("${failure.label}，$offline")
         }
     }
 
     fun isSafe(message: String): Boolean = message in allowed
 
-    fun fallbackFailure(online: Throwable?, offline: Throwable): TranslationException.NetworkError {
-        val failure = when (online) {
-            null, is TranslationException.ParseError -> OnlineFailure.PARSE // 包括条数不匹配
+    private fun classify(online: Throwable?): OnlineFailure =
+        when (online) {
+            is TranslationException.ParseError -> if (online.refused) OnlineFailure.REFUSED else OnlineFailure.PARSE
+            null -> OnlineFailure.PARSE // 包括条数不匹配
             is TranslationException.NetworkError ->
                 if (online.message == ONLINE_TIMEOUT) OnlineFailure.TIMEOUT else OnlineFailure.NETWORK
             is TranslationException.ApiError -> when (online.httpCode) {
                 401, 403 -> OnlineFailure.AUTH
+                429 -> OnlineFailure.LIMIT
                 408, 504 -> OnlineFailure.TIMEOUT
                 else -> OnlineFailure.OTHER
             }
             else -> OnlineFailure.OTHER
         }
+
+    fun failureCode(online: Throwable?): String = classify(online).name
+
+    fun onlineOnlyFailure(online: Throwable?): TranslationException.NetworkError =
+        TranslationException.NetworkError("${classify(online).label}，已保留原文，请重试")
+
+    fun fallbackFailure(online: Throwable?, offline: Throwable): TranslationException.NetworkError {
+        val failure = classify(online)
         val reason = offline.message?.takeIf { it in offlineMessages } ?: OFFLINE_FAILED
         return TranslationException.NetworkError("${failure.label}，$reason")
     }

@@ -35,8 +35,36 @@ data class B2FrameTelemetry(
     val bucketCount: Int = 0,
     val paddingSavingsPercent: Int = 0,
     val edgeReOcrCount: Int = 0,
-    val thermalLabel: String = ""
+    val thermalLabel: String = "",
+    val recognition: RecognitionWork = RecognitionWork()
 )
+
+/** Aggregate only. Never put recognized text, positions or image fingerprints in diagnostics. */
+data class RecognitionWork(
+    val runs: Int = 0,
+    val inputs: Int = 0,
+    val reused: Int = 0,
+    val maxWidth: Int = 0,
+    val windows: Int = 0,
+    val inferenceNs: Long = 0,
+    val decodeNs: Long = 0,
+    val retryNs: Long = 0,
+    val retryRuns: Int = 0,
+    val slowestRunNs: Long = 0
+) {
+    operator fun plus(other: RecognitionWork) = RecognitionWork(
+        runs + other.runs, inputs + other.inputs, reused + other.reused,
+        maxOf(maxWidth, other.maxWidth), windows + other.windows,
+        inferenceNs + other.inferenceNs, decodeNs + other.decodeNs,
+        retryNs + other.retryNs, retryRuns + other.retryRuns, maxOf(slowestRunNs, other.slowestRunNs)
+    )
+
+    // Retry is a subset of inference, not an additive stage.
+    fun diagnosticFields(): String = if (runs == 0) "" else
+        ",recRuns=$runs,recInputs=$inputs,recReuse=$reused,recMaxW=$maxWidth,recWindows=$windows" +
+            ",recInferMs=${inferenceNs / 1_000_000},recDecodeMs=${decodeNs / 1_000_000}" +
+            ",recRetryMs=${retryNs / 1_000_000},recRetryRuns=$retryRuns,recSlowMs=${slowestRunNs / 1_000_000}"
+}
 
 object B2DiagnosticsFormatter {
     private const val KB = 1024L

@@ -17,7 +17,8 @@ internal class TranslationFrameScheduler(
     private val readerOpen: () -> Boolean,
     private val smartMode: () -> Boolean,
     private val syncSampling: () -> Unit,
-    private val onProbeError: () -> Unit
+    private val onProbeError: () -> Unit,
+    private val cancelPreview: () -> Unit = {}
 ) {
     // 即使取消了请求，也要等上一帧的 ML Kit 释放位图。
     private val pipeline = Mutex()
@@ -80,6 +81,8 @@ internal class TranslationFrameScheduler(
     }
 
     fun cancelFrame() {
+        // Remove partial windows synchronously, without waiting for a blocked network read.
+        cancelPreview()
         val old = frame
         if (manual?.generation == coordinator.currentContentVersion()) {
             coordinator.invalidatePendingWork("manual_cancelled")

@@ -305,7 +305,7 @@ class OnlineLatencyOptimizationTest {
         val end = timings.last()
         assertEquals(2, timings.size)
         assertTrue(requireNotNull(end.durationMs) >= 0)
-        assertEquals(OnlineRequestStageTiming("API_RESPONSE_RECEIVED", 1, end.durationMs, 1, 2, true), end)
+        assertEquals(OnlineRequestStageTiming("API_RESPONSE_RECEIVED", 1, end.durationMs, 1, 2, true, attemptedItems = 2), end)
         assertFalse(timings.toString().contains(SECRET))
         assertFalse(timings.toString().contains(current.text))
         assertFalse(timings.toString().contains("你好"))
@@ -324,6 +324,7 @@ class OnlineLatencyOptimizationTest {
         assertTrue(result.usedOfflineFallback)
         assertEquals(listOf("API_REQUEST_START", "API_RESPONSE_RECEIVED"), timings.map { it.phase })
         assertFalse(timings.last().success)
+        assertEquals("AUTH", timings.last().failureKind)
         assertEquals(1, timings.last().attemptCount)
         assertFalse(timings.toString().contains(SECRET))
     }
@@ -364,6 +365,7 @@ class OnlineLatencyOptimizationTest {
         assertEquals(2, timings.size)
         assertEquals(2, timings.last().attemptCount)
         assertEquals(2, timings.last().itemCount)
+        assertEquals(2, timings.last().attemptedItems)
         assertTrue(timings.last().success)
         assertNull(timings.first().durationMs)
     }

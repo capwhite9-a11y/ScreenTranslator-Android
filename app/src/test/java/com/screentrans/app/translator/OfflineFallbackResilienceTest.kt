@@ -25,6 +25,38 @@ class OfflineFallbackResilienceTest {
         assertEquals(100L, currentTime)
     }
 
+    @Test fun onlineFailureChecksOnlyInstalledModelsAndNeverStartsADownload() = runTest {
+        var downloads = 0
+        prepareOfflineModels({ true }, installedModelsOnly = true) { downloads++ }
+        for (brokenCheck in listOf(false, true)) {
+            val failure = runCatching {
+                prepareOfflineModels({
+                    if (brokenCheck) error("model query failed")
+                    false
+                }, installedModelsOnly = true) { downloads++ }
+            }.exceptionOrNull()
+            assertTrue(failure is TranslationException.NetworkError)
+            assertEquals(TranslationFeedback.MODEL_UNAVAILABLE, failure?.message)
+        }
+        assertEquals(0, downloads)
+        assertEquals(0L, currentTime)
+        prepareOfflineModels({ false }) { downloads++ }
+        assertEquals(1, downloads)
+    }
+
+    @Test fun onlineFailureHasOneShortBudgetAndOuterCancellationWins() = runTest {
+        val ready = withOfflineFallbackBudget { Result.success(listOf("译文")) }
+        assertEquals(listOf("译文"), ready.getOrThrow())
+        val timeout = withOfflineFallbackBudget { awaitCancellation() }.exceptionOrNull()
+        assertEquals(TranslationFeedback.OFFLINE_TIMEOUT, timeout?.message)
+        assertEquals(2_000L, currentTime)
+        val cancelled = withTimeoutOrNull(50L) {
+            withOfflineFallbackBudget { awaitCancellation() }
+        }
+        assertNull(cancelled)
+        assertEquals(2_050L, currentTime)
+    }
+
     @Test fun localCheckAndDownloadTimeoutReturnNetworkErrorsWithinBudget() = runTest {
         val check = runCatching {
             prepareOfflineModels({ awaitCancellation() }) { error("Unexpected download") }

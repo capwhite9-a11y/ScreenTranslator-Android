@@ -49,12 +49,22 @@ enum class RegionStatus(val label: String) {
     /** 已提交补丁与中文绘制（不代表擦除质量已外部目视验净） */
     TYPESET_READY("已提交原位嵌字"),
     SFX_CAPTION("效果字旁注（保留原画）"),
+    BODY_CAPTION("正文旁注（保留原画）"),
+    OUTLINED_TRANSLATION("原位描边（未擦原字）"),
     FALLBACK_UNRELIABLE_BUBBLE("保留原文（气泡边界不可靠）"),
     FALLBACK_COMPLEX_BG("保留原文（复杂背景/线稿保护）"),
     FALLBACK_TEXT_OVERFLOW("保留原文（气泡空间不足，见全文）"),
     FALLBACK_UNRELIABLE_TEXT("保留原文（文本/译文质量不可靠）"),
     FALLBACK_TRANSLATION_FAILED("保留原文（翻译失败）"),
-    FILTERED_NON_BODY("已过滤非正文（未送译）")
+    FILTERED_NON_BODY("已过滤非正文（未送译）");
+
+    val isCaption: Boolean get() = this == SFX_CAPTION || this == BODY_CAPTION
+
+    val isTextOnly: Boolean get() = isCaption || this == OUTLINED_TRANSLATION
+
+    // 兼容模式下正文走卡片，保留既有的效果字旁注。
+    fun drawsTextIn(mode: DisplayMode): Boolean =
+        this == SFX_CAPTION || (mode == DisplayMode.MANGA_INPLACE && (this == TYPESET_READY || isTextOnly))
 }
 
 /**

@@ -1,5 +1,6 @@
 package com.screentrans.app.ocr.comic
 
+import com.screentrans.app.ocr.RecognitionWork
 import com.screentrans.app.ocr.model.ModelLease
 import java.io.Closeable
 import org.json.JSONException
@@ -87,6 +88,11 @@ data class DetectorTensorOutput(
     val maskHeight: Int = 0
 )
 
+/** Explicit opt-in. Square-only, fixed-size and CTD runners retain their original contract. */
+internal interface RectangularDetectorRunner : DetectorTensorRunner {
+    fun runRect(inputNchw: FloatArray, width: Int, height: Int, threads: Int, lease: ModelLease): DetectorTensorOutput
+}
+
 interface DetectorTensorRunner : Closeable {
     fun run(inputNchw: FloatArray, inputSize: Int, threads: Int, lease: ModelLease): DetectorTensorOutput
     override fun close() {}
@@ -115,7 +121,8 @@ data class B2BatchTelemetry(
     val paddingSavingsPercent: Int = 0,
     val edgeReOcrCount: Int = 0,
     val thermalTier: ThermalTier = ThermalTier.NORMAL,
-    val recognizerMs: Long = 0L
+    val recognizerMs: Long = 0L,
+    val recognition: RecognitionWork = RecognitionWork()
 )
 
 data class B2DetectorTelemetry(

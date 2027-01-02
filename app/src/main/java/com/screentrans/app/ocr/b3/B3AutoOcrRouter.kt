@@ -1,5 +1,6 @@
 package com.screentrans.app.ocr.b3
 
+import com.screentrans.app.ocr.RecognitionWork
 import com.screentrans.app.model.ArgbImage
 import com.screentrans.app.model.ComicDetectorHints
 import com.screentrans.app.model.DetectorLineHint
@@ -19,6 +20,8 @@ import com.screentrans.app.ocr.comic.GlowLettering
 import com.screentrans.app.ocr.comic.ReaderViewport
 import com.screentrans.app.ocr.comic.ComicRetryFrame
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.CancellationException
+import kotlin.coroutines.coroutineContext
 import com.screentrans.app.ocr.checkOcrFrame
 import kotlin.math.ln
 
@@ -45,7 +48,8 @@ data class B3RecognitionOutput(
     val paddingSavingsPercent: Int = 0,
     val edgeReOcrCount: Int = 0,
     val packId: String = "",
-    val packVersion: String = ""
+    val packVersion: String = "",
+    val recognition: RecognitionWork = RecognitionWork()
 )
 
 interface B3ModelDriver {
@@ -451,7 +455,7 @@ class B3AutoOcrRouter(
         val autoMeta = if (bounds == meta.contentBoundsInFrame) meta else meta.copy(contentBoundsInFrame = bounds)
         // Samples, probes and remaining lines share a single retry cap, even when
         // a page switch dispatches another model. Never carry the budget across frames.
-        val retries = ComicRetryFrame(bounds)
+        val retries = ComicRetryFrame(bounds).apply { allowSmallPrint = !config.lowMemoryMode }
         return withContext(retries) {
             if (b2Families.size == 1) {
                 routeSingleB2Family(image, autoMeta, choice, b2Families.single(), targetLang, config, isStillValid, retries)
@@ -561,6 +565,7 @@ class B3AutoOcrRouter(
             bucketCount = recOut.bucketCount,
             paddingSavingsPercent = recOut.paddingSavingsPercent,
             edgeReOcrCount = recOut.edgeReOcrCount,
+            recognition = recOut.recognition,
             thermalLabel = detection.thermalLabel
         )
         return B3RouteResult(regions, mapAssessments(regions, assessments), summary, stats)
@@ -636,11 +641,18 @@ class B3AutoOcrRouter(
         }
 
         retries.neighbors = lines.map { it.bounds }
-        val recOut = driver.recognizeLines(image, lines, family, isStillValid)
+        val preview = PrimaryPreview()
+        val recOut = recognizePrimary(image, meta, lines, family, detection.hints, targetLang,
+            config, prior.dominantLanguage, isStillValid, retries, preview)
         checkOcrFrame(isStillValid)
         check(recOut.texts.size == lines.size) { "B3 OCR batch length mismatch" }
 
-        val regions = buildRegions(image, meta, lines, recOut.texts, family.primaryOcrScript(), detection.hints, isStillValid)
+        val telemetry = RecognitionTelemetryAccumulator().apply { add(recOut) }
+        val allLines = lines.toMutableList()
+        val allTexts = recOut.texts.toMutableList()
+        if (retries.smallPrint.isNotEmpty() && family == OcrModelFamily.JP_ZH_EN) preview.tryOnce(allTexts)
+        readSmallPrint(image, family, retries, allLines, allTexts, telemetry, isStillValid)
+        val regions = buildRegions(image, meta, allLines, allTexts, family.primaryOcrScript(), detection.hints, isStillValid)
         val (dominant, assessments, votes) = B3LanguageClassifier.assessPage(
             regions.map { it.mergedSourceText },
             targetLang,
@@ -664,13 +676,14 @@ class B3AutoOcrRouter(
             buildStatusText(choice, dominant, isMixed)
         )
         val stats = buildComicFrameStats(
-            rawBlockCount = detection.hints.lines.size.coerceAtLeast(lines.size),
-            rawLineCount = recOut.texts.size,
+            rawBlockCount = detection.hints.lines.size.coerceAtLeast(allLines.size),
+            rawLineCount = allTexts.size,
             detectorMs = detection.detectorMs,
-            recognizerMs = recOut.recognizerMs,
-            bucketCount = recOut.bucketCount,
-            paddingSavingsPercent = recOut.paddingSavingsPercent,
-            edgeReOcrCount = recOut.edgeReOcrCount,
+            recognizerMs = telemetry.recognizerMs,
+            bucketCount = telemetry.bucketCount,
+            paddingSavingsPercent = telemetry.averagePaddingSavings(),
+            edgeReOcrCount = telemetry.edgeReOcrCount,
+            recognition = telemetry.recognition,
             thermalLabel = detection.thermalLabel
         )
         return B3RouteResult(regions, mapAssessments(regions, assessments), summary, stats)
@@ -866,7 +879,9 @@ class B3AutoOcrRouter(
             primaryFamily = hotPrimary
             var secondaryFamily = oppositeB2Family(primaryFamily)
 
-            val priOut = driver.recognizeLines(image, lines, primaryFamily, isStillValid)
+            val preview = PrimaryPreview()
+            val priOut = recognizePrimary(image, meta, lines, primaryFamily, detection.hints,
+                targetLang, config, prior.dominantLanguage, isStillValid, retries, preview)
             checkOcrFrame(isStillValid)
             check(priOut.texts.size == lines.size) { "B3 primary batch length mismatch" }
             telemetryAcc.add(priOut)
@@ -1017,6 +1032,7 @@ class B3AutoOcrRouter(
                         .filter { it !in probeSet }
                         .take(remainingBudget)
                     if (extraSuspicious.isNotEmpty()) {
+                        preview.tryOnce(finalTexts)
                         val secOut = driver.recognizeLines(
                             image,
                             extraSuspicious.map { lines[it] },
@@ -1039,6 +1055,7 @@ class B3AutoOcrRouter(
             } else if (config.mixedScriptEnabled && !config.lowMemoryMode && suspiciousIndices.isNotEmpty()) {
                 val toReOcr = suspiciousIndices.take(config.maxSecondaryReOcrLines.coerceAtLeast(0))
                 if (toReOcr.isNotEmpty()) {
+                    preview.tryOnce(finalTexts)
                     val secOut = driver.recognizeLines(
                         image,
                         toReOcr.map { lines[it] },
@@ -1058,8 +1075,16 @@ class B3AutoOcrRouter(
                     }
                 }
             }
+            if (!switchedThisPage && retries.smallPrint.isNotEmpty() && primaryFamily == OcrModelFamily.JP_ZH_EN) {
+                preview.tryOnce(finalTexts)
+            }
         }
 
+        if (retries.smallPrint.isNotEmpty() && primaryFamily == OcrModelFamily.JP_ZH_EN) {
+            val expanded = lines.toMutableList()
+            readSmallPrint(image, primaryFamily, retries, expanded, finalTexts, telemetryAcc, isStillValid)
+            lines = expanded
+        }
         val regions = buildRegions(
             image = image,
             meta = meta,
@@ -1109,9 +1134,135 @@ class B3AutoOcrRouter(
             bucketCount = telemetryAcc.bucketCount,
             paddingSavingsPercent = telemetryAcc.averagePaddingSavings(),
             edgeReOcrCount = telemetryAcc.edgeReOcrCount,
+            recognition = telemetryAcc.recognition,
             thermalLabel = detection.thermalLabel
         )
         return B3RouteResult(regions, mapAssessments(regions, assessments), summary, stats)
+    }
+
+    // Only append validated supplemental reads after the language decision.
+    private suspend fun readSmallPrint(
+        image: ArgbImage,
+        family: OcrModelFamily,
+        retries: ComicRetryFrame,
+        lines: MutableList<DetectorLineHint>,
+        texts: MutableList<String>,
+        telemetry: RecognitionTelemetryAccumulator,
+        isStillValid: () -> Boolean
+    ) {
+        val detail = retries.smallPrint
+        if (detail.isEmpty() || family != OcrModelFamily.JP_ZH_EN) return
+        checkOcrFrame(isStillValid)
+        val out = driver.recognizeLines(image, detail, family, isStillValid)
+        checkOcrFrame(isStillValid)
+        check(out.texts.size == detail.size) { "B3 OCR detail batch length mismatch" }
+        telemetry.add(out)
+        for (i in detail.indices) if (out.texts[i].isNotBlank()) {
+            lines += detail[i]
+            texts += out.texts[i]
+        }
+    }
+
+    /** A single page-local retry, invoked only before confirmed extra OCR work. A
+     * language probe must finish first and a family switch invalidates this preview. */
+    private class PrimaryPreview {
+        var offer: (suspend (List<String>) -> Unit)? = null
+
+        suspend fun tryOnce(texts: List<String>) {
+            val action = offer ?: return
+            offer = null
+            action(texts)
+        }
+    }
+
+    /** Only observe the primary pass. A cold language probe, re-read or supplemental crop
+     * is never a separate outbound page. The callback cannot change recognition decisions. */
+    private suspend fun recognizePrimary(
+        image: ArgbImage, meta: FrameCaptureMetadata, lines: List<DetectorLineHint>,
+        family: OcrModelFamily, hints: ComicDetectorHints, target: LangCode, config: B3RouterConfig,
+        prior: DetectedRegionLanguage, isStillValid: () -> Boolean, frame: ComicRetryFrame,
+        preview: PrimaryPreview
+    ): B3RecognitionOutput {
+        val listener = coroutineContext[EarlyOcrRead]
+        if (listener == null || lines.size < 3 || config.lowMemoryMode) {
+            return driver.recognizeLines(image, lines, family, isStillValid)
+        }
+        val readings = MutableList(lines.size) { "" }
+        val nonBody = topBarLineBoxes(lines, meta.contentBoundsInFrame)
+        val detail = frame.smallPrint.map { it.bounds }
+        suspend fun propose(texts: List<String>, pending: List<PixelBox>, trusted: Set<PixelBox>? = null) {
+            checkOcrFrame(isStillValid)
+            val regions = buildRegions(image, meta, lines, texts, family.primaryOcrScript(), hints, isStillValid)
+                .filter { region ->
+                    if (!EarlyOcrRead.separated(region, pending) || !EarlyOcrRead.separated(region, detail)) {
+                        return@filter false
+                    }
+                    val boxes = region.sourceLineBoxesInFrame
+                    if (trusted != null) {
+                        boxes.isNotEmpty() && boxes.all { it in trusted }
+                    } else {
+                        // A lone line overlapping another column can still join that column
+                        // as later buckets change grouping. Wait for the complete primary pass.
+                        val lone = boxes.singleOrNull()
+                        lone == null || lines.none { it.bounds != lone && it.bounds.intersect(lone) != null }
+                    }
+                }
+            if (regions.isEmpty()) return
+            val (_, assessments, _) = B3LanguageClassifier.assessPage(
+                regions.map { it.mergedSourceText }, target, config.smartSkipTargetEnabled,
+                prior, topBarRegionIndices(regions, nonBody)
+            )
+            checkOcrFrame(isStillValid)
+            if (listener.offer(regions, mapAssessments(regions, assessments), family)) frame.onBucket = null
+        }
+        frame.onBucket = bucket@{ hintsForBatch, script, delta ->
+            if (delta.isEmpty() || hintsForBatch != lines || script != family.primaryOcrScript()) return@bucket
+            checkOcrFrame(isStillValid)
+            try {
+                var changed = false
+                for ((index, text) in delta) {
+                    if (index !in lines.indices || lines[index].bounds in nonBody ||
+                        looksSuspiciousForLine(text, family, lines[index].bounds) ||
+                        !hasNativeScriptHit(text, family)) continue
+                    readings[index] = text
+                    changed = true
+                }
+                if (!changed) return@bucket
+                propose(readings, lines.indices.filter { readings[it].isBlank() }.map { lines[it].bounds })
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // This optional shortcut must not quarantine a working model.
+                frame.onBucket = null
+            }
+        }
+        return try {
+            val output = driver.recognizeLines(image, lines, family, isStillValid)
+            if (frame.onBucket != null && readings.any { it.isNotBlank() }) {
+                preview.offer = { texts ->
+                    try {
+                        // Full readings guide grouping only. Never promote an untrusted line,
+                        // an ambiguous duplicate box or a line changed by secondary recognition.
+                        val trusted = mutableSetOf<PixelBox>()
+                        val excluded = mutableSetOf<PixelBox>()
+                        for (i in lines.indices) {
+                            val box = lines[i].bounds
+                            if (readings[i].isNotBlank() && readings[i] == texts[i]) trusted += box
+                            else excluded += box
+                        }
+                        trusted.removeAll(excluded)
+                        if (trusted.isNotEmpty()) propose(texts, emptyList(), trusted)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // Leave all processing to the final plan.
+                    }
+                }
+            }
+            output
+        } finally {
+            frame.onBucket = null
+        }
     }
 
     private suspend fun buildRegions(
@@ -1522,7 +1673,8 @@ class B3AutoOcrRouter(
         bucketCount: Int,
         paddingSavingsPercent: Int,
         edgeReOcrCount: Int,
-        thermalLabel: String
+        thermalLabel: String,
+        recognition: RecognitionWork = RecognitionWork()
     ): OcrFrameStats = OcrFrameStats(
         rawBlockCount = rawBlockCount,
         rawLineCount = rawLineCount,
@@ -1535,6 +1687,7 @@ class B3AutoOcrRouter(
             bucketCount = bucketCount,
             paddingSavingsPercent = paddingSavingsPercent,
             edgeReOcrCount = edgeReOcrCount,
+            recognition = recognition,
             thermalLabel = thermalLabel
         )
     )
@@ -1569,6 +1722,7 @@ class B3AutoOcrRouter(
     )
 
     private class RecognitionTelemetryAccumulator {
+        var recognition = RecognitionWork()
         var recognizerMs: Long = 0L
         var bucketCount: Int = 0
         var edgeReOcrCount: Int = 0
@@ -1576,6 +1730,7 @@ class B3AutoOcrRouter(
         private var savingsCount: Int = 0
 
         fun add(output: B3RecognitionOutput) {
+            recognition += output.recognition
             recognizerMs += output.recognizerMs
             bucketCount += output.bucketCount
             edgeReOcrCount += output.edgeReOcrCount

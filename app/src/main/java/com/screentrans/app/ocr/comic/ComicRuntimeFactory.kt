@@ -253,7 +253,12 @@ object ComicRuntimeFactory {
         defaultMaxSessions: Int
     ) : Closeable {
         private val cache = LruSessionCache(defaultMaxSessions) { modelFile, threads ->
-            OrtReflectionSession.open(modelFile, intraOpThreads = threads, useXnnpack = true)
+            // The four-core x86_64 detector runs faster with ORT CPU. Leave recognizers,
+            // reduced-thread sessions and other architectures on their existing path.
+            val useCpuDetector = this is OrtDetectorTensorRunner && threads == 4 &&
+                Runtime.getRuntime().availableProcessors() == 4 &&
+                android.os.Build.SUPPORTED_ABIS?.firstOrNull() == "x86_64"
+            OrtReflectionSession.open(modelFile, intraOpThreads = threads, useXnnpack = !useCpuDetector)
         }
 
         protected fun <T> withSession(
@@ -271,22 +276,26 @@ object ComicRuntimeFactory {
 
     private class OrtDetectorTensorRunner(
         private val bundles: BundleConfigCache
-    ) : CachedOrtSessionRunner(DETECTOR_MAX_SESSIONS), DetectorTensorRunner {
+    ) : CachedOrtSessionRunner(DETECTOR_MAX_SESSIONS), RectangularDetectorRunner {
         override fun run(
             inputNchw: FloatArray,
             inputSize: Int,
             threads: Int,
             lease: ModelLease
+        ): DetectorTensorOutput = runRect(inputNchw, inputSize, inputSize, threads, lease)
+
+        override fun runRect(
+            inputNchw: FloatArray, width: Int, height: Int, threads: Int, lease: ModelLease
         ): DetectorTensorOutput {
             val bundle = bundles.resolveBundle(lease)
             val config = bundles.resolveConfig(lease)
             val outputs = withSession(bundle.detectorModel, threads) { session ->
                 session.runSingleFloatInput(
                     inputData = inputNchw,
-                    inputShape = longArrayOf(1L, 3L, inputSize.toLong(), inputSize.toLong())
+                    inputShape = longArrayOf(1L, 3L, height.toLong(), width.toLong())
                 )
             }
-            return decodeDetectorOutputs(outputs, inputSize, config)
+            return decodeDetectorOutputs(outputs, maxOf(width, height), config)
         }
 
         override fun close() {

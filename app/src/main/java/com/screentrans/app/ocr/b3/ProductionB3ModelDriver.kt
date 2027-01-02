@@ -136,6 +136,7 @@ class ProductionB3ModelDriver(
             bucketCount = stage.bucketCount,
             paddingSavingsPercent = stage.paddingSavingsPercent,
             edgeReOcrCount = stage.edgeReOcrCount,
+            recognition = stage.recognition,
             packId = stage.packId,
             packVersion = stage.packVersion
         )

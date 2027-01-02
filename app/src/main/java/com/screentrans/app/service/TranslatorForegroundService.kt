@@ -65,6 +65,10 @@ import com.screentrans.app.ocr.b3.B3PageRouteSummary
 import com.screentrans.app.ocr.b3.B3RouterConfig
 import com.screentrans.app.ocr.b3.DetectedRegionLanguage
 import com.screentrans.app.ocr.b3.OcrModelFamily
+import com.screentrans.app.ocr.b3.EarlyOcrRead
+import com.screentrans.app.overlay.canYieldInvisibleFrameTo
+import com.screentrans.app.translator.EarlyTranslation
+import kotlin.coroutines.EmptyCoroutineContext
 import com.screentrans.app.ocr.b3.ProductionB3ModelDriver
 import com.screentrans.app.ocr.b3.RegionLanguageAssessment
 import com.screentrans.app.ocr.b3.RegionTranslationDecision
@@ -107,6 +111,7 @@ import kotlin.math.ceil
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.plus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -254,12 +259,15 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     private var session = TranslatorSessionConfig()
     private var lastRenderFrame: InPlaceRenderFrame? = null
     private var lastCapturedMeta: FrameCaptureMetadata? = null
+    private var streamingTaskId: Long? = null
+    @Volatile
     private var lastCleanCapturedMeta: FrameCaptureMetadata? = null
     private val scheduler = TranslationFrameScheduler(
         scope, coordinator,
         readerOpen = { FullTextReaderBridge.isReaderOpen || regionSelector != null },
         smartMode = { session.isSmartIdleMode },
         syncSampling = { syncFastSampling() },
+        cancelPreview = ::clearStreamingPreview,
         onProbeError = {
             diagnostics.record(
                 kind = AutoTranslateCoordinator.EVT_PROBE_SKIP,
@@ -532,6 +540,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     }
 
     private fun refreshDisplayedFramePresentation() {
+        clearStreamingPreview()
         val current = lastRenderFrame ?: return
         val enableDebug = session.debugOverlayEnabled
         updateDisplayedFrame(current.copy(
@@ -907,10 +916,17 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         }
     }
 
-    private fun renderScanProgress(stage: ScanProgressStage) {
+    private var feedbackJob: Job? = null
+
+    private fun renderScanProgress(stage: ScanProgressStage) =
+        renderScanLabel(stage.label.takeUnless { stage == ScanProgressStage.HIDDEN })
+
+    private fun renderScanLabel(label: String?) {
+        feedbackJob?.cancel()
+        feedbackJob = null
         pillGraceJob?.cancel()
         pillGraceJob = null
-        if (stage == ScanProgressStage.HIDDEN) {
+        if (label == null) {
             progressPill.hide()
             // 合成帧可能晚于窗口显隐，宽限结束时即使没有重绘也要更新探测缓存。
             pillGraceJob = scope.launch {
@@ -919,7 +935,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
                 refreshProbeExclusions()
             }
         } else {
-            progressPill.showStage(stage.label)
+            progressPill.showStage(label)
         }
         refreshProbeExclusions()
     }
@@ -1057,21 +1073,28 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         try {
             capture.setCleanCapturePaused(true)
             pendingFastProbe.set(null)
+            // A manual retry may arrive while the previous page's feedback is still visible.
+            dismissFeedback()
             ball.setVisibleForCapture(false)
             overlay.setVisibleForCapture(false)
+            val hiddenAt = System.nanoTime()
             refreshProbeExclusions()
+            // Keep the compositor settling interval. A newer buffer produced
+            // during it can already be the final frame of a static page.
             delay(120L)
             if (FullTextReaderBridge.isReaderOpen || startVer != coordinator.currentContentVersion()) return null
             refreshProbeGeometry()
             return capture.captureFrameWithMeta(
                 waitForFreshFrame = true,
-                safeScreenBounds = requireNotNull(cachedProbeGeometry).safeScreenBounds
+                safeScreenBounds = requireNotNull(cachedProbeGeometry).safeScreenBounds,
+                hiddenAtNanos = hiddenAt
             )?.also {
                 lastCapturedMeta = it.meta
                 lastCleanCapturedMeta = it.meta
                 diagnostics.recordStageTiming(
                     PipelineDiagnostics.EVT_CAPTURE_READY, captureTask?.taskId ?: 0L, startVer,
                     durationMs = SystemClock.elapsedRealtime() - captureStart,
+                    detail = "duringHide=${it.capturedDuringHide},timedOut=${it.waitedForTimeout}",
                     frameId = it.meta.frameId, geometryVersion = coordinator.currentGeometryVersion()
                 )
             }
@@ -1133,6 +1156,21 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         frame: CapturedFrame,
         taskId: Long,
         generation: Long
+    ): OverlayRenderPayload<InPlaceRenderFrame>? = coroutineScope {
+        val early = FrameEarlyWork(this)
+        try {
+            processFrame(frame, taskId, generation, early)
+        } finally {
+            early.translation?.cancel()
+        }
+    }
+
+    private class FrameEarlyWork(val scope: CoroutineScope) {
+        @Volatile var translation: EarlyTranslation? = null
+    }
+
+    private suspend fun processFrame(
+        frame: CapturedFrame, taskId: Long, generation: Long, early: FrameEarlyWork
     ): OverlayRenderPayload<InPlaceRenderFrame>? {
         progressController.onStage(ScanProgressStage.RECOGNIZING)
         val startGeometryVersion = coordinator.currentGeometryVersion()
@@ -1153,8 +1191,52 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
             ensureActive()
             MangaInPlaceEngine.readFramePixels(frame.bitmap)
         }
-        val isStillValid: () -> Boolean = { coordinator.isTaskValid(generation, startGeometryVersion) }
+        val apiRevision = TranslatorRegistry.configurationRevision
+        val isStillValid: () -> Boolean = {
+            apiRevision == TranslatorRegistry.configurationRevision &&
+                coordinator.isTaskValid(generation, startGeometryVersion) && lastCleanCapturedMeta?.frameId == frame.meta.frameId
+        }
         if (!isStillValid()) return null
+        val (activeEngine, activeConfig) = TranslatorRegistry.resolveActiveEngine(this, config.providerId)
+        val isOnlineTarget = activeEngine.id == TranslatorRegistry.PROVIDER_ONLINE
+        val excludedBoxes = getFilterOverlayChromeBoxes()
+        val previousFamily = lastTranslatedLanguageFamily
+        val canStartEarly = isOnlineTarget && activeConfig.earlyTranslationEnabled &&
+            activeConfig.protocol == ApiProtocol.OPENAI_COMPAT && !activeConfig.visionContextEnabled &&
+            !activeConfig.autoGlossaryExtractEnabled && snipeFrameBox == null &&
+            config.displayMode == DisplayMode.MANGA_INPLACE && !config.debugOverlayEnabled
+        val observer = if (!canStartEarly) null else EarlyOcrRead offer@{ regions, assessments, family ->
+            if (early.translation != null || !isStillValid() ||
+                shouldResetHistoryOnLanguageFamilyChange(previousFamily, family)) return@offer true
+            // Same reading area, overlay exclusion, language skip and outbound filtering as the final page.
+            val filtered = TranslationContentFilter.filterRegionsForTranslation(
+                regions = regions, meta = frame.meta, excludedOverlayBoxes = excludedBoxes,
+                isOnlineTarget = true, image = frameArgb
+            )
+            val planned = B3TranslationBatchPlanner.plan(filtered, assessments, config.sourceChoice, true)
+            val source = when (family) {
+                OcrModelFamily.JP_ZH_EN -> LangCode.JA
+                OcrModelFamily.KO_EN -> LangCode.KO
+                else -> return@offer true
+            }
+            val stable = planned.translatableItems.filter { item ->
+                assessments[item.regionId]?.effectiveSourceLang == source &&
+                    item.text.count(Char::isLetter) >= 2 &&
+                    item.text.any { ch ->
+                        if (source == LangCode.JA) ch in 'ぁ'..'ゖ' || ch in 'ァ'..'ヺ'
+                        else ch in '가'..'힣'
+                    }
+            }
+            if (stable.isEmpty() || !isStillValid()) return@offer false
+            early.translation = TranslatorRegistry.beginEarly(
+                early.scope + diagnostics.httpTimings(true, taskId, generation, frame.meta.frameId, startGeometryVersion),
+                regions, stable, source, config.targetLang, config.providerId, activeConfig,
+                isStillValid, { timing ->
+                    diagnostics.recordOnlineStage(timing, taskId, generation, frame.meta.frameId, startGeometryVersion)
+                }
+            )
+            early.translation != null
+        }
         val routeResult = try {
             suspend fun recognizeOffline() = withContext(Dispatchers.Default) {
                 routeFrameSafely(
@@ -1184,7 +1266,9 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
                     isStillValid = isStillValid,
                     offlineFallback = ::recognizeOffline
                 )
-                if (onlineOcrConfig.isUsable()) withContext(Dispatchers.IO) { recognize() } else recognize()
+                if (onlineOcrConfig.isUsable()) withContext(Dispatchers.IO) { recognize() }
+                else if (observer != null) withContext(observer) { recognize() }
+                else recognize()
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -1210,6 +1294,8 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
                 if (telemetry != null) {
                     if (telemetry.detectorMs > 0L) append(",detMs=").append(telemetry.detectorMs)
                     if (telemetry.recognizerMs > 0L) append(",recMs=").append(telemetry.recognizerMs)
+                    append(",edgeRetries=").append(telemetry.edgeReOcrCount)
+                    append(telemetry.recognition.diagnosticFields())
                     if (telemetry.fallbackReason != B2FallbackReason.NONE) {
                         append(",fb=").append(telemetry.fallbackReason.code)
                     }
@@ -1233,9 +1319,6 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         }
         if (recognizedRegions.isEmpty()) return null
 
-        val (activeEngine, activeConfig) = TranslatorRegistry.resolveActiveEngine(this, config.providerId)
-        val isOnlineTarget = activeEngine.id == TranslatorRegistry.PROVIDER_ONLINE
-        val excludedBoxes = getFilterOverlayChromeBoxes()
         val filterResult = withContext(Dispatchers.Default) {
             ensureActive()
             TranslationContentFilter.filterRegionsForTranslation(
@@ -1269,6 +1352,34 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         )
         val density = (if (::displayContext.isInitialized) displayContext else this)
             .resources.displayMetrics.density
+        // Both paths run on Default and use separate Paint instances with identical font metrics.
+        fun render(
+            regions: List<TextRegion>, prepared: Map<String, PreparedInPlaceRegion>?,
+            label: String, presentation: TranslatorSessionConfig, streamingPreview: Boolean = false
+        ): InPlaceRenderFrame {
+            val measurePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
+            val measureWidth: (String, Float) -> Float = { text, sizePx ->
+                measurePaint.textSize = sizePx
+                measurePaint.measureText(text)
+            }
+            val lineHeight: (Float) -> Float = { sizePx ->
+                measurePaint.textSize = sizePx
+                val fm = measurePaint.fontMetrics
+                ceil(maxOf(fm.bottom - fm.top, 1.25f * sizePx))
+            }
+            return if (prepared != null) {
+                MangaInPlaceEngine.finalizeRenderFrameFromPrepared(
+                    frameArgb, frame.meta, regions, prepared, label, presentation.displayMode,
+                    presentation.debugOverlayEnabled, density, measureWidth, lineHeight,
+                    streamingPreview = streamingPreview
+                )
+            } else {
+                MangaInPlaceEngine.buildRenderFrameFromArgb(
+                    frameArgb, frame.meta, regions, label, presentation.displayMode,
+                    presentation.debugOverlayEnabled, density, measureWidth, lineHeight
+                )
+            }
+        }
         val currentFamily = routeResult.summary.translationHistoryFamily()
         val (outcome, prepared) = if (translationItems.isEmpty()) {
             lastEmptyWasAllTargetSkipped = b3Plan.skippedTargetCount > 0
@@ -1303,13 +1414,78 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
                 TranslatorRegistry.clearTranslationHistory()
                 lastTranslatedLanguageFamily = null
             }
+            val stream = if (isOnlineTarget && activeConfig.protocol == ApiProtocol.OPENAI_COMPAT &&
+                config.displayMode == DisplayMode.MANGA_INPLACE && !config.debugOverlayEnabled &&
+                !overlay.isShowingOverlay() && b3Plan.batches.size == 1
+            ) {
+                val expected = BubbleVersion(generation, startGeometryVersion, frame.meta.frameId)
+                val streamStart = SystemClock.elapsedRealtime()
+                var shown = 0
+                var previewEpoch = 0L
+                streamingTaskId = taskId
+                StreamingBubbleSession(
+                    expected, displayRegions,
+                    currentVersion = {
+                        // Read all live state immediately before adding a window on Main.
+                        val cleanId = lastCleanCapturedMeta?.frameId
+                        if (streamingTaskId != taskId || cleanId == null || !isStillValid() ||
+                            scanBallVisibility.cleanCaptureInProgress || FullTextReaderBridge.isReaderOpen ||
+                            regionSelector != null || session.displayMode != DisplayMode.MANGA_INPLACE ||
+                            session.debugOverlayEnabled
+                        ) null else BubbleVersion(coordinator.currentGeneration(), coordinator.currentGeometryVersion(), cleanId)
+                    },
+                    layout = { region, patch ->
+                        render(listOf(region), mapOf(region.regionId to patch), activeEngine.displayName, config,
+                            streamingPreview = true)
+                    },
+                    append = { bubble ->
+                        // No visible slices means there was no fast page-clear callback.
+                        // Drop only a stale, textless capture. Keep any visible page and reader.
+                        if (shown == 0 && !overlay.isShowingOverlay() &&
+                            lastRenderFrame?.canYieldInvisibleFrameTo(bubble.frameId) == true
+                        ) {
+                            lastRenderFrame = null
+                            overlay.clearBlocks()
+                        }
+                        overlay.appendStreamingBubble(bubble).also { installed ->
+                            if (installed) {
+                                ++shown
+                                recordStage(
+                                    if (shown == 1) PipelineDiagnostics.EVT_STREAM_FIRST_BUBBLE
+                                    else PipelineDiagnostics.EVT_STREAM_NEXT_BUBBLE,
+                                    SystemClock.elapsedRealtime() - streamStart, shown
+                                )
+                                if (shown == 1) {
+                                    val epoch = previewEpoch
+                                    Choreographer.getInstance().postFrameCallback {
+                                        if (streamingTaskId == taskId && epoch == previewEpoch &&
+                                            shown > 0 && isStillValid()
+                                        ) {
+                                            recordStage(PipelineDiagnostics.EVT_STREAM_FIRST_FRAME,
+                                                SystemClock.elapsedRealtime() - streamStart, shown)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    rollback = {
+                        if (streamingTaskId == taskId) {
+                            overlay.rollbackStreamingBubbles()
+                            recordStage(PipelineDiagnostics.EVT_STREAM_ROLLBACK, null, shown)
+                            ++previewEpoch
+                            shown = 0
+                        }
+                    }
+                )
+            } else null
             val prepare: (suspend () -> Map<String, PreparedInPlaceRegion>)? =
                 if (config.displayMode == DisplayMode.MANGA_INPLACE && filteredCount < displayRegions.size) {
                     {
                         val start = SystemClock.elapsedRealtime()
                         val results = MangaInPlaceEngine.prepareRegionsParallel(
                             frameArgb, frame.meta, displayRegions, config.debugOverlayEnabled, density,
-                            concurrency = 2, isStillValid = isStillValid
+                            concurrency = 2, onPrepared = stream?.let { it::onPrepared }, isStillValid = isStillValid
                         )
                         currentCoroutineContext().ensureActive()
                         if (isStillValid()) recordStage(
@@ -1338,21 +1514,49 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
                             targetLang = config.targetLang,
                             items = batch.items
                         )
-                        val batchResult = TranslatorRegistry.translateRegionsWithCache(
-                            context = this@TranslatorForegroundService,
-                            items = batch.items,
-                            sourceLang = batch.sourceLang,
-                            targetLang = config.targetLang,
-                            providerId = config.providerId,
-                            glossary = emptyMap(),
-                            isStillValid = isStillValid,
-                            pageSignature = pageSignature,
-                            visionImageDataUrl = if (b3Plan.batches.size == 1) visionDataUrl else null,
-                            onStageTiming = { timing ->
-                                diagnostics.recordOnlineStage(timing, taskId, generation, frame.meta.frameId, startGeometryVersion)
+                        var fallbackStart: Long? = null
+                        val confirmed = early.translation?.confirm(
+                            displayRegions, batch.items,
+                            routeResult.assessmentsByRegionId.mapValues { it.value.effectiveSourceLang },
+                            sourceSignature = { source ->
+                                if (batch.sourceLang == source) pageSignature else
+                                    B3TranslationBatchPlanner.buildPageSignature(
+                                        config.sourceChoice, source, config.targetLang, batch.items
+                                    )
                             }
-                        ).getOrThrow()
-                        batchOutcomes.add(batchResult)
+                        ) { hits, attempted ->
+                            recordStage(PipelineDiagnostics.EVT_EARLY_TRANSLATION_JOIN, null, attempted,
+                                "hits=$hits,misses=" + (attempted - hits))
+                        }
+                        val networkTimer = diagnostics.httpTimings(false, taskId, generation, frame.meta.frameId, startGeometryVersion)
+                        val batchResult = withContext((confirmed ?: EmptyCoroutineContext) + networkTimer) {
+                            TranslatorRegistry.translateRegionsWithCache(
+                                context = this@TranslatorForegroundService,
+                                items = batch.items,
+                                sourceLang = batch.sourceLang,
+                                targetLang = config.targetLang,
+                                providerId = config.providerId,
+                                glossary = emptyMap(),
+                                isStillValid = isStillValid,
+                                pageSignature = pageSignature,
+                                visionImageDataUrl = if (b3Plan.batches.size == 1) visionDataUrl else null,
+                                streamObserver = stream,
+                                onStageTiming = { timing ->
+                                    if (timing.phase == PipelineDiagnostics.EVT_API_RESPONSE_RECEIVED &&
+                                        !timing.success && !(activeConfig.onlineOnlyEnabled &&
+                                            activeConfig.protocol == ApiProtocol.OPENAI_COMPAT)) {
+                                        fallbackStart = SystemClock.elapsedRealtime()
+                                    }
+                                    diagnostics.recordOnlineStage(timing, taskId, generation, frame.meta.frameId, startGeometryVersion)
+                                }
+                            )
+                        }
+                        fallbackStart?.let { start ->
+                            recordStage(PipelineDiagnostics.EVT_OFFLINE_FALLBACK_DONE,
+                                SystemClock.elapsedRealtime() - start, batch.items.size,
+                                "ok=${batchResult.isSuccess}")
+                        }
+                        batchOutcomes.add(batchResult.getOrThrow())
                     }
                     B3TranslationBatchPlanner.mergeOutcomes(batchOutcomes)
                 } catch (cancelled: CancellationException) {
@@ -1410,7 +1614,8 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
                 val term = if (raw.isEmpty() || isOnlineTarget) null
                     else offlineSfxGlossary.lookup(region, config.targetLang, outcome?.engineId)
                 if (term != null) effectTerms++
-                val translated = term ?: raw
+                val stillKana = outcome != null && region.regionId in outcome.unresolvedKanaRegionIds
+                val translated = if (stillKana) "" else term ?: raw
                 region.copy(
                     sentToTranslatorText = sentById[region.regionId].orEmpty(),
                     translationEngineId = outcome?.engineId,
@@ -1418,7 +1623,11 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
                     translationFromCache = outcome != null && region.regionId in outcome.cachedRegionIds,
                     translatedText = translated,
                     status = if (translated.isEmpty()) RegionStatus.FALLBACK_TRANSLATION_FAILED else region.status,
-                    fallbackReason = if (translated.isEmpty()) "未返回译文" else region.fallbackReason
+                    fallbackReason = when {
+                        stillKana -> "中文目标仍只返回日文假名，保留原画"
+                        translated.isEmpty() -> "未返回译文"
+                        else -> region.fallbackReason
+                    }
                 )
             }
         }
@@ -1428,32 +1637,12 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         val latestConfig = session
         val renderFrame = withContext(Dispatchers.Default) {
             ensureActive()
-            val measurePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
-            val measureWidth: (String, Float) -> Float = { text, sizePx ->
-                measurePaint.textSize = sizePx
-                measurePaint.measureText(text)
-            }
-            val lineHeight: (Float) -> Float = { sizePx ->
-                measurePaint.textSize = sizePx
-                val fm = measurePaint.fontMetrics
-                ceil(maxOf(fm.bottom - fm.top, 1.25f * sizePx))
-            }
             val start = SystemClock.elapsedRealtime()
-            val result = if (prepared != null) {
-                MangaInPlaceEngine.finalizeRenderFrameFromPrepared(
-                    frameArgb, frame.meta, translatedRegions, prepared, displayLabel, latestConfig.displayMode,
-                    latestConfig.debugOverlayEnabled, density, measureWidth, lineHeight
-                )
-            } else {
-                MangaInPlaceEngine.buildRenderFrameFromArgb(
-                    frameArgb, frame.meta, translatedRegions, displayLabel, latestConfig.displayMode,
-                    latestConfig.debugOverlayEnabled, density, measureWidth, lineHeight
-                )
-            }
+            val result = render(translatedRegions, prepared, displayLabel, latestConfig)
             recordStage(PipelineDiagnostics.EVT_LAYOUT_FINISHED, SystemClock.elapsedRealtime() - start, result.items.size)
             result
         }
-        if (!coordinator.isTaskValid(generation, startGeometryVersion)) return null
+        if (!isStillValid()) return null
         currentCoroutineContext().ensureActive()
         if (renderFrame.items.isEmpty() && renderFrame.compatBlocks.isEmpty()) return null
 
@@ -1466,6 +1655,12 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
                 add(item.region.status.name)
                 add("${box.left},${box.top},${box.right},${box.bottom}")
                 item.patchScreenBox?.let { p -> add("p:${p.left},${p.top},${p.right},${p.bottom}") }
+                // 相同原文位置的译文也可能因邻近底图变化而移位或重新换行。
+                if (item.region.status.isTextOnly) {
+                    add(item.screenTypesetBox.toString())
+                    add(item.fontSizePx.toString())
+                    item.lines.forEach { add(it.text) }
+                }
                 add(item.textColor.toString())
                 add(item.region.translatedText.trim())
             }
@@ -1485,6 +1680,17 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     private data class OverlayTiming(val taskId: Long, val generation: Long, val geometry: Long, val frameId: Long)
     private var pendingOverlayTiming: OverlayTiming? = null
 
+    private fun clearStreamingPreview() {
+        if (streamingTaskId == null) return
+        streamingTaskId = null
+        overlay.rollbackStreamingBubbles()
+    }
+
+    override fun onPipelineFinished(taskId: Long) {
+        if (streamingTaskId == taskId) clearStreamingPreview()
+        if (pendingOverlayTiming?.taskId == taskId) pendingOverlayTiming = null
+    }
+
     override fun showOverlay(payload: OverlayRenderPayload<InPlaceRenderFrame>) {
         progressController.onFinished()
         val renderFrame = payload.items.firstOrNull() ?: return
@@ -1495,6 +1701,12 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         lastRenderFrame = synced
         val start = SystemClock.elapsedRealtime()
         overlay.showInPlaceFrame(synced)
+        if (synced.displayMode == DisplayMode.MANGA_INPLACE && !synced.debugEnabled) {
+            ball.avoidText(synced.items.mapNotNull { item ->
+                item.screenTypesetBox?.takeIf { item.lines.isNotEmpty() }
+            } + overlay.getChromeScreenBoxes())
+        }
+        streamingTaskId = null
         val timing = pendingOverlayTiming
         pendingOverlayTiming = null
         if (timing != null && timing.frameId == synced.frameId) {
@@ -1541,7 +1753,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
 
     override fun notifyError(message: String, automatic: Boolean) {
         progressController.onFinished()
-        toast(when (message) {
+        showScanFeedback(when (message) {
             AutoTranslateCoordinator.CAPTURE_FAILED, TRANSLATION_FAILED, getString(R.string.engine_not_ready) -> message
             else -> if (TranslationFeedback.isSafe(message)) message else PIPELINE_FAILED
         })
@@ -1550,7 +1762,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     override fun notifyEmpty(automatic: Boolean) {
         progressController.onFinished()
         if (!automatic) {
-            toast(
+            showScanFeedback(
                 if (lastEmptyWasAllTargetSkipped) "本页已与目标语言一致（保留原文）"
                 else "未识别到文字，请检查识别语系"
             )
@@ -1559,8 +1771,28 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
 
     override suspend fun awaitSettleDelay(millis: Long) = delay(millis)
 
+    // A cancelled system Toast can still be fading in the next screenshot.
+    // The existing progress window is under our control and participates in probe exclusions.
+    private fun showScanFeedback(message: String) {
+        renderScanLabel(message)
+        feedbackJob = scope.launch {
+            delay(2_000L)
+            feedbackJob = null
+            renderScanLabel(null)
+        }
+    }
+
+    private var activeFeedback: Toast? = null
+
+    private fun dismissFeedback() {
+        if (feedbackJob != null) renderScanLabel(null)
+        activeFeedback?.cancel()
+        activeFeedback = null
+    }
+
     private fun toast(message: String) {
-        Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
+        dismissFeedback()
+        activeFeedback = Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).also { it.show() }
     }
 
     private fun resetScanBallVisibility() {
@@ -1632,10 +1864,36 @@ internal fun PipelineDiagnostics.recordOnlineStage(
     geometryVersion: Long
 ) {
     when (timing.phase) {
+        PipelineDiagnostics.EVT_API_ATTEMPT_ISSUE -> {
+            val reason = com.screentrans.app.translator.AttemptIssue.entries
+                .firstOrNull { it.name == timing.failureKind } ?: return
+            recordStageTiming(
+                timing.phase, taskId, generation, null, timing.itemCount,
+                "attempts=${timing.attemptCount},issue=${reason.name}", frameId, geometryVersion
+            )
+        }
+        PipelineDiagnostics.EVT_API_ONLINE_RECOVERY ->
+            recordStageTiming(timing.phase, taskId, generation, null, timing.itemCount,
+                "batches=${timing.attemptCount}", frameId, geometryVersion)
+        PipelineDiagnostics.EVT_EARLY_TRANSLATION_REUSED ->
+            recordStageTiming(timing.phase, taskId, generation, itemCount = timing.itemCount,
+                frameId = frameId, geometryVersion = geometryVersion)
+        PipelineDiagnostics.EVT_API_REPAIR_DECISION -> {
+            val accepted = (timing.acceptedCount ?: 0).coerceIn(0, timing.itemCount)
+            recordStageTiming(
+                timing.phase, taskId, generation, null, timing.itemCount,
+                "hits=$accepted,misses=" + (timing.itemCount - accepted), frameId, geometryVersion
+            )
+        }
+        PipelineDiagnostics.EVT_API_REPAIR_MISSING, PipelineDiagnostics.EVT_API_REPAIR_QUALITY,
         PipelineDiagnostics.EVT_API_REQUEST_START, PipelineDiagnostics.EVT_API_RESPONSE_RECEIVED ->
             recordStageTiming(
                 timing.phase, taskId, generation, timing.durationMs, timing.itemCount,
-                "cached=${timing.cachedCount},attempts=${timing.attemptCount},ok=${timing.success}",
+                "cached=${timing.cachedCount},attempts=${timing.attemptCount},ok=${timing.success}" +
+                    (if (timing.head) ",head=true" else "") +
+                    (timing.attemptedItems?.let { ",items=$it" } ?: "") +
+                    (timing.failureKind?.takeIf { it in setOf("TIMEOUT", "NETWORK", "PARSE", "AUTH", "OTHER") }
+                        ?.let { ",failure=$it" } ?: ""),
                 frameId, geometryVersion
             )
     }
@@ -1871,7 +2129,8 @@ internal object B3TranslationBatchPlanner {
             attemptedVisionContext = outcomes.any { it.attemptedVisionContext },
             attemptedHistoryPages = outcomes.maxOf { it.attemptedHistoryPages },
             requestedInputsById = requestedInputsById,
-            blockedRegionIds = blockedRegionIds
+            blockedRegionIds = blockedRegionIds,
+            unresolvedKanaRegionIds = outcomes.flatMapTo(linkedSetOf()) { it.unresolvedKanaRegionIds }
         )
     }
 }

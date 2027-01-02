@@ -979,6 +979,12 @@ object TranslationContentFilter {
         return false
     }
 
+    // OCR often inserts spaces around the separators in a printed contact line.
+    // Keep the whole contact local even when a translated heading precedes it.
+    private val contactEmail = Regex(
+        """(?i)[a-z0-9_+%-]\s*@\s*[a-z0-9-]{1,63}(?:\s*[.。]\s*[a-z0-9-]{1,63})*\s*[.。]\s*[a-z]{2,24}(?![a-z])"""
+    )
+
     private fun classifyUrlOrAddress(
         text: String,
         inChromeBand: Boolean,
@@ -995,14 +1001,15 @@ object TranslationContentFilter {
         }
 
         // 1. 明确协议头、www.、IPv4 地址、localhost
-        if (EXPLICIT_SCHEME_REGEX.containsMatchIn(compactForUrl) ||
+        if (contactEmail.containsMatchIn(stripped) ||
+            EXPLICIT_SCHEME_REGEX.containsMatchIn(compactForUrl) ||
             WWW_DOMAIN_REGEX.containsMatchIn(stripped) ||
             IPV4_HOST_REGEX.containsMatchIn(compactForUrl) ||
             LOCALHOST_REGEX.containsMatchIn(compactForUrl)
         ) {
             return ContentFilterDecision(
                 chromeCategory,
-                if (inChromeBand) "顶部/底部地址栏包含明确 URL/IP" else "包含明确 URL 协议头/www/IP"
+                if (inChromeBand) "顶部/底部地址栏包含明确 URL/IP" else "包含明确 URL 协议头/www/IP/邮箱"
             )
         }
 
@@ -1419,6 +1426,7 @@ object TranslationContentFilter {
                 in 'ａ'..'ｚ' -> ('a'.code + (ch.code - 'ａ'.code)).toChar()
                 in 'Ａ'..'Ｚ' -> ('A'.code + (ch.code - 'Ａ'.code)).toChar()
                 '．' -> '.'
+                '＠' -> '@'
                 '。' -> if (raw.contains("://") || raw.contains("www", ignoreCase = true)) '.' else ch
                 '：' -> ':'
                 '／' -> '/'

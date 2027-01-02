@@ -36,6 +36,8 @@ interface AutoTranslateHost<Frame, Item> {
 
     suspend fun runOcrAndTranslate(frame: Frame, taskId: Long, generation: Long): OverlayRenderPayload<Item>?
 
+    /** Always release uncommitted previews, including same-signature skips and cancellation. */
+    fun onPipelineFinished(taskId: Long) {}
     fun showOverlay(payload: OverlayRenderPayload<Item>)
     fun hideOverlay()
     fun setBusy(busy: Boolean)
@@ -618,6 +620,7 @@ class AutoTranslateCoordinator<Frame, Item>(
                 }
             }
         } finally {
+            host.onPipelineFinished(taskId)
             synchronized(stateLock) {
                 if (automatic && activeTaskId == taskId) {
                     activeTaskId = 0L

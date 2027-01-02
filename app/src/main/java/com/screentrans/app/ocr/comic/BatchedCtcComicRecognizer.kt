@@ -5,6 +5,7 @@ import com.screentrans.app.model.DetectorLineHint
 import com.screentrans.app.model.OcrScript
 import com.screentrans.app.model.PixelBox
 import com.screentrans.app.ocr.KoreanSfxPreprocessor
+import com.screentrans.app.ocr.RecognitionWork
 import com.screentrans.app.ocr.checkOcrFrame
 import com.screentrans.app.ocr.model.ModelLease
 import kotlin.coroutines.AbstractCoroutineContextElement
@@ -152,6 +153,34 @@ internal class ComicRetryFrame(
     var neighbors: List<PixelBox> = emptyList()
     val joinedColumns = mutableSetOf<PixelBox>()
     var spent = 0
+    var allowSmallPrint = false
+    var smallPrint = emptyList<DetectorLineHint>()
+    /** A request-local listener may clear itself between buckets. Values are deltas keyed
+     * by the input line index, never by the sorted bucket position. */
+    var onBucket: (suspend (List<DetectorLineHint>, OcrScript, Map<Int, String>) -> Unit)? = null
+}
+
+/** Trim the overlap created by DBNet's padding of adjacent wide rows.
+ * The recognizer alone sees this crop. Grouping, masks and patches use the
+ * original boxes, so this does not allow erasing the intervening pixels. */
+internal fun denseRowCrop(box: PixelBox, others: List<PixelBox>): PixelBox {
+    if (box.width < 4 * box.height || box.height < 12) return box
+    var top = box.top
+    var bottom = box.bottom
+    for (row in others) {
+        if (row.width < 4 * row.height || abs(box.left - row.left) > minOf(box.height, row.height) ||
+            maxOf(box.height, row.height) > 1.48f * minOf(box.height, row.height)) continue
+        val h = minOf(box.height, row.height)
+        val distance = abs(box.centerY - row.centerY)
+        if (distance < 0.55f * h || distance > 1.05f * h) continue
+        if (row.centerY < box.centerY && row.bottom - box.top >= .12f * h) {
+            top = maxOf(top, (row.bottom + box.top) / 2 - 1)
+        }
+        if (row.centerY > box.centerY && box.bottom - row.top >= .12f * h) {
+            bottom = minOf(bottom, (row.top + box.bottom + 1) / 2 + 1)
+        }
+    }
+    return if (bottom - top < .59f * box.height) box else PixelBox(box.left, top, box.right, bottom)
 }
 
 class BatchedCtcComicRecognizer(
@@ -185,6 +214,29 @@ class BatchedCtcComicRecognizer(
         val boxes = lines.map { it.bounds }
         val items = ArrayList<RecognitionJobItem>(lines.size)
 
+        var work = RecognitionWork()
+        var reused = 0
+        var retrying = false
+        val aliases = HashMap<String, String>()
+        suspend fun publishBucket(results: Map<String, CtcDecodeResult>) {
+            val listener = retryFrame?.onBucket ?: return
+            checkOcrFrame(isStillValid)
+            val stable = linkedMapOf<Int, String>()
+            fun include(index: Int, read: CtcDecodeResult) {
+                val hint = lines[index]
+                // Neither edge expansion, dark inversion nor Korean SFX recovery
+                // can replace a clean, high-confidence multi-glyph line.
+                if (read.needsEdgeReOcr || read.glyphs.size < 2 || !(read.meanConfidence >= 0.85f) ||
+                    read.text.isBlank() || read.text.hasOcrArtifacts() || hint.supplementalGlow ||
+                    hint.glowInput != null || hint.glowBounds != null || hint in retryFrame.smallPrint) return
+                if (config.recognizerOutputIsProbabilities &&
+                    ComicLineFilter.isNoise(hint, read, minOf(image.width, image.height))) return
+                stable[index] = read.text
+            }
+            results.forEach { (id, read) -> include(id.toInt(), read) }
+            aliases.forEach { (id, original) -> results[original]?.let { include(id.toInt(), it) } }
+            listener(lines, script, stable)
+        }
         suspend fun execute(batches: List<BucketBatch>) =
             B2RecognitionScheduler.executeBatched(batches, tier, isStillValid) { batch, threads ->
                 val width = batch.bucketWidthPx
@@ -199,7 +251,10 @@ class BatchedCtcComicRecognizer(
                     try {
                         batch.packInto(tensor, height, offset)
                         checkOcrFrame(isStillValid)
+                        val beforeRun = System.nanoTime()
                         val output = runner.run(tensor, count, height, width, threads, lease)
+                        val beforeDecode = System.nanoTime()
+                        val runNs = beforeDecode - beforeRun
                         checkOcrFrame(isStillValid)
                         val (logits, size, steps, vocab) = output
                         require(size == count && steps >= 0 && vocab > 0 &&
@@ -217,6 +272,13 @@ class BatchedCtcComicRecognizer(
                                 mergeWindows(previous, decoded, previousSteps, steps, width)
                             }
                         }
+                        work += RecognitionWork(
+                            runs = 1, inputs = count, maxWidth = batch.items.maxOf { it.normalizedWidthPx },
+                            windows = if (batch.slidingWindow) 1 else 0,
+                            inferenceNs = runNs, decodeNs = System.nanoTime() - beforeDecode,
+                            retryNs = if (retrying) runNs else 0, retryRuns = if (retrying) 1 else 0,
+                            slowestRunNs = runNs
+                        )
                         previousSteps = steps
                     } finally {
                         pool.release(tensor)
@@ -224,6 +286,7 @@ class BatchedCtcComicRecognizer(
                     if (!batch.slidingWindow || offset + width >= batch.items.single().normalizedWidthPx) break
                     offset += width - WINDOW_OVERLAP
                 } while (true)
+                if (!retrying && retryFrame?.onBucket != null) publishBucket(results)
                 results
             }
 
@@ -240,12 +303,42 @@ class BatchedCtcComicRecognizer(
                     cropAndNormalizeLine(prepared, PixelBox(0, 0, prepared.width, prepared.height), height, false, pool)
                 } else if (script == OcrScript.JAPANESE && retryFrame?.joinedColumns?.contains(box) == true) {
                     crop(ComicLineFilter.trimPaper(image, visible))
+                } else if (script == OcrScript.JAPANESE && config.detectorOutputMode == "dbnet" &&
+                    lease.source == com.screentrans.app.ocr.model.ModelSource.BUNDLED &&
+                    retryFrame?.allowSmallPrint == true && tier == ThermalTier.NORMAL) {
+                    val neighbors = retryFrame.neighbors.ifEmpty { boxes }
+                    val row = denseRowCrop(visible, neighbors)
+                    // A compact vertical mark near the rotation boundary can be
+                    // clipped after rounding. Keep its aspect and a narrow margin
+                    // when another nearby vertical glyph corroborates the column.
+                    val compact = row.height in 26..64 && row.height > row.width * 1.45f &&
+                        row.height < row.width * 1.55f && neighbors.any {
+                            it != box && it.height > 1.4f * it.width &&
+                                abs(it.centerX - box.centerX) < 1.3f * box.width &&
+                                abs(it.centerY - box.centerY) < 1.8f * box.height
+                        }
+                    val endPad = (row.width * .15f).roundToInt()
+                    crop(if (compact) row.expand(0, endPad).intersect(frame) ?: row else row)
                 } else crop(visible)
                 items += RecognitionJobItem(index.toString(), width, data)
             }
-            val batches = B2RecognitionScheduler.planBuckets(items)
-            val savings = B2RecognitionScheduler.computePaddingSavingsRatio(items, batches)
+            // Some detectors return duplicate bounds. Keep the per-line slots for
+            // selection and layout. Never merge neighbors by text or approximate IoU.
+            val byBox = HashMap<PixelBox, RecognitionJobItem>()
+            val unique = items.filter { item ->
+                val previous = byBox.putIfAbsent(boxes[item.id.toInt()], item)
+                if (previous == null || !previous.inputData.contentEquals(item.inputData)) true
+                else {
+                    aliases[item.id] = previous.id
+                    false
+                }
+            }
+            val batches = B2RecognitionScheduler.planBuckets(unique)
+            val savings = B2RecognitionScheduler.computePaddingSavingsRatio(unique, batches)
             val decoded = execute(batches).toMutableMap()
+            aliases.forEach { (id, original) -> decoded[id] = decoded.getValue(original) }
+            reused += aliases.size
+            retrying = true
             var retries = 0
             fun spendRetry() {
                 check(retries < limit)
@@ -254,6 +347,11 @@ class BatchedCtcComicRecognizer(
             }
             // An unanchored input has already used its only pass. Never expand it into artwork.
             val recovered = items.filter { lines[it.id.toInt()].supplementalGlow }.mapTo(mutableSetOf()) { it.id }
+            // A detail pass never spends the retries reserved for original lines.
+            val detail = retryFrame?.smallPrint.orEmpty()
+            if (detail.isNotEmpty()) {
+                for (item in items) if (lines[item.id.toInt()] in detail) recovered.add(item.id)
+            }
             if (script == OcrScript.KOREAN && tier == ThermalTier.NORMAL) {
                 for (item in items) {
                     if (retries >= minOf(3, limit)) break
@@ -303,38 +401,70 @@ class BatchedCtcComicRecognizer(
                 if (!edgeRetry && darkBox == null) null else item to darkBox
             }.sortedBy { decoded.getValue(it.first.id).meanConfidence }.take(limit - retries)
             val neighbors = retryFrame?.neighbors?.takeIf { it.isNotEmpty() } ?: boxes
-            for ((item, darkBox) in candidates) {
-                checkOcrFrame(isStillValid)
-                val original = boxes[item.id.toInt()]
-                // Spend one shared retry on the original, inverted line OR an edge crop.
-                val expanded = darkBox ?: if (adaptive) {
-                    CtcPostProcessor.retryCrop(original, neighbors, frame,
-                        preserveVerticalEnds = script == OcrScript.JAPANESE && config.rotateVerticalLines)
-                } else CtcPostProcessor.computeSafeColumnCrop(original, neighbors, null, frame)
-                if (darkBox == null && (expanded.isEmpty || expanded.intersect(original) != original ||
-                        expanded.intersect(frame) != expanded)) continue
-                val (width, data) = if (darkBox != null) {
-                    val inverted = invertCropToLightBackground(image, darkBox)
-                    cropAndNormalizeLine(inverted, PixelBox(0, 0, inverted.width, inverted.height),
-                        height, config.rotateVerticalLines, pool)
-                } else crop(expanded)
-                try {
-                    val old = decoded.getValue(item.id)
-                    if (adaptive && darkBox == null) {
-                        val mixedColumn = script == OcrScript.JAPANESE &&
-                            CtcPostProcessor.weakMixedColumn(old, original)
-                        if (!mixedColumn || !reduceScreenTone(data)) enhanceWeakLine(data)
-                    }
-                    if (expanded == original && data.contentEquals(item.inputData)) continue
-                    val retry = RecognitionJobItem(item.id, width, data)
-                    spendRetry()
-                    val next = execute(B2RecognitionScheduler.planBuckets(listOf(retry))).getValue(item.id)
-                    val better = if (darkBox != null) preferInvertedRead(old, next, script)
-                        else CtcPostProcessor.preferRetry(old, next)
-                    if (better) decoded[item.id] = next
-                } finally {
-                    pool.release(data)
+            // The candidates and their crops do not depend on each other's answers.
+            // Reuse only identical tensors inside this pass and model lease. Bound the
+            // queue even for external packs with a larger retry budget or long strips.
+            val pending = ArrayList<RecognitionJobItem>(4)
+            val pendingDecisions = ArrayList<Triple<String, String, Boolean>>(4)
+            suspend fun flushRetries() {
+                if (pending.isEmpty()) return
+                val reads = execute(B2RecognitionScheduler.planBuckets(pending))
+                for ((id, source, inverted) in pendingDecisions) {
+                    checkOcrFrame(isStillValid)
+                    val previous = decoded.getValue(id)
+                    val next = reads.getValue(source)
+                    val better = if (inverted) preferInvertedRead(previous, next, script)
+                        else CtcPostProcessor.preferRetry(previous, next)
+                    if (better) decoded[id] = next
                 }
+                pending.forEach { pool.release(it.inputData) }
+                pending.clear()
+                pendingDecisions.clear()
+            }
+            try {
+                for ((item, darkBox) in candidates) {
+                    checkOcrFrame(isStillValid)
+                    val original = boxes[item.id.toInt()]
+                    // Spend one shared retry on the original, inverted line OR an edge crop.
+                    val expanded = darkBox ?: if (adaptive) {
+                        CtcPostProcessor.retryCrop(original, neighbors, frame,
+                            preserveVerticalEnds = script == OcrScript.JAPANESE && config.rotateVerticalLines)
+                    } else CtcPostProcessor.computeSafeColumnCrop(original, neighbors, null, frame)
+                    if (darkBox == null && (expanded.isEmpty || expanded.intersect(original) != original ||
+                            expanded.intersect(frame) != expanded)) continue
+                    val (width, data) = if (darkBox != null) {
+                        val inverted = invertCropToLightBackground(image, darkBox)
+                        cropAndNormalizeLine(inverted, PixelBox(0, 0, inverted.width, inverted.height),
+                            height, config.rotateVerticalLines, pool)
+                    } else crop(expanded)
+                    var queued = false
+                    try {
+                        val old = decoded.getValue(item.id)
+                        if (adaptive && darkBox == null) {
+                            val mixedColumn = script == OcrScript.JAPANESE &&
+                                CtcPostProcessor.weakMixedColumn(old, original)
+                            if (!mixedColumn || !reduceScreenTone(data)) enhanceWeakLine(data)
+                        }
+                        if (data.contentEquals(item.inputData)) {
+                            reused++
+                            continue
+                        }
+                        val duplicate = pending.firstOrNull { it.inputData.contentEquals(data) }
+                        if (duplicate == null) {
+                            pending.add(RecognitionJobItem(item.id, width, data))
+                            queued = true
+                        } else reused++
+                        // Budget counts decisions as before, even if one model call serves two.
+                        spendRetry()
+                        pendingDecisions.add(Triple(item.id, duplicate?.id ?: item.id, darkBox != null))
+                    } finally {
+                        if (!queued) pool.release(data)
+                    }
+                    if (pendingDecisions.size >= 4 || width > 768 || tier != ThermalTier.NORMAL) flushRetries()
+                }
+                flushRetries()
+            } finally {
+                pending.forEach { pool.release(it.inputData) }
             }
             val remainingSfxBudget = limit - retries
             if (script == OcrScript.KOREAN && remainingSfxBudget > 0) {
@@ -391,10 +521,12 @@ class BatchedCtcComicRecognizer(
             }
             checkOcrFrame(isStillValid)
             lastTelemetry = B2BatchTelemetry(
-                batches.size, (savings * 100).roundToInt(), retries, tier, (System.nanoTime() - start) / 1_000_000
+                batches.size, (savings * 100).roundToInt(), retries, tier, (System.nanoTime() - start) / 1_000_000,
+                recognition = work.copy(reused = reused)
             )
             return lines.indices.map { index ->
                 val result = decoded[index.toString()] ?: return@map ""
+                if (lines[index] in detail && !SmallPrint.confident(result)) return@map ""
                 if (adaptive && retryFrame != null &&
                     ComicLineFilter.isNoise(lines[index], result, minOf(image.width, image.height))) return@map ""
                 if (!lines[index].supplementalGlow) result.text

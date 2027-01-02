@@ -65,6 +65,16 @@ object CtcPostProcessor {
 
         for (step in 0 until timeSteps) {
             val offset = startOffset + step * vocabSize
+            // In normalized probability output the blank wins outright above 0.5.
+            // Leave a margin for rounding. Ties and raw logits still scan the whole row.
+            // An intervening blank must end the run even when the next token repeats.
+            if (isProbabilities && logits[offset + blankIndex] in 0.55f..1f) {
+                if (label != blankIndex) {
+                    finishRun(step)
+                    label = blankIndex
+                }
+                continue
+            }
             var winner = 0
             var best = Float.NEGATIVE_INFINITY
             var second = Float.NEGATIVE_INFINITY

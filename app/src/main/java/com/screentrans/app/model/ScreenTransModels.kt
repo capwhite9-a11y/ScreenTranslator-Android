@@ -183,7 +183,12 @@ data class TranslatorConfig(
     /** 边看边自动攒术语草稿开关：严格默认关闭以保持系统提示词前缀字节不变 */
     val autoGlossaryExtractEnabled: Boolean = false,
     /** 视觉辅助翻译开关：严格默认关闭，仅用户显式开启后上传裁剪掉状态栏/地址栏后的缩放页图 */
-    val visionContextEnabled: Boolean = false
+    val visionContextEnabled: Boolean = false,
+    /** Only the online comic reader can opt into additional, text-only calls. */
+    val earlyTranslationEnabled: Boolean = false,
+    val repairTranslationEnabled: Boolean = false,
+    /** Explicit opt-in for online-only screen translation and a bounded text-only recovery. */
+    val onlineOnlyEnabled: Boolean = false
 ) {
     companion object {
         const val DEFAULT_JSON_BODY_TEMPLATE =

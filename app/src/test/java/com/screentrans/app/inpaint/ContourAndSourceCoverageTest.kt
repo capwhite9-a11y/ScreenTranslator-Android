@@ -121,6 +121,29 @@ class ContourAndSourceCoverageTest {
         }
     }
 
+    @Test fun distantScreentoneDoesNotBlockIsolatedWhiteDialogueOrLoseProtection() {
+        val img = image(180, 230, -1)
+        val source = PixelBox(72, 40, 106, 188)
+        val region = TextRegion("solo", 1, "そうです", "そうです", "是这样",
+            sourceBoundsInFrame = source, orientation = TextOrientation.VERTICAL)
+        for (y in 52..165 step 34) fill(img, PixelBox(78, y, 98, y + 15), black)
+        for (y in 8..218) for (x in 120..136) {
+            if ((x + y) % 2 == 0) img.setPixel(x, y, black)
+        }
+        val item = render(img, region)
+        assertEquals(item.region.fallbackReason, RegionStatus.TYPESET_READY, item.region.status)
+        val reason = requireNotNull(item.region.diagnostics).cropReason
+        assertTrue(reason, reason.contains("local_solid_roi"))
+        assertTrue(item.patchScreenBox!!.right <= 120)
+        assertTrue(item.region.typesetBoundsInFrame!!.right <= 120)
+        assertNull(BubbleMaskDetector.detect(img, region.copy(role = RegionRole.SFX_OR_DISPLAY)).erodedMask)
+        assertNull(BubbleMaskDetector.detect(img, region, otherRegionBoxes = listOf(source.expand(1, 1))).erodedMask)
+        for (y in 0 until img.height) for (x in 60..118) {
+            if ((x + y) % 2 == 0) img.setPixel(x, y, black)
+        }
+        assertNull(BubbleMaskDetector.detect(img, region).erodedMask)
+    }
+
     @Test fun missingHalfALineOnGradientWithdrawsBothPatchAndTranslation() {
         val img = image(260, 240, black)
         for (y in 36 until 204) {

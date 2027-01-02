@@ -157,7 +157,9 @@ object BubbleTypesetter {
         allowCompactAdaptiveMin: Boolean = true,
         reserveStroke: Boolean = false,
         typesetLimits: PixelBox? = null,
-        measureInk: ((String, Float, Boolean) -> InkBounds)? = null
+        occupiedText: List<PixelBox> = emptyList(),
+        measureInk: ((String, Float, Boolean) -> InkBounds)? = null,
+        preferInset: Boolean = false
     ): BubbleTypesetResult {
         val textColor = selectHighContrastTextColor(bgColor)
         val normalized = translatedText.trim()
@@ -259,6 +261,8 @@ object BubbleTypesetter {
                 bounds = bounds.union(drawn)
             }
             if (typesetLimits != null && bounds.intersect(typesetLimits) != bounds) return null
+            // Use the same frame coordinates for all bubbles, including actual ink and stroke padding.
+            if (occupiedText.any { it.intersect(bounds) != null }) return null
             return layout.copy(typesetBoundsInFrame = bounds)
         }
 
@@ -313,7 +317,14 @@ object BubbleTypesetter {
             return best?.copy(minFontSizePx = minPx)
         }
 
-        search(standardMin, adaptiveMax)?.let { return it }
+        // Keep a little breathing room for dialogue. Re-run wrapping and ink checks
+        // at the smaller size instead of scaling already positioned baselines.
+        val firstFit = search(standardMin, adaptiveMax)
+        if (firstFit != null) {
+            if (!preferInset || firstFit.fontSizePx <= standardMin * 1.08f) return firstFit
+            val cap = maxOf(standardMin, firstFit.fontSizePx * .90f)
+            return search(cap, cap)?.copy(minFontSizePx = firstFit.minFontSizePx) ?: firstFit
+        }
 
         // 兼顾原字的 85% 和短边可容纳约五个字的尺度。限制合并框高估带来的影响，
         // 同时保留原有低密度屏幕的绝对像素保护，避免极窄缝隙被当成可用气泡。
@@ -326,15 +337,20 @@ object BubbleTypesetter {
         } else standardMin
         if (adaptiveMin < standardMin) search(adaptiveMin, standardMin)?.let { return it }
 
+        // OCR 的合并框可能把原字估得过大。常规、按原字自适应两次尝试均失败后，
+        // 用现有可读下限再试完整排版。仍须通过同一遮罩、墨迹和描边校验。
+        val lastMin = if (allowCompactAdaptiveMin) compactFloor else standardMin
+        if (lastMin < adaptiveMin) search(lastMin, adaptiveMin)?.let { return it }
+
         val diagWidths = sampleRepresentativeWidths(
-            rows, adaptiveMin, lineHeight, safeDensity, safeScaleX, safeScaleY, adaptiveMin < standardMin || narrow
+            rows, lastMin, lineHeight, safeDensity, safeScaleX, safeScaleY, lastMin < standardMin || narrow
         )
-        val fullTextWidth = measureWidth(normalized, adaptiveMin)
-        val reason = "overflow_at_min_readable_font(minFont=${"%.1f".format(adaptiveMin)}px," +
+        val fullTextWidth = measureWidth(normalized, lastMin)
+        val reason = "overflow_at_min_readable_font(minFont=${"%.1f".format(lastMin)}px," +
             "reqW=${fullTextWidth.roundToInt()}px,usableH=${screenHeight.roundToInt()}px,lineWidths=$diagWidths)"
         return BubbleTypesetResult(
-            false, adaptiveMin, COMPACT_LINE_SPACING, textColor, null, emptyList(),
-            reason, perLineAvailableWidthsPx = diagWidths, minFontSizePx = adaptiveMin
+            false, lastMin, COMPACT_LINE_SPACING, textColor, null, emptyList(),
+            reason, perLineAvailableWidthsPx = diagWidths, minFontSizePx = lastMin
         )
     }
 
@@ -574,6 +590,11 @@ object BubbleTypesetter {
         var bestResult: BubbleTypesetResult? = null
         var bestScore = Double.POSITIVE_INFINITY
 
+        // One font and direction per call. Bound temporary storage for ordinary bubbles.
+        val prefixes = if (paragraphs.size == 1 &&
+            paragraphs[0].size in 12..128 && paragraphs[0].sumOf { it.text.length } <= 160
+        ) arrayOfNulls<Array<MeasuredPrefix?>>(paragraphs[0].size) else null
+
         var firstBalanced = Int.MAX_VALUE
         for (targetLines in minRequiredLines..maxPossibleLines) {
             val blockHeightF = (targetLines - 1) * lineStepFrame + glyphBoxHFrame
@@ -585,6 +606,11 @@ object BubbleTypesetter {
             val slack = (maxStartTop - minStartTop).coerceAtLeast(0f)
 
             val triedTops = ArrayList<Float>(shiftFractions.size)
+            // For a fixed font, direction and row count only the per-row width vector
+            // affects wrapping. Both success and failure can be reused across shifts.
+            // All positions, ink bounds and collisions are still checked separately.
+            var lastWidths: FloatArray? = null
+            var lastWrap: WrapResult? = null
             for (frac in shiftFractions) {
                 val candidateTop = (idealStartTop + slack * frac).coerceIn(minStartTop, maxStartTop)
                 if (triedTops.any { abs(it - candidateTop) < 0.75f }) continue
@@ -616,9 +642,14 @@ object BubbleTypesetter {
                 }
                 if (!spansOk) continue
 
-                val wrap = wrapParagraphsIntoWidths(
-                    paragraphs, widths, ::measure, useAllRows = true, columnGlyphCount = columnGlyphCount
-                ) ?: continue
+                if (!widths.contentEquals(lastWidths)) {
+                    lastWidths = widths
+                    lastWrap = wrapParagraphsIntoWidths(
+                        paragraphs, widths, ::measure, useAllRows = true, columnGlyphCount = columnGlyphCount,
+                        prefixes = prefixes
+                    )
+                }
+                val wrap = lastWrap ?: continue
                 var wrapped = wrap.lines
                 var usedLines = wrapped.size
                 if (usedLines == 0 || usedLines > targetLines) continue
@@ -1081,12 +1112,15 @@ object BubbleTypesetter {
     )
     private data class WrapPosition(val paragraph: Int, val offset: Int, val row: Int)
 
+    private class MeasuredPrefix(val text: String, val width: Float)
+
     private fun wrapParagraphsIntoWidths(
         paragraphs: List<List<AtomicUnit>>,
         widths: FloatArray,
         measure: (String) -> Float,
         useAllRows: Boolean = false,
-        columnGlyphCount: ((String) -> Int)? = null
+        columnGlyphCount: ((String) -> Int)? = null,
+        prefixes: Array<Array<MeasuredPrefix?>?>? = null
     ): WrapResult? {
         val memo = HashMap<WrapPosition, WrapResult?>()
 
@@ -1106,13 +1140,29 @@ object BubbleTypesetter {
             }
 
             var best: WrapResult? = null
-            val line = StringBuilder()
+            val cached = prefixes?.let { rows ->
+                rows[offset] ?: arrayOfNulls<MeasuredPrefix>(units.size - offset).also { rows[offset] = it }
+            }
+            val line = if (cached == null) StringBuilder() else null
             for (index in offset until units.size) {
                 val unit = units[index]
-                line.append(unit.text)
+                line?.append(unit.text)
                 if (unit.isSpace) continue
-                val text = line.toString()
-                val measured = measure(text)
+                val text: String
+                val measured: Float
+                if (cached != null) {
+                    val prefix = cached[index - offset] ?: run {
+                        val value = buildString {
+                            for (i in offset..index) append(units[i].text)
+                        }
+                        MeasuredPrefix(value, measure(value)).also { cached[index - offset] = it }
+                    }
+                    text = prefix.text
+                    measured = prefix.width
+                } else {
+                    text = requireNotNull(line).toString()
+                    measured = measure(text)
+                }
                 val limit = widths[row]
                 if (measured > limit) break
 

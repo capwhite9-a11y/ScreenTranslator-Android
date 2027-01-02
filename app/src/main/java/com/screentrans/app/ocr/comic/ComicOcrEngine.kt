@@ -1,5 +1,6 @@
 package com.screentrans.app.ocr.comic
 
+import com.screentrans.app.ocr.RecognitionWork
 import android.graphics.Bitmap
 import android.graphics.Rect
 import com.screentrans.app.model.ArgbImage
@@ -48,7 +49,8 @@ internal data class RecognizedLinesStage(
     val edgeReOcrCount: Int,
     val packId: String,
     val packVersion: String,
-    val packSource: ModelSource
+    val packSource: ModelSource,
+    val recognition: RecognitionWork
 )
 
 /** All boxes and optional DetectorLineHint.glyphMask origins are in frame pixels.
@@ -164,6 +166,7 @@ class ComicOcrEngine(
                     bucketCount = recTel?.bucketCount ?: 0,
                     paddingSavingsPercent = recTel?.paddingSavingsPercent ?: 0,
                     edgeReOcrCount = recTel?.edgeReOcrCount ?: 0,
+                    recognition = recTel?.recognition ?: RecognitionWork(),
                     thermalLabel = (recTel?.thermalTier ?: detTel?.thermalTier)?.name.orEmpty()
                 )
                 lastFrameStats = OcrFrameStats(hints.lines.size, texts.size, backendName = backendId, telemetry = telemetry)
@@ -257,6 +260,7 @@ class ComicOcrEngine(
                     bucketCount = recTel?.bucketCount ?: 0,
                     paddingSavingsPercent = recTel?.paddingSavingsPercent ?: 0,
                     edgeReOcrCount = recTel?.edgeReOcrCount ?: 0,
+                    recognition = recTel?.recognition ?: RecognitionWork(),
                     packId = lease.entry.id,
                     packVersion = lease.entry.version,
                     packSource = lease.source

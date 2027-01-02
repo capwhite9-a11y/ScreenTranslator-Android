@@ -43,7 +43,9 @@ data class CapturedFrame(
     val bitmap: Bitmap,
     val meta: FrameCaptureMetadata,
     val displayRotationDegrees: Int = 0,
-    internal val captureSample: GrayscaleSample
+    internal val captureSample: GrayscaleSample,
+    val capturedDuringHide: Boolean = false,
+    val waitedForTimeout: Boolean = false
 )
 
 data class FastFrameSample(
@@ -80,6 +82,7 @@ class ScreenCaptureManager(
     ) {
         // Only accessed on the capture thread.
         var lastSampleNanos: Long? = null
+        var deferredProbe: Runnable? = null
     }
 
     @Volatile
@@ -191,7 +194,8 @@ class ScreenCaptureManager(
 
     suspend fun captureFrameWithMeta(
         waitForFreshFrame: Boolean = true,
-        safeScreenBounds: PixelBox? = null
+        safeScreenBounds: PixelBox? = null,
+        hiddenAtNanos: Long = 0L
     ): CapturedFrame? = captureLock.withLock {
         if (released.get()) return@withLock null
         suspendCancellableCoroutine { request ->
@@ -217,10 +221,14 @@ class ScreenCaptureManager(
                     )
                     val source = ensureReader(screen.copy(size = size))
 
-                    // Drain queued buffers. For a clean capture this frame is only a timeout fallback.
                     cacheLatest(source)
-                    if (!waitForFreshFrame && latestImage != null) {
-                        finishFromLatest()
+                    val ready = waitForFreshFrame && cleanCapturePause.get() != null &&
+                        frameGate.usableDuringHide(
+                            hiddenAtNanos, latestImage?.timestamp ?: 0L, System.nanoTime(),
+                            latestImageSeq, lastCleanConsumedSeq, latestContent
+                        )
+                    if (ready || (!waitForFreshFrame && latestImage != null)) {
+                        finishFromLatest(capturedDuringHide = ready)
                         return@post
                     }
 
@@ -344,12 +352,28 @@ class ScreenCaptureManager(
         RgbaPlane.wrap(plane.buffer, width, height, plane.pixelStride, plane.rowStride)
     }
 
+    // A static reader may emit just one buffer after a turn. Coalesce the
+    // throttled tail instead of losing it forever when there is no next buffer.
     private fun dispatchFastSample() {
         val subscription = fastSubscription ?: return
         if (cleanCapturePause.get() != null) return
         val capturedNanos = System.nanoTime()
         val last = subscription.lastSampleNanos
-        if (last != null && capturedNanos - last < subscription.intervalNanos) return
+        if (last != null && capturedNanos - last < subscription.intervalNanos) {
+            if (subscription.deferredProbe == null) {
+                val remaining = subscription.intervalNanos - (capturedNanos - last)
+                val tail = Runnable {
+                    subscription.deferredProbe = null
+                    if (fastSubscription === subscription && pending == null && !released.get()) {
+                        dispatchFastSample()
+                    }
+                }
+                if (handler.postDelayed(tail, 1 + remaining / 1_000_000L)) subscription.deferredProbe = tail
+            }
+            return
+        }
+        subscription.deferredProbe?.let { handler.removeCallbacks(it) }
+        subscription.deferredProbe = null
         val image = latestImage ?: return
         if (!frameGate.canDispatchFastSample(latestImageSeq, image.timestamp, latestContent)) return
         val geometry = readerGeometry ?: return
@@ -368,7 +392,7 @@ class ScreenCaptureManager(
         latestImage = null
     }
 
-    private fun finishFromLatest(timedOut: Boolean = false) {
+    private fun finishFromLatest(timedOut: Boolean = false, capturedDuringHide: Boolean = false) {
         val current = pending
         val frame = if (current != null && current.continuation.isActive && !released.get()) {
             latestImage?.let { image ->
@@ -376,7 +400,9 @@ class ScreenCaptureManager(
                 val sample = requireNotNull(image.rgbaPlane()).sample()
                 val bitmap = copyPixels(image)
                 try {
-                    buildCapturedFrame(bitmap, current, sample).also {
+                    buildCapturedFrame(bitmap, current, sample).copy(
+                        capturedDuringHide = capturedDuringHide, waitedForTimeout = timedOut
+                    ).also {
                         if (current.waitForFreshFrame) {
                             lastCleanConsumedSeq = latestImageSeq
                             frameGate.onCleanFrameCaptured()

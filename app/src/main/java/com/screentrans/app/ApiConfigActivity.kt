@@ -283,6 +283,9 @@ class ApiConfigActivity : AppCompatActivity() {
         glossaryInput.setText(saved.glossaryRawText)
         autoGlossarySwitch.isChecked = saved.autoGlossaryExtractEnabled
         visionContextSwitch.isChecked = saved.visionContextEnabled
+        earlyTranslationSwitch.isChecked = saved.earlyTranslationEnabled
+        repairTranslationSwitch.isChecked = saved.repairTranslationEnabled
+        onlineOnlySwitch.isChecked = saved.onlineOnlyEnabled
 
         updateHistoryStatus()
         updateGlossaryStatus(saved.glossaryRawText)
@@ -593,7 +596,10 @@ class ApiConfigActivity : AppCompatActivity() {
             glossaryMode = selectedGlossaryMode,
             glossaryRawText = glossaryInput.text?.toString().orEmpty(),
             autoGlossaryExtractEnabled = autoGlossarySwitch.isChecked,
-            visionContextEnabled = visionContextSwitch.isChecked
+            visionContextEnabled = visionContextSwitch.isChecked,
+            earlyTranslationEnabled = earlyTranslationSwitch.isChecked,
+            repairTranslationEnabled = repairTranslationSwitch.isChecked,
+            onlineOnlyEnabled = onlineOnlySwitch.isChecked
         )
     }
 
@@ -880,6 +886,9 @@ class ApiConfigActivity : AppCompatActivity() {
         glossaryInput.setText(defaults.glossaryRawText)
         autoGlossarySwitch.isChecked = defaults.autoGlossaryExtractEnabled
         visionContextSwitch.isChecked = defaults.visionContextEnabled
+        earlyTranslationSwitch.isChecked = defaults.earlyTranslationEnabled
+        repairTranslationSwitch.isChecked = defaults.repairTranslationEnabled
+        onlineOnlySwitch.isChecked = defaults.onlineOnlyEnabled
         updateHistoryStatus()
         updateGlossaryStatus(defaults.glossaryRawText)
         updateGlossaryDraftStatus()

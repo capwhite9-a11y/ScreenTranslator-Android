@@ -63,6 +63,20 @@ class PipelineDiagnostics(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val nanoClock: () -> Long = { System.nanoTime() }
 ) {
+    internal fun httpTimings(head: Boolean, task: Long, generation: Long, frame: Long, geometry: Long) =
+        com.screentrans.app.translator.HttpTimings(head) { sample ->
+            val headers = sample.headersNs?.let { (it - sample.startNs) / 1_000L }
+            val elapsed = (sample.endNs - sample.startNs) / 1_000L
+            record(
+                "API_HTTP_CALL", task, generation,
+                "us=$elapsed,head=$head,stream=${sample.stream},ok=${sample.completed},keys=${sample.idChars}" +
+                    ",code=${sample.status}" + (sample.failure?.let { ",wire=$it" } ?: "") +
+                    (headers?.let { ",headersUs=$it" } ?: ""),
+                blockCount = sample.count, frameId = frame, geometryVersion = geometry,
+                monotonicNanos = sample.endNs
+            )
+        }
+
     private val buffer = ArrayDeque<PipelineEvent>(maxEntries.coerceAtLeast(16))
 
     @Synchronized
@@ -184,7 +198,9 @@ class PipelineDiagnostics(
             if (event.kind != startKind && event.kind != endKind) continue
             // Task stages may omit frame metadata. Clear callbacks still require an exact frame.
             val key = if (taskTiming) {
-                Triple(event.generation, event.taskId, 0L)
+                val separateHead = startKind == EVT_API_REQUEST_START && endKind == EVT_API_RESPONSE_RECEIVED &&
+                    "head=true" in event.reason.split(',')
+                Triple(event.generation, event.taskId, if (separateHead) 1L else 0L)
             } else {
                 Triple(event.contentVersion, event.geometryVersion, event.frameId)
             }
@@ -230,21 +246,37 @@ class PipelineDiagnostics(
     companion object {
         const val EVT_CAPTURE_READY = "CAPTURE_READY"
         const val EVT_TRANSLATION_BATCH_READY = "TRANSLATION_BATCH_READY"
+        const val EVT_API_ATTEMPT_ISSUE = "API_ATTEMPT_ISSUE"
+        const val EVT_API_ONLINE_RECOVERY = "API_ONLINE_RECOVERY"
         const val EVT_API_REQUEST_START = "API_REQUEST_START"
+        const val EVT_API_REPAIR_MISSING = "API_REPAIR_MISSING"
+        const val EVT_API_REPAIR_DECISION = "API_REPAIR_DECISION"
+        const val EVT_API_REPAIR_QUALITY = "API_REPAIR_QUALITY"
+        const val EVT_EARLY_TRANSLATION_REUSED = "EARLY_TRANSLATION_REUSED"
+        const val EVT_EARLY_TRANSLATION_JOIN = "EARLY_TRANSLATION_JOIN"
         const val EVT_API_RESPONSE_RECEIVED = "API_RESPONSE_RECEIVED"
+        const val EVT_OFFLINE_FALLBACK_DONE = "OFFLINE_FALLBACK_DONE"
         const val EVT_INPAINT_PREP_DONE = "INPAINT_PREP_DONE"
         const val EVT_LAYOUT_FINISHED = "LAYOUT_FINISHED"
+        const val EVT_STREAM_FIRST_BUBBLE = "STREAM_FIRST_BUBBLE"
+        const val EVT_STREAM_NEXT_BUBBLE = "STREAM_NEXT_BUBBLE"
+        const val EVT_STREAM_FIRST_FRAME = "STREAM_FIRST_FRAME"
+        const val EVT_STREAM_ROLLBACK = "STREAM_ROLLBACK"
         const val EVT_OVERLAY_FIRST_FRAME = "OVERLAY_FIRST_FRAME"
 
         private val STAGE_KINDS = setOf(
             AutoTranslateCoordinator.EVT_CLEAN_CAPTURE_START, EVT_CAPTURE_READY,
-            EVT_TRANSLATION_BATCH_READY, EVT_API_REQUEST_START, EVT_API_RESPONSE_RECEIVED,
-            EVT_INPAINT_PREP_DONE, EVT_LAYOUT_FINISHED, EVT_OVERLAY_FIRST_FRAME
+            EVT_TRANSLATION_BATCH_READY, EVT_API_ONLINE_RECOVERY, EVT_API_REQUEST_START, EVT_API_RESPONSE_RECEIVED, EVT_EARLY_TRANSLATION_JOIN, EVT_EARLY_TRANSLATION_REUSED,
+            EVT_API_ATTEMPT_ISSUE, EVT_API_REPAIR_MISSING, EVT_API_REPAIR_QUALITY, EVT_API_REPAIR_DECISION,
+            EVT_OFFLINE_FALLBACK_DONE, EVT_INPAINT_PREP_DONE, EVT_LAYOUT_FINISHED, EVT_OVERLAY_FIRST_FRAME,
+            EVT_STREAM_FIRST_BUBBLE, EVT_STREAM_NEXT_BUBBLE, EVT_STREAM_FIRST_FRAME, EVT_STREAM_ROLLBACK
         )
         private const val MAX_DETAIL_LENGTH = 96
         private val SAFE_STAGE_FIELD = Regex(
             "(?:cached|attempts|hits|misses|batches|items|blocks|retries|failed)=[0-9]{1,6}" +
-                "|(?:ok|cached|fallback|skipped|partial)=(?:true|false)"
+                "|failure=(?:TIMEOUT|NETWORK|PARSE|AUTH|OTHER)" +
+                "|issue=(?:SSE_EOF_OR_LIMIT|SSE_PARTIAL|SSE_SHAPE|ID_UNKNOWN|ID_DUPLICATE|CONTRACT|PARAM_FALLBACK)" +
+                "|(?:ok|cached|fallback|skipped|partial|duringHide|timedOut|head)=(?:true|false)"
         )
         private const val TAG = "ScreenTransDiag"
     }

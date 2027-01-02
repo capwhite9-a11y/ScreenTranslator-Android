@@ -197,4 +197,10 @@
 
     <string name="vision_context_title">视觉辅助翻译（实验性）</string>
     <string name="vision_privacy_hint">默认关闭。开启后，正式在线翻译会尝试发送裁剪并缩放的阅读区图片，可能产生额外费用。会排除系统栏和识别到的地址栏，无法确定裁剪范围时仅发送文字。图片仍可能包含未识别的界面内容，请避免在敏感页面开启。</string>
+    <string name="early_translation_title">识别时提前翻译</string>
+    <string name="early_translation_detail">漫画模式下，可将初步识别、已通过过滤的正文提前发往当前接口。最终识别有变化时会重译，可能增加费用。视觉辅助或自动提取术语开启时停用。</string>
+    <string name="online_only_title">仅用在线翻译</string>
+    <string name="online_only_detail">断流后可改用普通响应。超时或临时网络故障时，每个失败批次最多追加两次纯文字请求，可能增加费用。仍未完成时保留原文，不切换到离线翻译。</string>
+    <string name="repair_translation_title">定向补译</string>
+    <string name="repair_translation_detail">检查缺失编号。翻译成中文时，对疑似照抄的日韩语句或只有标点的结果，按页最多再请求一次。补译仅发送文字，可能增加费用。</string>
 </resources>

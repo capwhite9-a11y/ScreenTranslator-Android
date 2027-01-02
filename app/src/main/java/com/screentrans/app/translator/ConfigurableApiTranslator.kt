@@ -65,6 +65,7 @@ class ConfigurableApiTranslator(
         onExtractedTerms: (List<GlossaryDraftCandidate>) -> Unit = {},
         onHttpAttempt: ((Int) -> Unit)? = null,
         allowLowReasoningEffort: Boolean = true,
+        streamObserver: TranslationStreamObserver? = null,
         onAttempt: (AssembledOpenAiPayload) -> Unit
     ): Result<List<String>> {
         if (!config.enabled) {
@@ -79,13 +80,20 @@ class ConfigurableApiTranslator(
             return Result.failure(TranslationException.ParseError("请求项已全部被安全过滤，未发送到远端"))
         }
 
+        val compact = if (config.earlyTranslationEnabled && config.protocol == ApiProtocol.OPENAI_COMPAT &&
+            !config.visionContextEnabled && !config.autoGlossaryExtractEnabled) {
+            CompactPageIds.create(sanitized.request)
+        } else null
+        val preview = streamObserver?.let { StreamPreview(compact?.restore(it) ?: it) }
         return withContext(Dispatchers.IO) {
+            var accepted = false
             try {
                 val attempt = executeWithDetails(
-                    request = sanitized.request,
+                    request = compact?.request ?: sanitized.request,
                     config = config,
                     allowLowReasoningEffort = allowLowReasoningEffort,
-                    onHttpAttempt = onHttpAttempt?.let { notify -> { notify(sanitized.request.texts.size) } },
+                    onHttpAttempt = onHttpAttempt,
+                    preview = preview,
                     onAttempt = onAttempt
                 )
                 if (attempt.error != null) {
@@ -108,6 +116,8 @@ class ConfigurableApiTranslator(
                     }
                     out
                 }
+                kotlin.coroutines.coroutineContext.ensureActive()
+                accepted = true
                 Result.success(restored)
             } catch (e: CancellationException) {
                 throw e
@@ -131,6 +141,8 @@ class ConfigurableApiTranslator(
                 Result.failure(TranslationException.NetworkError("应用缺少网络访问权限"))
             } catch (_: RuntimeException) {
                 Result.failure(TranslationException.NetworkError("在线 API 请求处理失败"))
+            } finally {
+                if (!accepted) preview?.rollback()
             }
         }
     }
@@ -143,15 +155,16 @@ class ConfigurableApiTranslator(
         request: TranslationRequest,
         config: TranslatorConfig,
         allowLowReasoningEffort: Boolean = false,
-        onHttpAttempt: (() -> Unit)? = null,
+        onHttpAttempt: ((Int) -> Unit)? = null,
+        preview: StreamPreview? = null,
         onAttempt: (AssembledOpenAiPayload) -> Unit = {}
     ): DetailedTranslationAttempt {
         val client = ApiTestClient.createSafeClient(config.timeoutMillis)
         return when (config.protocol) {
             ApiProtocol.OPENAI_COMPAT -> executeOpenAiCompat(
-                client, request, config, allowLowReasoningEffort, onHttpAttempt, onAttempt
+                client, request, config, allowLowReasoningEffort, onHttpAttempt, preview, onAttempt
             )
-            ApiProtocol.DEEPL -> executeDeepL(client, request, config, onHttpAttempt)
+            ApiProtocol.DEEPL -> executeDeepL(client, request, config) { onHttpAttempt?.invoke(request.texts.size) }
             ApiProtocol.CUSTOM_JSON -> executeCustomJson(client, request, config, onHttpAttempt)
         }
     }
@@ -175,7 +188,8 @@ class ConfigurableApiTranslator(
         request: TranslationRequest,
         config: TranslatorConfig,
         allowLowReasoningEffort: Boolean,
-        onHttpAttempt: (() -> Unit)?,
+        onHttpAttempt: ((Int) -> Unit)?,
+        preview: StreamPreview?,
         onAttempt: (AssembledOpenAiPayload) -> Unit
     ): DetailedTranslationAttempt {
         val resolvedUrl = ApiTestClient.resolveOpenAiChatEndpoint(config.endpointUrl)
@@ -188,6 +202,8 @@ class ConfigurableApiTranslator(
         // 纵深防御：未显式开启视觉上下文时，在进入组装层前直接剥离图像字段。
         val effectiveRequest = if (visionAllowed) request else request.copy(visionImageDataUrl = null)
 
+        var stream = capabilities.supportsStreaming && alignedItems != null && preview != null
+        var triedStreamFallback = false
         var includeResponseFormat = config.structuredJsonOutput && capabilities.supportsResponseFormat
         var includeVision = visionAllowed
         val reasoning = if (allowLowReasoningEffort && alignedItems != null && capabilities.supportsReasoningEffort) {
@@ -201,10 +217,26 @@ class ConfigurableApiTranslator(
         var triedVisionFallback = false
         var triedHistoryDrop = false
         var parseAttemptsUsed = 0
+        val diagnostics = if (preview != null) kotlin.coroutines.coroutineContext[PageRepairBudget] else null
+        var attempt = 0
+        fun issue(reason: AttemptIssue) {
+            diagnostics?.reportIssue(reason, attempt, effectiveRequest.texts.size)
+        }
 
         val allowParseRetry = defaultParseRetries > 0 &&
             !(request.items.isEmpty() && request.historyTurns.isEmpty() && request.visionImageDataUrl == null)
         val maxParseRetries = if (allowParseRetry) defaultParseRetries else 0
+        // Reuse the existing bounded parse retry. A broken stream must not be
+        // replayed in streaming mode, and must not disable SSE for other pages.
+        fun retryPlainJson(): Boolean {
+            if (parseAttemptsUsed >= maxParseRetries) return false
+            parseAttemptsUsed++
+            if (config.onlineOnlyEnabled) {
+                stream = false
+                includeVision = false
+            }
+            return true
+        }
 
         while (true) {
             kotlin.coroutines.coroutineContext.ensureActive()
@@ -213,7 +245,10 @@ class ConfigurableApiTranslator(
                 alignedItems = alignedItems,
                 config = config,
                 includeVision = includeVision,
-                maxHistoryPagesOverride = maxHistoryPagesOverride,
+                // A repeated malformed reply can reflect stale IDs from a previous page.
+                // Retry only the current batch, still requiring an exact ID bijection.
+                maxHistoryPagesOverride = if (parseAttemptsUsed > 0) 0 else maxHistoryPagesOverride,
+                repairAlignment = parseAttemptsUsed > 0,
                 includeResponseFormat = includeResponseFormat,
                 autoGlossaryExtractEnabled = config.autoGlossaryExtractEnabled
             )
@@ -229,12 +264,33 @@ class ConfigurableApiTranslator(
                 payload.put("response_format", assembled.responseFormat)
             }
 
-            val call = client.newCall(buildPostRequest(config, payload.toString(), resolvedUrl))
+            if (stream) payload.put("stream", true)
+            val transport = kotlin.coroutines.coroutineContext[HttpTimings]?.observe(
+                client, effectiveRequest.texts.size, stream, alignedItems?.sumOf { it.regionId.length } ?: 0
+            ) ?: client
+            val call = transport.newCall(buildPostRequest(config, payload.toString(), resolvedUrl))
+            ++attempt
+            preview?.beginAttempt()
             onAttempt(assembled)
-            val raw = awaitTranslationResponse(call, onHttpAttempt)
+            val response = if (stream) {
+                kotlin.coroutines.coroutineContext.ensureActive()
+                onHttpAttempt?.invoke(effectiveRequest.texts.size)
+                try {
+                    call.readChatStream(requireNotNull(alignedItems), config.apiKey.trim(), requireNotNull(preview))
+                } catch (e: TranslationException.ParseError) {
+                    preview?.rollback()
+                    issue(requireNotNull(preview).issue)
+                    if (e.refused || !retryPlainJson()) throw e
+                    continue
+                }
+            } else {
+                ChatResponse(awaitTranslationResponse(call) { onHttpAttempt?.invoke(effectiveRequest.texts.size) })
+            }
+            val raw = response.raw
             if (raw.code !in 200..299) {
                 if (effort != null && OnlineTranslationContract.isReasoningParamUnsupported(raw.code, raw.body)) {
                     effort = null
+                    issue(AttemptIssue.PARAM_FALLBACK)
                     OnlineEndpointCapabilityCache.markUnsupported(capabilityKey, reasoningEffort = true)
                     continue
                 }
@@ -243,6 +299,7 @@ class ConfigurableApiTranslator(
                 ) {
                     includeResponseFormat = false
                     triedResponseFormatFallback = true
+                    issue(AttemptIssue.PARAM_FALLBACK)
                     continue
                 }
                 if (assembled.usedVision &&
@@ -250,6 +307,7 @@ class ConfigurableApiTranslator(
                 ) {
                     includeVision = false
                     triedVisionFallback = true
+                    issue(AttemptIssue.PARAM_FALLBACK)
                     continue
                 }
                 if ((raw.code == 400 || raw.code == 413) &&
@@ -259,6 +317,13 @@ class ConfigurableApiTranslator(
                 ) {
                     maxHistoryPagesOverride = 0
                     triedHistoryDrop = true
+                    issue(AttemptIssue.PARAM_FALLBACK)
+                    continue
+                }
+                if (stream && raw.code in setOf(400, 422, 501) && STREAM_PARAM.containsMatchIn(raw.body)) {
+                    stream = false
+                    triedStreamFallback = true
+                    issue(AttemptIssue.PARAM_FALLBACK)
                     continue
                 }
                 return DetailedTranslationAttempt(
@@ -267,44 +332,72 @@ class ConfigurableApiTranslator(
                 )
             }
 
-            val trimmedBody = raw.body.trim()
-            if (trimmedBody.isBlank()) {
-                return DetailedTranslationAttempt(
-                    httpStatus = raw.code,
-                    error = TranslationException.ParseError("接口响应体为空")
-                )
-            }
-            if (!trimmedBody.startsWith("{")) {
-                return DetailedTranslationAttempt(
-                    httpStatus = raw.code,
-                    error = TranslationException.ParseError("响应体不是有效的 JSON 对象")
-                )
-            }
-            val root = try {
-                JSONObject(trimmedBody)
-            } catch (_: JSONException) {
-                return DetailedTranslationAttempt(
-                    httpStatus = raw.code,
-                    error = TranslationException.ParseError("响应 JSON 解析失败，请检查接口响应格式")
-                )
-            }
-            val responseModel = ApiTestClient.extractResponseModel(root)
-            val rawContent = try {
-                val choices = root.optJSONArray("choices")
-                    ?: throw TranslationException.ParseError("响应中缺少 choices 字段")
-                if (choices.length() == 0) {
-                    throw TranslationException.ParseError("响应 choices 为空")
+            val responseModel: String?
+            val rawContent: String
+            if (response.page != null) {
+                responseModel = response.page.model
+                rawContent = response.page.content
+            } else {
+                val trimmedBody = raw.body.trim()
+                if (config.onlineOnlyEnabled && (trimmedBody.isBlank() || !trimmedBody.startsWith("{")) &&
+                    retryPlainJson()) {
+                    preview?.rollback()
+                    issue(AttemptIssue.CONTRACT)
+                    continue
                 }
-                val messageObj = choices.optJSONObject(0)?.optJSONObject("message")
-                    ?: throw TranslationException.ParseError("响应中缺少 choices[0].message")
-                messageObj.opt("content") as? String
-                    ?: throw TranslationException.ParseError("响应中缺少字符串类型的 choices[0].message.content")
-            } catch (e: TranslationException) {
-                return DetailedTranslationAttempt(
-                    httpStatus = raw.code,
-                    responseModel = responseModel,
-                    error = e
-                )
+                if (trimmedBody.isBlank()) {
+                    return DetailedTranslationAttempt(
+                        httpStatus = raw.code,
+                        error = TranslationException.ParseError("接口响应体为空")
+                    )
+                }
+                if (!trimmedBody.startsWith("{")) {
+                    return DetailedTranslationAttempt(
+                        httpStatus = raw.code,
+                        error = TranslationException.ParseError("响应体不是有效的 JSON 对象")
+                    )
+                }
+                val root = try {
+                    JSONObject(trimmedBody)
+                } catch (_: JSONException) {
+                    if (config.onlineOnlyEnabled && retryPlainJson()) {
+                        preview?.rollback()
+                        issue(AttemptIssue.CONTRACT)
+                        continue
+                    }
+                    return DetailedTranslationAttempt(
+                        httpStatus = raw.code,
+                        error = TranslationException.ParseError("响应 JSON 解析失败，请检查接口响应格式")
+                    )
+                }
+                responseModel = ApiTestClient.extractResponseModel(root)
+                rawContent = try {
+                    if (!root.isNull("error")) refusedResponse()
+                    val choices = root.optJSONArray("choices")
+                        ?: throw TranslationException.ParseError("响应中缺少 choices 字段")
+                    if (choices.length() == 0) {
+                        throw TranslationException.ParseError("响应 choices 为空")
+                    }
+                    val choice = choices.optJSONObject(0)
+                    if (choice?.optString("finish_reason") == "content_filter") refusedResponse()
+                    val messageObj = choice?.optJSONObject("message")
+                        ?: throw TranslationException.ParseError("响应中缺少 choices[0].message")
+                    if (!messageObj.isNull("refusal")) refusedResponse()
+                    messageObj.opt("content") as? String
+                        ?: throw TranslationException.ParseError("响应中缺少字符串类型的 choices[0].message.content")
+                } catch (e: TranslationException) {
+                    if (config.onlineOnlyEnabled && e is TranslationException.ParseError &&
+                        !e.refused && retryPlainJson()) {
+                        preview?.rollback()
+                        issue(AttemptIssue.CONTRACT)
+                        continue
+                    }
+                    return DetailedTranslationAttempt(
+                        httpStatus = raw.code,
+                        responseModel = responseModel,
+                        error = e
+                    )
+                }
             }
 
             val parsedResult = OnlineTranslationContract.parseAndValidateResponse(
@@ -314,9 +407,10 @@ class ConfigurableApiTranslator(
             )
             if (parsedResult.isSuccess) {
                 val parsed = parsedResult.getOrThrow()
-                if (triedResponseFormatFallback || triedVisionFallback) {
+                if (triedResponseFormatFallback || triedVisionFallback || triedStreamFallback) {
                     OnlineEndpointCapabilityCache.markUnsupported(
-                        capabilityKey, responseFormat = triedResponseFormatFallback, vision = triedVisionFallback
+                        capabilityKey, responseFormat = triedResponseFormatFallback, vision = triedVisionFallback,
+                        streaming = triedStreamFallback
                     )
                 }
                 return DetailedTranslationAttempt(
@@ -327,8 +421,19 @@ class ConfigurableApiTranslator(
                 )
             }
 
+            preview?.rollback()
+            issue(AttemptIssue.CONTRACT)
             if (parseAttemptsUsed < maxParseRetries) {
-                parseAttemptsUsed++
+                val recovered = if (alignedItems != null) {
+                    OnlinePageRepair.missing(rawContent, effectiveRequest, config, onHttpAttempt)
+                } else null
+                if (recovered != null) {
+                    return DetailedTranslationAttempt(
+                        translations = recovered.getOrNull(), httpStatus = raw.code,
+                        responseModel = responseModel, error = recovered.exceptionOrNull()
+                    )
+                }
+                retryPlainJson()
                 continue
             }
 
@@ -414,7 +519,7 @@ class ConfigurableApiTranslator(
         client: OkHttpClient,
         request: TranslationRequest,
         config: TranslatorConfig,
-        onHttpAttempt: (() -> Unit)?
+        onHttpAttempt: ((Int) -> Unit)?
     ): DetailedTranslationAttempt {
         val template = config.requestBodyTemplate.trim()
         val responsePath = config.responseJsonPath.trim()
@@ -435,8 +540,8 @@ class ConfigurableApiTranslator(
                     itemsJson = buildItemsJsonArray(effectiveItems).toString()
                 )
                 val raw = awaitTranslationResponse(
-                    client.newCall(buildPostRequest(config, payload)), onHttpAttempt
-                )
+                    client.newCall(buildPostRequest(config, payload))
+                ) { onHttpAttempt?.invoke(request.texts.size) }
                 if (raw.code !in 200..299) {
                     return DetailedTranslationAttempt(httpStatus = raw.code, error = buildHttpError(raw.code))
                 }
@@ -486,8 +591,8 @@ class ConfigurableApiTranslator(
                         itemsJson = null
                     )
                     val raw = awaitTranslationResponse(
-                        client.newCall(buildPostRequest(config, payload)), onHttpAttempt
-                    )
+                        client.newCall(buildPostRequest(config, payload))
+                    ) { onHttpAttempt?.invoke(1) }
                     lastStatus = raw.code
                     if (raw.code !in 200..299) {
                         return DetailedTranslationAttempt(httpStatus = raw.code, error = buildHttpError(raw.code))
@@ -575,6 +680,7 @@ class ConfigurableApiTranslator(
         private val THINK_BLOCK = Regex("""<think>[\s\S]*?</think>""", RegexOption.IGNORE_CASE)
         private val CODE_FENCE = Regex("""^```(?:json)?\s*([\s\S]*?)\s*```$""", RegexOption.IGNORE_CASE)
         private val SEGMENT_PATTERN = Regex("""^([^\[.\]]*)(?:\[(\*|\d+)])?$""")
+        private val STREAM_PARAM = Regex("""\bstream(?:ing)?\b""", RegexOption.IGNORE_CASE)
         private val OPENAI_REASONING_FAMILY = Regex("""^(?:o[134]|gpt-[56](?:\.\d+)?)(?:-|$)""")
         private val GEMINI_REASONING_FAMILY = Regex("""^gemini-(?:2\.5|3(?:\.\d+)?)(?:-|$)""")
         private val OTHER_REASONING_FAMILY = Regex("""^(?:deepseek-r1|deepseek-v3\.2|qwen3(?:\.\d+)?|qwq)(?:-|$)""")

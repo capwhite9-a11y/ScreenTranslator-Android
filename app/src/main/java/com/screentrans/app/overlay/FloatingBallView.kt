@@ -252,6 +252,24 @@ class FloatingBallView(
         limits.y = (limits.y - params.height).coerceAtLeast(0)
     }
 
+    /** Called while the scan has the ball hidden. Keep its dock unless that
+     * entire edge is occupied. LayoutParams coordinates exclude system insets. */
+    internal fun avoidText(boxes: List<PixelBox>) {
+        val wm = manager ?: return
+        if (interacting || boxes.isEmpty()) return
+        val current = getLastKnownScreenBounds()
+        if (current.isEmpty) return
+        updateLimits(wm)
+        val dx = current.left - params.x
+        val dy = current.top - params.y
+        val bounds = PixelBox(dx, dy, dx + limits.x + current.width, dy + limits.y + current.height)
+        val target = FloatingBallPlacement.avoid(current, bounds, boxes, dp(4))
+        if (target != current) {
+            dockRight = target.left - dx >= limits.x / 2
+            moveTo(target.left - dx, target.top - dy)
+        }
+    }
+
     private fun moveTo(x: Int, y: Int) {
         val wm = manager ?: return
         params.x = x.coerceIn(0, limits.x)

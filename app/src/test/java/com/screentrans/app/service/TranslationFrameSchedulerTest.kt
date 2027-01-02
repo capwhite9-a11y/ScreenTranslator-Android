@@ -36,9 +36,16 @@ class TranslationFrameSchedulerTest {
         val busyEvents = mutableListOf<Boolean>()
         val recognized = mutableListOf<Int>()
         val shown = mutableListOf<Int>()
+        var partial = false
+        var pipelineFinishes = 0
         val scheduler = TranslationFrameScheduler(
-            scope, coordinator, { reader }, { smart }, { sync() }, { error("probe") }
+            scope, coordinator, { reader }, { smart }, { sync() }, { error("probe") },
+            cancelPreview = { partial = false }
         )
+        override fun onPipelineFinished(taskId: Long) {
+            pipelineFinishes++
+            partial = false
+        }
         init { coordinator.setSmartIdleDelayMs(1500) }
         fun sync() { monitoring = scheduler.shouldMonitor(visible) }
         fun mode(enabled: Boolean) {
@@ -62,7 +69,7 @@ class TranslationFrameSchedulerTest {
             return version
         }
         override fun isUserInteractingWithBall() = false
-        override fun isOverlayShowing() = visible
+        override fun isOverlayShowing() = visible || partial
         override fun getContentBounds(frame: Int) = PixelBox(0, 0, 64, 64)
         override fun getExcludedOverlayBoxes() = emptyList<PixelBox>()
         override fun extractSample(frame: Int) = GrayscaleSample(64, 64, 64, IntArray(4096) { frame })
@@ -96,6 +103,40 @@ class TranslationFrameSchedulerTest {
         override fun notifyEmpty(automatic: Boolean) {}
         override fun notifyError(message: String, automatic: Boolean) { onError(message) }
         override suspend fun awaitSettleDelay(millis: Long) = delay(millis)
+    }
+
+    @Test fun pageTurnClearsPartialBeforeNonCancellableWorkReturns() = runTest {
+        val host = Host(backgroundScope)
+        host.ocrDelay = 2500
+        host.beforeTranslation = { host.partial = true }
+        host.scheduler.requestManual()
+        runCurrent()
+        assertTrue(host.partial)
+        host.turn()
+        assertFalse(host.partial)
+        assertEquals(0, host.pipelineFinishes)
+        advanceTimeBy(2600)
+        assertEquals(1, host.pipelineFinishes)
+        assertTrue(host.shown.isEmpty())
+    }
+
+    @Test fun sameSignatureAndErrorAlwaysReleaseProvisionalWindows() = runTest {
+        val host = Host(backgroundScope)
+        host.beforeTranslation = { host.partial = true }
+        repeat(2) {
+            host.scheduler.requestManual()
+            runCurrent()
+            assertFalse(host.partial)
+        }
+        assertEquals(listOf(10), host.shown)
+        host.onError = { host.failures++ }
+        host.beforeTranslation = { host.partial = true; error("synthetic failure") }
+        host.scheduler.requestManual()
+        runCurrent()
+        assertEquals(1, host.failures)
+        assertEquals(3, host.pipelineFinishes)
+        assertFalse(host.partial)
+        assertTrue(host.visible)
     }
 
     @Test fun readerPausesAllPathsAndResumesSmartMode() = runTest {

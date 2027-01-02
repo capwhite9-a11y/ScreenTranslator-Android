@@ -9,7 +9,8 @@ internal object OnlineEndpointCapabilityCache {
     data class Capabilities(
         val supportsResponseFormat: Boolean = true,
         val supportsVision: Boolean = true,
-        val supportsReasoningEffort: Boolean = true
+        val supportsReasoningEffort: Boolean = true,
+        val supportsStreaming: Boolean = true
     )
 
     private val defaults = Capabilities()
@@ -27,13 +28,15 @@ internal object OnlineEndpointCapabilityCache {
         key: Key,
         responseFormat: Boolean = false,
         vision: Boolean = false,
-        reasoningEffort: Boolean = false
+        reasoningEffort: Boolean = false,
+        streaming: Boolean = false
     ) {
         val current = entries[key] ?: defaults
         entries[key] = Capabilities(
             supportsResponseFormat = current.supportsResponseFormat && !responseFormat,
             supportsVision = current.supportsVision && !vision,
-            supportsReasoningEffort = current.supportsReasoningEffort && !reasoningEffort
+            supportsReasoningEffort = current.supportsReasoningEffort && !reasoningEffort,
+            supportsStreaming = current.supportsStreaming && !streaming
         )
     }
 

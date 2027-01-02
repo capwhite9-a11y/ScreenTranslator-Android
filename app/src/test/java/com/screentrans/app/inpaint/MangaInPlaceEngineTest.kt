@@ -995,6 +995,29 @@ class MangaInPlaceEngineTest {
     }
 
     @Test
+    fun onlineEchoAndSymbolOnlyResultsKeepTheArtButRealShortTextRenders() {
+        val image = blankImage(320, 260, 0xff101010.toInt())
+        drawOval(image, 160, 130, 104, 72, -1)
+        val box = PixelBox(108, 110, 212, 150)
+        drawSyntheticHorizontalGlyphs(image, box, 0xff101010.toInt())
+        for ((source, text) in listOf("太郎" to "太郎", "かな" to "かな", "Luna" to "Luna", "声" to "…", "ドン" to "咚")) {
+            val region = makeRegion("text", box, listOf(box), TextOrientation.HORIZONTAL, text)
+                .copy(rawOcrText = source, mergedSourceText = source,
+                    translationEngineId = com.screentrans.app.translator.TranslatorRegistry.PROVIDER_ONLINE)
+            val item = renderSynthetic(image, region, false)
+            if (text == "咚") {
+                assertEquals(RegionStatus.TYPESET_READY, item.region.status)
+            } else {
+                assertEquals(RegionStatus.FALLBACK_UNRELIABLE_TEXT, item.region.status)
+                assertTrue(item.lines.isEmpty())
+                assertNull(item.patchArgb)
+                assertNull(item.patchScreenBox)
+                assertEquals(text, item.region.translatedText)
+            }
+        }
+    }
+
+    @Test
     fun cjkNamesAndChangedShortTranslationsStillTypeset() {
         val image = blankImage(320, 260, 0xff101010.toInt())
         drawOval(image, 160, 130, 104, 72, -1)

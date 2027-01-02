@@ -72,7 +72,8 @@ class TranslationOverlayView(
         class InPlaceItem(
             windowBox: PixelBox,
             val item: InPlaceRenderItem,
-            val patch: CachedBitmap?
+            val patch: CachedBitmap?,
+            val maskClip: Path?
         ) : SliceRenderSpec(windowBox)
 
         class CompatCard(
@@ -82,7 +83,6 @@ class TranslationOverlayView(
     }
 
     private inner class BubbleSliceView(context: Context) : View(context) {
-        private val sliceLoc = IntArray(2)
         var spec: SliceRenderSpec? = null
 
         init {
@@ -95,12 +95,15 @@ class TranslationOverlayView(
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val current = spec ?: return
-            getLocationOnScreen(sliceLoc)
+            // A delayed WindowManager relocation can report the previous screen position
+            // even after a draw at the new size. This surface always owns the local pixels
+            // of its current spec. Never translate them with a previous window's origin.
+            val box = current.windowBox
             canvas.save()
-            canvas.translate(-sliceLoc[0].toFloat(), -sliceLoc[1].toFloat())
+            canvas.translate(-box.left.toFloat(), -box.top.toFloat())
             try {
                 when (current) {
-                    is SliceRenderSpec.InPlaceItem -> drawSingleInPlaceItem(canvas, current.item, current.patch)
+                    is SliceRenderSpec.InPlaceItem -> drawSingleInPlaceItem(canvas, current)
                     is SliceRenderSpec.CompatCard -> drawCompatBlock(canvas, current.layout)
                 }
             } finally {
@@ -112,8 +115,14 @@ class TranslationOverlayView(
     private class BubbleSliceHost(
         val view: BubbleSliceView,
         val params: WindowManager.LayoutParams,
-        var attached: Boolean = false
+        var attached: Boolean = false,
+        var identity: SliceIdentity? = null
     )
+
+    private fun SliceRenderSpec.identity(): SliceIdentity? {
+        val region = (this as? SliceRenderSpec.InPlaceItem)?.item?.region ?: return null
+        return SliceIdentity(region.frameId, region.regionId, windowBox)
+    }
 
     internal var onOccupiedScreenBoxesChanged: (() -> Unit)? = null
     var onRegionSelectRequest: (() -> Unit)? = null
@@ -129,6 +138,7 @@ class TranslationOverlayView(
     private var readerAttached = false
     private var lastInsets: WindowInsets? = null
     private val bubbleSlicePool = mutableListOf<BubbleSliceHost>()
+    private val streamingWindows = StreamingBubbleWindows<CachedBitmap>(MAX_TIGHT_SLICE_WINDOWS)
 
     private var currentFrame: InPlaceRenderFrame? = null
     private var pendingFrame: InPlaceRenderFrame? = null
@@ -427,6 +437,44 @@ class TranslationOverlayView(
         lastInsets = null
     }
 
+    /**
+     * 调用方已在主线程检查任务版本。已有稳定译层时保持其可见，避免在原有窗口上重复擦字。
+     * 临时窗口与整页复用同一窗口池，每次仅安装新到达的一项，最终提交前不开放全文阅读。
+     */
+    internal fun appendStreamingBubble(frame: InPlaceRenderFrame): Boolean {
+        val wm = windowManager ?: return false
+        if (!mainAttached || readerAttached || hasRenderableContent()) return false
+        val installed = try {
+            streamingWindows.append(frame, fullScreenBounds()) { index, item, box ->
+                val clip = buildTextMaskClip(item, FrameCoordinateMapper(frame.meta))
+                if (clip?.isEmpty == true) return@append null
+                val patch = CachedBitmap(requireNotNull(item.patchScreenBox), requireNotNull(item.patchArgb).toAndroidBitmap())
+                val spec = SliceRenderSpec.InPlaceItem(box, item, patch, clip)
+                if (installSliceWindow(wm, index, spec)) patch else {
+                    patch.bitmap.recycle()
+                    null
+                }
+            }
+        } catch (_: RuntimeException) {
+            // 屏幕或窗口权限变化时保留原图，正常的整页提交仍可继续。
+            false
+        }
+        if (installed) onOccupiedScreenBoxesChanged?.invoke()
+        return installed
+    }
+
+    internal fun rollbackStreamingBubbles() {
+        if (!streamingWindows.active) return
+        releaseStreamingWindows()
+        onOccupiedScreenBoxesChanged?.invoke()
+    }
+
+    private fun releaseStreamingWindows() {
+        if (!streamingWindows.active) return
+        hideAllSliceWindows(clearSpecs = true)
+        streamingWindows.clear { it.bitmap.recycle() }
+    }
+
     fun showInPlaceFrame(frame: InPlaceRenderFrame, visibleForCapture: Boolean = true) {
         if (frame.items.isEmpty() && frame.compatBlocks.isEmpty()) {
             clearBlocks()
@@ -472,7 +520,9 @@ class TranslationOverlayView(
 
     fun clearBlocks() {
         visibility = GONE
+        releaseStreamingWindows()
         hideAllSliceWindows(clearSpecs = true)
+        bubbleSlicePool.forEach { it.identity = null }
         toolbarController.onCleared()
         hideToolbarWindow()
         readerWindow.visibility = GONE
@@ -498,6 +548,9 @@ class TranslationOverlayView(
     }
 
     fun setVisibleForCapture(visible: Boolean) {
+        // 纯净截图是下一次任务的边界，不可在截图结束后恢复旧任务的临时项。
+        if (!visible) releaseStreamingWindows()
+        if (streamingWindows.active) return
         val hasContent = hasRenderableContent()
         if (toolbarController.shouldShowToolbar(visible, hasContent, readerAttached)) {
             updatePeekToggleUi()
@@ -577,9 +630,13 @@ class TranslationOverlayView(
     }
 
     fun isShowingOverlay(): Boolean {
+        // addView 完成到首帧绘制之间也必须立刻排除气泡区域，防止误判翻页。
+        if (streamingWindows.active) return true
         if (!hasRenderableContent()) return false
         val mainShowing = visibility == VISIBLE && isAttachedToWindow
-        val sliceShowing = bubbleSlicePool.any { it.attached && it.view.visibility == VISIBLE && it.view.isAttachedToWindow }
+        // addView has accepted a visible slice before the first traversal sets
+        // isAttachedToWindow. Keep the page listener alive across that gap.
+        val sliceShowing = bubbleSlicePool.any { it.attached && it.view.visibility == VISIBLE && it.view.spec != null }
         val readerShowing = readerAttached && readerWindow.visibility == VISIBLE && readerWindow.isAttachedToWindow
         return mainShowing || sliceShowing || isToolbarVisible() || readerShowing
     }
@@ -613,6 +670,7 @@ class TranslationOverlayView(
     }
 
     fun getOccupiedScreenBoxes(): List<PixelBox> {
+        if (streamingWindows.active) return streamingWindows.occupiedBoxes()
         if (!isShowingOverlay()) return emptyList()
         if (readerAttached && readerWindow.visibility == VISIBLE) {
             return listOf(fullScreenBounds())
@@ -624,7 +682,7 @@ class TranslationOverlayView(
             val frame = currentFrame
             if (frame != null && frame.displayMode == DisplayMode.MANGA_INPLACE) {
                 for (item in frame.items) {
-                    if (item.region.status == RegionStatus.TYPESET_READY || item.region.status == RegionStatus.SFX_CAPTION) {
+                    if (item.region.status.drawsTextIn(frame.displayMode)) {
                         val rendered = listOfNotNull(item.patchScreenBox, item.screenTypesetBox)
                             .filterNot { it.isEmpty }
                             .reduceOrNull(PixelBox::union)
@@ -682,6 +740,7 @@ class TranslationOverlayView(
     }
 
     override fun onDetachedFromWindow() {
+        releaseStreamingWindows()
         recycleCachedBitmaps()
         super.onDetachedFromWindow()
     }
@@ -728,6 +787,7 @@ class TranslationOverlayView(
 
     private fun commitInPlaceFrame(frame: InPlaceRenderFrame) {
         replaceCachedBitmaps(frame)
+        releaseStreamingWindows()
         currentFrame = frame
         legacyContent = null
         planned = emptyList()
@@ -759,6 +819,7 @@ class TranslationOverlayView(
     }
 
     private fun commitLegacyContent(next: LegacyContent) {
+        releaseStreamingWindows()
         recycleCachedBitmaps()
         toolbarController.onLegacyContentCommitted()
         currentFrame = null
@@ -873,12 +934,13 @@ class TranslationOverlayView(
         }
     }
 
-    private fun drawSingleInPlaceItem(canvas: Canvas, item: InPlaceRenderItem, patch: CachedBitmap?) {
+    private fun drawSingleInPlaceItem(canvas: Canvas, spec: SliceRenderSpec.InPlaceItem) {
+        val patch = spec.patch
         if (patch != null && !patch.bitmap.isRecycled) {
             patchDstRect.set(patch.box.left, patch.box.top, patch.box.right, patch.box.bottom)
             canvas.drawBitmap(patch.bitmap, null, patchDstRect, patchPaint)
         }
-        drawSingleInPlaceText(canvas, item)
+        drawSingleInPlaceText(canvas, spec.item, spec.maskClip)
     }
 
     // 字体的实际墨迹和反色描边可能伸出测量框。每帧只为排版框附近建立一次裁剪路径，
@@ -913,18 +975,21 @@ class TranslationOverlayView(
         return path
     }
 
-    private fun drawSingleInPlaceText(canvas: Canvas, item: InPlaceRenderItem) {
+    private fun drawSingleInPlaceText(
+        canvas: Canvas,
+        item: InPlaceRenderItem,
+        maskClip: Path? = textMaskClips[item]
+    ) {
         if (item.lines.isEmpty() || (item.region.status != RegionStatus.TYPESET_READY &&
-                item.region.status != RegionStatus.SFX_CAPTION)) return
+                !item.region.status.isTextOnly)) return
         inPlaceTextPaint.clearShadowLayer()
         inPlaceTextPaint.textSize = item.fontSizePx
         val metrics = if (item.lines.any { it.isVertical }) inPlaceTextPaint.fontMetrics else null
         val strokeColor = item.textStrokeColor
         val strokeWidth = item.textStrokeWidthPx
-        val clipBox = (if (item.region.status == RegionStatus.SFX_CAPTION) {
+        val clipBox = (if (item.region.status.isTextOnly) {
             item.screenTypesetBox
         } else item.screenBubbleBounds)?.takeUnless { it.isEmpty }
-        val maskClip = textMaskClips[item]
         if (maskClip != null) {
             canvas.save()
             canvas.clipPath(maskClip)
@@ -989,24 +1054,11 @@ class TranslationOverlayView(
         val specs = mutableListOf<SliceRenderSpec>()
         if (frame != null) {
             frame.items.forEachIndexed { index, item ->
-                if (item.region.status != RegionStatus.SFX_CAPTION &&
-                    (frame.displayMode != DisplayMode.MANGA_INPLACE || item.region.status != RegionStatus.TYPESET_READY)
-                ) return@forEachIndexed
+                if (!item.region.status.drawsTextIn(frame.displayMode)) return@forEachIndexed
                 val patch = activePatchesByItemIndex[index]
                 if (patch == null && item.lines.isEmpty()) return@forEachIndexed
-                val strokePad = if (item.textStrokeWidthPx > 0f) {
-                    ceil(item.textStrokeWidthPx).toInt().coerceAtLeast(1) + 1
-                } else {
-                    1
-                }
-                val rawBox = listOfNotNull(
-                    patch?.box,
-                    item.screenTypesetBox?.takeUnless { it.isEmpty }
-                ).filterNot { it.isEmpty }.reduceOrNull(PixelBox::union) ?: return@forEachIndexed
-                val windowBox = rawBox.expand(strokePad, strokePad).intersect(screen) ?: return@forEachIndexed
-                if (!windowBox.isEmpty) {
-                    specs.add(SliceRenderSpec.InPlaceItem(windowBox, item, patch))
-                }
+                val windowBox = item.sliceBounds(patch?.box, screen) ?: return@forEachIndexed
+                specs.add(SliceRenderSpec.InPlaceItem(windowBox, item, patch, textMaskClips[item]))
             }
         }
         if (needsCompatLayout()) {
@@ -1022,56 +1074,70 @@ class TranslationOverlayView(
         val wm = windowManager ?: return false
         val specs = buildTightSliceSpecs()
         if (specs.size > MAX_TIGHT_SLICE_WINDOWS) return false
+        val order = stableSliceOrder(bubbleSlicePool.map { it.identity }, specs.map { it.identity() })
         for (i in specs.indices) {
-            val spec = specs[i]
-            val box = spec.windowBox
-            val host = if (i < bubbleSlicePool.size) {
-                bubbleSlicePool[i]
-            } else {
-                val params = WindowManager.LayoutParams(
-                    box.width,
-                    box.height,
-                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                    PixelFormat.TRANSLUCENT
-                ).apply {
-                    gravity = Gravity.TOP or Gravity.START
-                    x = box.left
-                    y = box.top
-                    alpha = 1f
-                    windowAnimations = 0
-                    applyCutoutMode(this)
-                }
-                BubbleSliceHost(BubbleSliceView(context), params).also(bubbleSlicePool::add)
-            }
-            host.params.x = box.left
-            host.params.y = box.top
-            host.params.width = box.width
-            host.params.height = box.height
-            host.params.alpha = 1f
-            host.view.spec = spec
-            host.view.visibility = VISIBLE
-            try {
-                if (!host.attached) {
-                    wm.addView(host.view, host.params)
-                    host.attached = true
-                } else {
-                    wm.updateViewLayout(host.view, host.params)
-                }
-            } catch (_: RuntimeException) {
-                hideAllSliceWindows(clearSpecs = false)
+            if (!installSliceWindow(wm, i, specs[order[i]])) {
+                hideAllSliceWindows(clearSpecs = true)
                 return false
             }
-            host.view.invalidate()
         }
         for (i in specs.size until bubbleSlicePool.size) {
             val host = bubbleSlicePool[i]
             host.view.spec = null
             host.view.visibility = GONE
         }
+        return true
+    }
+
+    private fun installSliceWindow(wm: WindowManager, i: Int, spec: SliceRenderSpec): Boolean {
+        val box = spec.windowBox
+        val host = if (i < bubbleSlicePool.size) {
+            bubbleSlicePool[i]
+        } else {
+            val params = WindowManager.LayoutParams(
+                box.width,
+                box.height,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                // These are absolute screen coordinates, including on RTL devices.
+                gravity = Gravity.TOP or Gravity.LEFT
+                x = box.left
+                y = box.top
+                alpha = 1f
+                windowAnimations = 0
+                applyCutoutMode(this)
+            }
+            BubbleSliceHost(BubbleSliceView(context), params).also(bubbleSlicePool::add)
+        }
+        val changed = host.params.x != box.left || host.params.y != box.top ||
+            host.params.width != box.width || host.params.height != box.height
+        host.params.x = box.left
+        host.params.y = box.top
+        host.params.width = box.width
+        host.params.height = box.height
+        host.params.alpha = 1f
+        host.view.spec = spec
+        host.view.visibility = VISIBLE
+        try {
+            if (!host.attached) {
+                wm.addView(host.view, host.params)
+                host.attached = true
+            } else if (changed || host.identity == null) {
+                wm.updateViewLayout(host.view, host.params)
+            }
+            host.identity = spec.identity()
+        } catch (_: RuntimeException) {
+            host.identity = null
+            host.view.spec = null
+            host.view.visibility = GONE
+            return false
+        }
+        host.view.invalidate()
         return true
     }
 
@@ -1231,7 +1297,7 @@ class TranslationOverlayView(
         var fallbackCount = 0
 
         for (item in frame.items) {
-            if (item.region.status == RegionStatus.TYPESET_READY) typesetCount++ else fallbackCount++
+            if (item.region.status.drawsTextIn(DisplayMode.MANGA_INPLACE)) typesetCount++ else fallbackCount++
 
             // 字形遮罩范围
             val glyphBox = (item.debugGlyphMaskBoundsInScreen ?: item.patchScreenBox)?.takeUnless { it.isEmpty }
@@ -1371,6 +1437,8 @@ class TranslationOverlayView(
 
     private fun debugStatusCode(status: RegionStatus): String = when (status) {
         RegionStatus.SFX_CAPTION -> "SFX"
+        RegionStatus.BODY_CAPTION -> "NOTE"
+        RegionStatus.OUTLINED_TRANSLATION -> "INK"
         RegionStatus.TYPESET_READY -> "OK"
         RegionStatus.FALLBACK_UNRELIABLE_BUBBLE -> "BBL"
         RegionStatus.FALLBACK_UNRELIABLE_TEXT -> "TXT"
@@ -1480,7 +1548,7 @@ class TranslationOverlayView(
         if (showModeToggle) {
             if (displayMode == DisplayMode.MANGA_INPLACE) {
                 modeToggleButton.text = "嵌字"
-                modeToggleButton.contentDescription = "当前漫画原位嵌字模式，点击切换为兼容悬浮卡片"
+                modeToggleButton.contentDescription = "当前漫画自动嵌字模式，点击切换为兼容悬浮卡片"
                 modeToggleButton.setTextColor(Color.WHITE)
                 modeToggleButton.background = ripplePill(0xFF2563EB.toInt())
             } else {
@@ -1518,8 +1586,8 @@ class TranslationOverlayView(
         return buildList {
             for (item in frame.items) {
                 if (item.lines.isEmpty()) continue
-                val caption = item.region.status == RegionStatus.SFX_CAPTION
-                if (!caption && (!inPlace || item.region.status != RegionStatus.TYPESET_READY)) continue
+                val caption = item.region.status.isCaption
+                if (!item.region.status.drawsTextIn(frame.displayMode)) continue
                 val text = item.screenTypesetBox?.takeUnless { it.isEmpty }
                     ?: item.screenBubbleBounds?.takeUnless { it.isEmpty } ?: item.screenSourceBox
                 add(text)
@@ -1664,8 +1732,10 @@ class TranslationOverlayView(
         val filteredCount = frame.items.count { it.region.status == RegionStatus.FILTERED_NON_BODY }
         val translatedCount = TranslationContentFilter.countTranslatedSuccess(frame.items.map { it.region })
         val typesetCount = frame.items.count { it.region.status == RegionStatus.TYPESET_READY }
-        val keptOriginalCount = (totalCandidates - filteredCount - typesetCount).coerceAtLeast(0)
-        val captionCount = frame.items.count { it.region.status == RegionStatus.SFX_CAPTION }
+        val captionCount = frame.items.count { it.region.status.isCaption }
+        val outlineCount = frame.items.count { it.region.status == RegionStatus.OUTLINED_TRANSLATION }
+        val placedCount = typesetCount + captionCount + outlineCount
+        val unplacedCount = (totalCandidates - filteredCount - placedCount).coerceAtLeast(0)
         val bgProtectedCount = frame.items.count { it.region.status == RegionStatus.FALLBACK_COMPLEX_BG }
         val unreliableCount = frame.items.count { it.region.status == RegionStatus.FALLBACK_UNRELIABLE_BUBBLE }
         val unreliableTextCount = frame.items.count { it.region.status == RegionStatus.FALLBACK_UNRELIABLE_TEXT }
@@ -1674,8 +1744,8 @@ class TranslationOverlayView(
         val rawSummary = rawOcrSummaryProvider?.invoke()?.takeIf { it.isNotBlank() }
         return buildString {
             append("翻译引擎：$engineName\n")
-            append("全页统计：检测候选 $totalCandidates · OCR 有结果 $recognizedCount · 过滤未送译 $filteredCount · 已翻译 $translatedCount · 已提交嵌字 $typesetCount · 保留原文 $keptOriginalCount\n")
-            append("保留细分：旁注 $captionCount · 背景保护 $bgProtectedCount · 边界不可靠 $unreliableCount · 文本质量 $unreliableTextCount · 空间不足 $overflowCount · 翻译失败 $failedCount")
+            append("全页统计：检测候选 $totalCandidates · OCR 有结果 $recognizedCount · 过滤未送译 $filteredCount · 已翻译 $translatedCount · 嵌字模式可显示 $placedCount · 未嵌字 $unplacedCount\n")
+            append("原位替换 $typesetCount · 旁注 $captionCount · 描边 $outlineCount\n未嵌字原因：背景保护 $bgProtectedCount · 边界不可靠 $unreliableCount · 文本质量 $unreliableTextCount · 空间不足 $overflowCount · 翻译失败 $failedCount")
             if (rawSummary != null) {
                 append("\n$rawSummary")
             }
@@ -1832,7 +1902,7 @@ class TranslationOverlayView(
     }
 
     private fun statusBadgeBgColor(status: RegionStatus): Int = when (status) {
-        RegionStatus.SFX_CAPTION, RegionStatus.TYPESET_READY -> 0xFF064E3B.toInt()
+        RegionStatus.OUTLINED_TRANSLATION, RegionStatus.BODY_CAPTION, RegionStatus.SFX_CAPTION, RegionStatus.TYPESET_READY -> 0xFF064E3B.toInt()
         RegionStatus.FALLBACK_TRANSLATION_FAILED -> 0xFF7F1D1D.toInt()
         RegionStatus.FILTERED_NON_BODY -> 0xFF334155.toInt()
         RegionStatus.FALLBACK_UNRELIABLE_BUBBLE,
@@ -1842,7 +1912,7 @@ class TranslationOverlayView(
     }
 
     private fun statusBadgeTextColor(status: RegionStatus): Int = when (status) {
-        RegionStatus.SFX_CAPTION, RegionStatus.TYPESET_READY -> 0xFFA7F3D0.toInt()
+        RegionStatus.OUTLINED_TRANSLATION, RegionStatus.BODY_CAPTION, RegionStatus.SFX_CAPTION, RegionStatus.TYPESET_READY -> 0xFFA7F3D0.toInt()
         RegionStatus.FALLBACK_TRANSLATION_FAILED -> 0xFFFECACA.toInt()
         RegionStatus.FILTERED_NON_BODY -> 0xFFCBD5E1.toInt()
         RegionStatus.FALLBACK_UNRELIABLE_BUBBLE,
@@ -2006,6 +2076,7 @@ class TranslationOverlayView(
     }
 
     companion object {
-        private const val MAX_TIGHT_SLICE_WINDOWS = 16
+        // Keep an 18-bubble page on the same opaque slices when the full result takes over.
+        private const val MAX_TIGHT_SLICE_WINDOWS = 32
     }
 }

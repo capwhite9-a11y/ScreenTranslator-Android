@@ -26,11 +26,18 @@ import kotlinx.coroutines.withTimeoutOrNull
 private const val MODEL_CHECK_TIMEOUT_MS = 2_000L
 private const val MODEL_DOWNLOAD_TIMEOUT_MS = 8_000L
 private const val OFFLINE_BATCH_TIMEOUT_MS = 20_000L
+private const val FALLBACK_BATCH_TIMEOUT_MS = 2_000L
 private const val PRELOAD_TIMEOUT_MS = 120_000L
+
+internal suspend fun withOfflineFallbackBudget(
+    translate: suspend () -> Result<List<String>>
+): Result<List<String>> = withTimeoutOrNull(FALLBACK_BATCH_TIMEOUT_MS) { translate() }
+    ?: Result.failure(TranslationException.NetworkError(TranslationFeedback.OFFLINE_TIMEOUT))
 
 /** 仅把本层的超时转成可展示的错误。翻页、停止服务或上层超时仍按协程取消传播。 */
 internal suspend fun prepareOfflineModels(
     isDownloaded: suspend () -> Boolean,
+    installedModelsOnly: Boolean = false,
     download: suspend () -> Unit
 ) {
     val ready = try {
@@ -41,6 +48,7 @@ internal suspend fun prepareOfflineModels(
         false // 本地查询不可用时仍可尝试有时限的按需下载。
     } ?: throw TranslationException.NetworkError(TranslationFeedback.MODEL_CHECK_TIMEOUT)
     if (ready) return
+    if (installedModelsOnly) throw TranslationException.NetworkError(TranslationFeedback.MODEL_UNAVAILABLE)
 
     val completed = try {
         withTimeoutOrNull(MODEL_DOWNLOAD_TIMEOUT_MS) { download() }
@@ -78,7 +86,15 @@ class MlKitOfflineTranslator : TranslationEngine {
             ?: Result.failure(TranslationException.NetworkError(TranslationFeedback.OFFLINE_TIMEOUT))
     }
 
-    private suspend fun translateOffline(request: TranslationRequest): Result<List<String>> {
+    // An online retry has already used its latency budget. Never start a model download
+    // here. Normal offline mode and explicit model installation retain their own budgets.
+    internal suspend fun translateWithInstalledModels(request: TranslationRequest): Result<List<String>> =
+        withOfflineFallbackBudget { translateOffline(request, installedModelsOnly = true) }
+
+    private suspend fun translateOffline(
+        request: TranslationRequest,
+        installedModelsOnly: Boolean = false
+    ): Result<List<String>> {
         return withContext(Dispatchers.Default) {
             try {
                 val targetCode = toMlKitLanguage(request.targetLang)
@@ -113,11 +129,14 @@ class MlKitOfflineTranslator : TranslationEngine {
                         prepareOfflineModels(
                             isDownloaded = {
                                 val manager = RemoteModelManager.getInstance()
+                                // English is built into ML Kit and has no downloadable language pack.
                                 listOf(sourceCode, targetCode).all { code ->
+                                    if (code == TranslateLanguage.ENGLISH) return@all true
                                     val model = TranslateRemoteModel.Builder(code).build()
                                     manager.isModelDownloaded(model).awaitResult()
                                 }
                             },
+                            installedModelsOnly = installedModelsOnly,
                             download = {
                                 translator.downloadModelIfNeeded(DownloadConditions.Builder().build()).awaitResult()
                                 Unit // ML Kit 的 Task<Void> 成功时 result 为 null。

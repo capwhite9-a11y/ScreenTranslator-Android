@@ -1,0 +1,18 @@
+Third-Party Model & Runtime Notices (ScreenTranslator-Android / mangaOCR B2)
+==========================================================================
+
+1. PaddleOCR / RapidOCR PP-OCRv5 Mobile Models (ch_PP-OCRv5_det_mobile, ch_PP-OCRv5_rec_mobile, korean_PP-OCRv5_rec_mobile)
+   - License: Apache License 2.0
+   - Source: PaddleOCR (https://github.com/PaddlePaddle/PaddleOCR) & RapidOCR (https://github.com/RapidAI/RapidOCR)
+   - Converted to ONNX Runtime FlatBuffers (.ort) format for on-device offline inference.
+
+2. ONNX Runtime Mobile (onnxruntime-android 1.20.0, arm64-v8a and x86_64)
+   - License: MIT License
+   - Source: Microsoft ONNX Runtime (https://github.com/microsoft/onnxruntime)
+
+3. mangaOCR Android Integration
+   - Source: https://github.com/capwhite9-a11y/mangaOCR (v1.0.0)
+
+4. Local model revision 5.0.2
+   - The shared detector and both recognizers have been modified by folding constant
+     affine transforms into FP32 convolutions. Vocabulary and configuration are unchanged.

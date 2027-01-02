@@ -12,6 +12,14 @@ val signingProps = Properties().apply {
     }
 }
 
+// Only the Full flavor selects the separately generated FP32 graph. An explicit
+// -PfullOriginalModels=true builds the untouched model set with the same app code.
+val fullAssetDir = if (providers.gradleProperty("fullOriginalModels").orNull == "true") {
+    "src/full/assets"
+} else {
+    "src/fullOptimized/assets"
+}
+
 android {
     namespace = "com.screentrans.app"
     compileSdk = 35
@@ -20,11 +28,12 @@ android {
         applicationId = "com.screentrans.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "0.3.5"
+        versionCode = 13
+        versionName = "0.3.9"
 
         ndk {
             abiFilters += "arm64-v8a"
+            abiFilters += "x86_64"
         }
     }
 
@@ -73,6 +82,8 @@ android {
         }
     }
 
+    sourceSets.getByName("full").assets.setSrcDirs(listOf(fullAssetDir))
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -111,7 +122,11 @@ tasks.configureEach {
                 lower.contains("lite") -> "lite"
                 else -> return@doFirst
             }
-            val base = file("src/$flavor/assets/mangaocr")
+            val base = if (flavor == "full") file("$fullAssetDir/mangaocr") else file("src/$flavor/assets/mangaocr")
+            if (flavor == "full" && fullAssetDir == "src/fullOptimized/assets" &&
+                !File(base, "bundled-manifest.json").isFile) {
+                throw GradleException("Restore the Full FP32 asset bundle or use -PfullOriginalModels=true.")
+            }
             val manifest = File(base, "bundled-manifest.json")
             if (!manifest.isFile) {
                 throw GradleException("Missing bundled-manifest.json for flavor '$flavor': $manifest. Run scripts/stage_bundled_models.py first.")

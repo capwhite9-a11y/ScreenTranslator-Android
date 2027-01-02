@@ -12,6 +12,11 @@ import com.screentrans.app.model.TranslatorConfig
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONException
 import org.json.JSONObject
@@ -30,7 +35,11 @@ data class OnlineRequestStageTiming(
     val durationMs: Long? = null,
     val cachedCount: Int = 0,
     val attemptCount: Int = 1,
-    val success: Boolean = true
+    val success: Boolean = true,
+    val failureKind: String? = null,
+    val head: Boolean = false,
+    val acceptedCount: Int? = null,
+    val attemptedItems: Int? = null
 )
 
 data class RegionTranslationOutcome(
@@ -47,7 +56,9 @@ data class RegionTranslationOutcome(
     val attemptedHistoryPages: Int = 0,
     val requestedInputsById: Map<String, String> = emptyMap(),
     val blockedRegionIds: Set<String> = emptySet(),
-    val newGlossaryDraftCount: Int = 0
+    val newGlossaryDraftCount: Int = 0,
+    /** A changed kana-only result may be inspected in the full text reader, never painted as Chinese. */
+    val unresolvedKanaRegionIds: Set<String> = emptySet()
 )
 
 /**
@@ -68,6 +79,12 @@ object TranslatorRegistry {
     private val engines = linkedMapOf<String, TranslationEngine>()
     private var memory = TranslationMemoryCache()
     private val slidingHistory = SlidingTranslationHistory()
+
+    // Capture before reading config. A settings change invalidates pending work
+    // including a head that has not yet handed its request to the HTTP client.
+    @Volatile
+    internal var configurationRevision: Long = 0L
+        private set
     private val glossaryDraftStore = GlossaryDraftStore()
     private var glossaryDraftsLoaded = false
     private var activeGlossary = emptyMap<String, String>()
@@ -128,7 +145,9 @@ object TranslatorRegistry {
         offline: TranslationEngine,
         online: TranslationEngine
     ): Pair<TranslationEngine, TranslatorConfig> =
-        if (providerId != PROVIDER_OFFLINE && isOnlineApiActive(onlineConfig, online)) {
+        if (providerId != PROVIDER_OFFLINE && (isOnlineApiActive(onlineConfig, online) ||
+                (onlineConfig.enabled && onlineConfig.onlineOnlyEnabled &&
+                    onlineConfig.protocol == ApiProtocol.OPENAI_COMPAT))) {
             // 服务层在编码前读取这份配置。只调整本次运行时开关，保留用户保存的偏好。
             val effectiveConfig = if (online is ConfigurableApiTranslator &&
                 onlineConfig.protocol == ApiProtocol.OPENAI_COMPAT && onlineConfig.visionContextEnabled &&
@@ -182,7 +201,10 @@ object TranslatorRegistry {
                 "$providerId.autoGlossaryExtractEnabled",
                 defaults.autoGlossaryExtractEnabled
             ),
-            visionContextEnabled = prefs.getBoolean("$providerId.visionContextEnabled", defaults.visionContextEnabled)
+            visionContextEnabled = prefs.getBoolean("$providerId.visionContextEnabled", defaults.visionContextEnabled),
+            earlyTranslationEnabled = prefs.getBoolean("$providerId.earlyTranslationEnabled", defaults.earlyTranslationEnabled),
+            repairTranslationEnabled = prefs.getBoolean("$providerId.repairTranslationEnabled", defaults.repairTranslationEnabled),
+            onlineOnlyEnabled = prefs.getBoolean("$providerId.onlineOnlyEnabled", defaults.onlineOnlyEnabled)
         )
     }
 
@@ -199,6 +221,7 @@ object TranslatorRegistry {
     // MODE_PRIVATE 限制应用间访问，allowBackup=false 禁止云备份。
     @Synchronized
     fun saveConfig(context: Context, config: TranslatorConfig) {
+        configurationRevision++
         val id = config.providerId
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putBoolean("$id.enabled", config.enabled)
@@ -222,6 +245,9 @@ object TranslatorRegistry {
             .putString("$id.glossaryRawText", config.glossaryRawText)
             .putBoolean("$id.autoGlossaryExtractEnabled", config.autoGlossaryExtractEnabled)
             .putBoolean("$id.visionContextEnabled", config.visionContextEnabled)
+            .putBoolean("$id.earlyTranslationEnabled", config.earlyTranslationEnabled)
+            .putBoolean("$id.repairTranslationEnabled", config.repairTranslationEnabled)
+            .putBoolean("$id.onlineOnlyEnabled", config.onlineOnlyEnabled)
             .apply()
         clearCache()
         clearTranslationHistory()
@@ -309,6 +335,7 @@ object TranslatorRegistry {
         editedNote: String? = null
     ): String? {
         val line = acceptGlossaryDraft(context, src, editedDst, editedNote) ?: return null
+        configurationRevision++
         val updated = withAcceptedGlossaryLine(loadConfig(context, PROVIDER_ONLINE), line)
         // 只让译文缓存失效。完整的 saveConfig 还会清掉阅读中的跨页对话。
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -414,8 +441,10 @@ object TranslatorRegistry {
         pageSignature: String? = null,
         visionImageDataUrl: String? = null,
         history: SlidingTranslationHistory = slidingHistory,
+        streamObserver: TranslationStreamObserver? = null,
         onStageTiming: ((OnlineRequestStageTiming) -> Unit)? = null
     ): Result<RegionTranslationOutcome> {
+        val revision = configurationRevision
         val historyGeneration = history.currentGeneration()
         val (engine, config) = withContext(Dispatchers.IO) {
             resolveActiveEngine(context, providerId)
@@ -440,13 +469,14 @@ object TranslatorRegistry {
             config = config,
             cache = cache,
             offline = offlineEngine,
-            isStillValid = isStillValid,
+            isStillValid = { revision == configurationRevision && isStillValid() },
             pageSignature = pageSignature,
             visionImageDataUrl = visionImageDataUrl,
             history = history,
             historyGeneration = historyGeneration,
             draftStore = draftStore,
             onDraftsUpdated = { persistGlossaryDrafts(context) },
+            streamObserver = streamObserver,
             onStageTiming = onStageTiming
         )
     }
@@ -467,6 +497,7 @@ object TranslatorRegistry {
         visionImageDataUrl: String? = null,
         history: SlidingTranslationHistory = slidingHistory,
         draftStore: GlossaryDraftStore? = null,
+        streamObserver: TranslationStreamObserver? = null,
         onStageTiming: ((OnlineRequestStageTiming) -> Unit)? = null
     ): Result<RegionTranslationOutcome> {
         val historyGeneration = history.currentGeneration()
@@ -487,6 +518,7 @@ object TranslatorRegistry {
             history = history,
             historyGeneration = historyGeneration,
             draftStore = draftStore,
+            streamObserver = streamObserver,
             onStageTiming = onStageTiming
         )
     }
@@ -520,6 +552,7 @@ object TranslatorRegistry {
             field(config.systemPrompt)
             field(config.structuredJsonOutput.toString())
             field(config.autoGlossaryExtractEnabled.toString())
+            if (config.repairTranslationEnabled) field("repair-v2")
             field(glossaryMode.id)
             field(glossaryFingerprint)
             glossary.toSortedMap().forEach { (key, value) ->
@@ -562,36 +595,123 @@ object TranslatorRegistry {
         }
     }.hashCode().toUInt().toString(16)
 
+    /** A read-only, frame-scoped head start. No drafts, history, fallback or cache
+     * writes until the final resolver has validated and assembled the entire page. */
+    internal fun beginEarly(
+        scope: CoroutineScope,
+        regions: List<com.screentrans.app.model.TextRegion>,
+        items: List<TranslationItem>,
+        sourceLang: LangCode,
+        targetLang: LangCode,
+        providerId: String,
+        config: TranslatorConfig,
+        isStillValid: () -> Boolean,
+        onStageTiming: (OnlineRequestStageTiming) -> Unit,
+        history: SlidingTranslationHistory = slidingHistory,
+        cache: TranslationMemoryCache = synchronized(this) { memory }
+    ): EarlyTranslation? {
+        if (!config.earlyTranslationEnabled || !config.enabled || config.protocol != ApiProtocol.OPENAI_COMPAT ||
+            config.visionContextEnabled || config.autoGlossaryExtractEnabled ||
+            sourceLang !in setOf(LangCode.JA, LangCode.KO) || sourceLang == targetLang ||
+            !onlineEngine.isConfigured(config) || !isStillValid()) return null
+        val safe = TranslationContentFilter.filterOutboundItems(items).allowedItems
+            .distinctBy { TranslationMemoryCache.normalize(it.text) }
+        if (safe.isEmpty()) return null
+        val parsed = if (config.glossaryRawText.isNotBlank()) TranslationGlossary.parse(config.glossaryRawText).terms
+            else emptyList()
+        val mode = if (parsed.isEmpty()) GlossaryInjectMode.OFF else config.glossaryMode
+        val terms = if (mode == GlossaryInjectMode.OFF) emptyList() else
+            TranslationGlossary.selectForPage(parsed, mode, safe.map { it.text })
+        val key = buildCacheScope(providerId, onlineEngine, config, emptyMap(), mode, TranslationGlossary.fingerprint(terms))
+        val fresh = safe.filter {
+            cache.get(key, sourceLang.code, targetLang.code, it.text) == null &&
+                cache.get(key, LangCode.AUTO.code, targetLang.code, it.text) == null
+        }.take(4)
+        if (fresh.isEmpty()) return null
+        val generation = history.currentGeneration()
+        val prior = if (config.historyContextEnabled && config.historyMaxPages > 0) history.snapshotForRequest(
+            sourceLang.code + "->" + targetLang.code, null, config.historyMaxPages, config.historyTokenBudget,
+            recordStats = false
+        ) else emptyList()
+        val request = TranslationRequest(
+            fresh.map { it.text }, sourceLang, targetLang, terms.associate { it.source to it.target },
+            fresh, prior, terms, mode
+        )
+        var usage = EarlyTranslation.Usage()
+        val work = scope.async(Dispatchers.IO) {
+            val timer = OnlineBatchTiming(0, onStageTiming, head = true)
+            var success = false
+            var failure: String? = null
+            try {
+                var sent = false
+                // Never speculate twice. A partial/malformed head is retried only on final approval.
+                val result = ConfigurableApiTranslator().translateBatchWithContext(
+                    request, config, onHttpAttempt = { count ->
+                        if (!isStillValid() || generation != history.currentGeneration()) {
+                            throw CancellationException("stale_translation_version")
+                        }
+                        if (sent || count != fresh.size) throw TranslationException.ParseError("提前批次无效")
+                        sent = true
+                        timer.onAttempt(count)
+                    }
+                ) { payload ->
+                    usage = EarlyTranslation.Usage(payload.includedHistoryPages, payload.matchedGlossaryCount)
+                }
+                success = result.getOrNull()?.size == fresh.size
+                if (!success) failure = TranslationFeedback.failureCode(result.exceptionOrNull())
+                result
+            } finally {
+                timer.finish(success, failure)
+            }
+        }
+        return EarlyTranslation(request, config, generation, regions, work) { usage }
+    }
+
     private class OnlineBatchTiming(
         private val cachedCount: Int,
-        private val emit: (OnlineRequestStageTiming) -> Unit
+        private val emit: (OnlineRequestStageTiming) -> Unit,
+        private val head: Boolean = false,
+        private val logicalBatchSize: Int? = null
     ) {
         private var itemCount = 0
         private var startedNanos = 0L
         private var attempts = 0
+        private var attemptedItems = 0
 
+        @Synchronized
         fun onAttempt(uncachedCount: Int) {
+            attemptedItems += uncachedCount
             if (++attempts != 1) return
-            itemCount = uncachedCount
+            // A custom single-text template may represent one logical batch with N calls.
+            itemCount = logicalBatchSize ?: uncachedCount
             startedNanos = System.nanoTime()
             notify(OnlineRequestStageTiming("API_REQUEST_START", itemCount, cachedCount = cachedCount))
         }
 
-        fun finish(success: Boolean) {
+        @Synchronized
+        fun finish(success: Boolean, failureKind: String?) {
             if (attempts == 0) return
             notify(OnlineRequestStageTiming(
                 phase = "API_RESPONSE_RECEIVED",
                 itemCount = itemCount,
                 durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos),
                 cachedCount = cachedCount,
-                attemptCount = attempts,
-                success = success
+                attemptCount = attempts, attemptedItems = attemptedItems,
+                success = success, failureKind = failureKind
             ))
+        }
+
+        fun onRecovery(count: Int, batches: Int) {
+            notify(OnlineRequestStageTiming("API_ONLINE_RECOVERY", count, attemptCount = batches))
+        }
+
+        fun onReused(count: Int) {
+            notify(OnlineRequestStageTiming("EARLY_TRANSLATION_REUSED", count))
         }
 
         private fun notify(event: OnlineRequestStageTiming) {
             try {
-                emit(event)
+                emit(if (head) event.copy(head = true) else event)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -617,7 +737,9 @@ object TranslatorRegistry {
         historyGeneration: Long,
         draftStore: GlossaryDraftStore? = null,
         onDraftsUpdated: () -> Unit = {},
-        onStageTiming: ((OnlineRequestStageTiming) -> Unit)? = null
+        streamObserver: TranslationStreamObserver? = null,
+        onStageTiming: ((OnlineRequestStageTiming) -> Unit)? = null,
+        installedModelsOnly: Boolean = false
     ): Result<RegionTranslationOutcome> {
         fun checkVersion() {
             if (!isStillValid()) throw CancellationException("stale_translation_version")
@@ -644,6 +766,7 @@ object TranslatorRegistry {
         }
 
         val isOnlineOpenAi = engine.id == PROVIDER_ONLINE && config.protocol == ApiProtocol.OPENAI_COMPAT
+        val onlineOnly = isOnlineOpenAi && config.onlineOnlyEnabled
         val parsedGlossary = if (config.glossaryRawText.isNotBlank()) {
             TranslationGlossary.parse(config.glossaryRawText).terms
         } else {
@@ -752,36 +875,146 @@ object TranslatorRegistry {
                 visionImageDataUrl = allowedVisionDataUrl
             )
             val timing = onStageTiming?.takeIf { engine.id == PROVIDER_ONLINE }
-                ?.let { OnlineBatchTiming(hitRegionIds.size, it) }
+                ?.let { OnlineBatchTiming(hitRegionIds.size, it, logicalBatchSize =
+                    pendingItems.size.takeIf { config.protocol == ApiProtocol.CUSTOM_JSON }) }
+            // One network ID can stand for several identical OCR regions. Never fan out
+            // to a blocked region, and never store previews in the cache or history.
+            val previews = if (streamObserver != null && isOnlineOpenAi && engine is ConfigurableApiTranslator) {
+                val targets = items.indices.groupBy({ normalizedKeys[it] }, { items[it].regionId })
+                val keysById = missingByNorm.entries.associate { it.value.regionId to it.key }
+                object : TranslationStreamObserver {
+                    var active = false
+
+                    override suspend fun onAttemptStart(): Boolean {
+                        for ((key, text) in translationsByNorm) emit(key, text)
+                        return active
+                    }
+
+                    private suspend fun emit(key: String, text: String) {
+                        if (translationDisplayIssue(key, text) != null ||
+                            (config.repairTranslationEnabled && OnlinePageRepair.needsRepair(key, text, targetLang, effectiveGlossaryMap))) return
+                        for (id in targets.getValue(key)) {
+                            currentCoroutineContext().ensureActive()
+                            checkVersion()
+                            active = true
+                            streamObserver.onBubble(id, text)
+                        }
+                    }
+
+                    override suspend fun onBubble(id: String, text: String) {
+                        emit(keysById.getValue(id), text)
+                    }
+
+                    override suspend fun onRollback() {
+                        if (!active) return
+                        active = false
+                        withContext(NonCancellable) { streamObserver.onRollback() }
+                    }
+                }
+            } else null
             var succeeded = false
+            var failureKind: String? = null
+            val repairBudget = PageRepairBudget(onStageTiming)
             val result = try {
                 // 只保留每次请求的用量。成功时最后一次即采用的版本。
                 val translated = if (engine is ConfigurableApiTranslator) {
-                    engine.translateBatchWithContext(
-                        request = pendingRequest,
-                        config = config,
-                        onExtractedTerms = { terms -> extractedDraftCandidates = terms },
-                        onHttpAttempt = timing?.let { it::onAttempt }
-                    ) { payload ->
-                        attemptedVision = attemptedVision || payload.usedVision
-                        attemptedPages = maxOf(attemptedPages, payload.includedHistoryPages)
-                        usedVision = payload.usedVision
-                        usedPages = payload.includedHistoryPages
-                        usedTerms = payload.matchedGlossaryCount
+                    val usageLock = Any()
+                    suspend fun send(part: TranslationRequest, sink: TranslationStreamObserver?): Result<List<String>> {
+                        // The confirmed head and tail are disjoint. A failure in one must
+                        // never consume the recovery allowance of the other.
+                        val recovery = if (onlineOnly) OnlineRecovery() else null
+                        val first = engine.translateBatchWithContext(
+                            request = part,
+                            config = config,
+                            onExtractedTerms = { terms -> extractedDraftCandidates = terms },
+                            onHttpAttempt = { count ->
+                                checkVersion()
+                                timing?.onAttempt(count)
+                            },
+                            streamObserver = sink
+                        ) { payload ->
+                            synchronized(usageLock) {
+                                attemptedVision = attemptedVision || payload.usedVision
+                                attemptedPages = maxOf(attemptedPages, payload.includedHistoryPages)
+                                usedVision = payload.usedVision
+                                usedPages = payload.includedHistoryPages
+                                usedTerms = payload.matchedGlossaryCount
+                            }
+                        }
+                        if (first.isSuccess || recovery == null) return first
+                        return recovery.recover(first, part, isStillValid, { count, batches ->
+                            timing?.onRecovery(count, batches)
+                        }) { subset ->
+                            // No partial UI or side effects during the recovery. Enforce one HTTP
+                            // attempt per subset, including protocol/parameter fallbacks.
+                            var retried = false
+                            ConfigurableApiTranslator().translateBatchWithContext(
+                                request = subset, config = config.copy(autoGlossaryExtractEnabled = false),
+                                onHttpAttempt = { count ->
+                                    checkVersion()
+                                    if (retried) throw TranslationException.ParseError("在线重试次数已达上限")
+                                    retried = true
+                                    timing?.onAttempt(count)
+                                }
+                            ) { payload ->
+                                synchronized(usageLock) {
+                                    usedVision = false
+                                    usedPages = payload.includedHistoryPages
+                                    usedTerms = payload.matchedGlossaryCount
+                                }
+                            }
+                        }
                     }
+                    val early = currentCoroutineContext()[EarlyTranslation.Confirmed]
+                    withContext(repairBudget) {
+                        if (isOnlineOpenAi && early != null && config.earlyTranslationEnabled) {
+                            early.join(pendingRequest, config, historyGeneration, previews,
+                                verifySourceHistory = { head ->
+                                    history.currentGeneration() == historyGeneration &&
+                                        history.snapshotForRequest(
+                                            head.sourceLang.code + "->" + targetLang.code,
+                                            early.sourcePageSignature ?: effectivePageSignature,
+                                            config.historyMaxPages, config.historyTokenBudget, recordStats = false
+                                        ) == head.historyTurns
+                                }, send = ::send).also { joined ->
+                                if (joined.isSuccess) early.acceptedUsage?.let { usage ->
+                                    // Both subsets can reference the same pages and glossary. Never double-count.
+                                    attemptedPages = maxOf(attemptedPages, usage.pages)
+                                    usedPages = maxOf(usedPages, usage.pages)
+                                    usedTerms = maxOf(usedTerms, usage.terms)
+                                    timing?.onReused(usage.reused)
+                                }
+                            }
+                        } else send(pendingRequest, previews)
+                    }
+                } else if (installedModelsOnly && engine is MlKitOfflineTranslator) {
+                    engine.translateWithInstalledModels(pendingRequest)
                 } else {
                     timing?.onAttempt(pendingItems.size)
                     engine.translateBatch(pendingRequest, config)
                 }
-                succeeded = translated.getOrNull()?.size == pendingItems.size
-                translated
+                currentCoroutineContext().ensureActive()
+                checkVersion()
+                val fixed = if (engine is ConfigurableApiTranslator && isOnlineOpenAi &&
+                    config.repairTranslationEnabled && translated.isSuccess) {
+                    withContext(repairBudget) {
+                        Result.success(OnlinePageRepair.improve(
+                            pendingRequest, config, translated.getOrThrow(), isStillValid, timing?.let { it::onAttempt }
+                        ) { id, text -> previews?.onBubble(id, text) })
+                    }
+                } else translated
+                succeeded = fixed.getOrNull()?.size == pendingItems.size
+                if (!succeeded) failureKind = TranslationFeedback.failureCode(fixed.exceptionOrNull())
+                fixed
             } finally {
-                timing?.finish(succeeded)
+                if (!succeeded) previews?.onRollback()
+                timing?.finish(succeeded, failureKind)
             }
             checkVersion()
             val error = result.exceptionOrNull()
             if (error is CancellationException) throw error
             if (engine.id == PROVIDER_ONLINE && result.getOrNull()?.size != pendingItems.size) {
+                if (onlineOnly) return Result.failure(TranslationFeedback.onlineOnlyFailure(error))
                 // 整页重译，避免混用在线缓存与离线结果。
                 val fallback = translateRegionsResolved(
                     candidates = items,
@@ -797,7 +1030,8 @@ object TranslatorRegistry {
                     pageSignature = effectivePageSignature,
                     visionImageDataUrl = null,
                     history = history,
-                    historyGeneration = historyGeneration
+                    historyGeneration = historyGeneration,
+                    installedModelsOnly = true
                 )
                 checkVersion()
                 fallback.exceptionOrNull()?.let { offlineError ->
@@ -832,10 +1066,18 @@ object TranslatorRegistry {
         items.forEachIndexed { index, item ->
             translationsById[item.regionId] = translationsByNorm.getValue(normalizedKeys[index])
         }
+        currentCoroutineContext().ensureActive()
         checkVersion()
+        val nonReusable = if (engine.id == PROVIDER_ONLINE) {
+            missingByNorm.keys.filterNotTo(hashSetOf()) { key ->
+                val text = translationsByNorm.getValue(key)
+                reusableOnlineTranslation(key, text, targetLang) &&
+                    !(config.repairTranslationEnabled && OnlinePageRepair.needsRepair(key, text, targetLang, effectiveGlossaryMap))
+            }
+        } else emptySet()
         if (!bypassTextCache) {
             missingByNorm.keys.forEach { key ->
-                cache.put(cacheScope, source, target, key, translationsByNorm.getValue(key))
+                if (key !in nonReusable) cache.put(cacheScope, source, target, key, translationsByNorm.getValue(key))
             }
         }
         if (isOnlineOpenAi &&
@@ -848,7 +1090,7 @@ object TranslatorRegistry {
             history.recordPage(
                 langPairKey = langPairKey,
                 pageSignature = effectivePageSignature,
-                items = items,
+                items = items.filterIndexed { index, _ -> normalizedKeys[index] !in nonReusable },
                 translationsById = translationsById,
                 maxPages = config.historyMaxPages,
                 tokenBudget = config.historyTokenBudget,
@@ -885,7 +1127,15 @@ object TranslatorRegistry {
                 attemptedHistoryPages = attemptedPages,
                 blockedRegionIds = blockedIds,
                 requestedInputsById = missingByNorm.values.associate { it.regionId to it.text },
-                newGlossaryDraftCount = newGlossaryDraftCount
+                newGlossaryDraftCount = newGlossaryDraftCount,
+                unresolvedKanaRegionIds = if (isOnlineOpenAi && config.repairTranslationEnabled) {
+                    items.mapNotNullTo(linkedSetOf()) { item ->
+                        val dst = translationsById.getValue(item.regionId)
+                        item.regionId.takeIf {
+                            OnlinePageRepair.changedKanaOnly(item.text, dst, targetLang, effectiveGlossaryMap)
+                        }
+                    }
+                } else emptySet()
             )
         )
     }

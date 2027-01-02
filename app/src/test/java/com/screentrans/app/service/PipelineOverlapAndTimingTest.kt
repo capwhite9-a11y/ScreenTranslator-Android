@@ -13,6 +13,26 @@ import org.junit.Test
 import kotlin.system.measureTimeMillis
 
 class PipelineOverlapAndTimingTest {
+    @Test fun parallelHeadAndTailCannotStealOneAnothersTimingEnd() {
+        var time = 0L
+        val log = PipelineDiagnostics(logToLogcat = false, nanoClock = { time * 1_000_000L })
+        fun record(at: Long, done: Boolean, head: Boolean) {
+            time = at
+            val phase = if (done) "API_RESPONSE_RECEIVED" else "API_REQUEST_START"
+            log.recordOnlineStage(OnlineRequestStageTiming(phase, if (head) 1 else 4, head = head,
+                attemptedItems = if (done) 5 else null), 2, 3, 4, 5)
+        }
+        record(10, false, true)
+        record(110, false, false)
+        record(160, true, false)
+        record(210, true, true)
+        val result = log.computeStageLatencyMs("API_REQUEST_START", "API_RESPONSE_RECEIVED")
+        assertEquals(2, result.sampleCount)
+        assertEquals(125.0, result.medianMs, 0.0)
+        assertEquals(200.0, result.maxMs, 0.0)
+        assertTrue(log.snapshot().last().reason.contains("items=5"))
+    }
+
     @Test fun onlyAllowedApiStagesAndCountersReachDiagnostics() {
         val log = PipelineDiagnostics(logToLogcat = false)
         val start = OnlineRequestStageTiming("API_REQUEST_START", itemCount = 3, cachedCount = 2)
@@ -32,6 +52,21 @@ class PipelineOverlapAndTimingTest {
             assertEquals(19L, event.frameId)
             assertEquals(5L, event.geometryVersion)
         }
+    }
+
+    @Test fun failureDetailsStayAnonymousAndSeparateFromOfflineTime() {
+        val log = PipelineDiagnostics(logToLogcat = false)
+        val event = OnlineRequestStageTiming("API_RESPONSE_RECEIVED", 11, 2093, attemptCount = 2,
+            success = false, failureKind = "PARSE")
+        log.recordOnlineStage(event, 1, 1, 1, 1)
+        log.recordOnlineStage(event.copy(failureKind = "PARSE,items=77"), 1, 1, 1, 1)
+        log.recordStageTiming(PipelineDiagnostics.EVT_OFFLINE_FALLBACK_DONE, 1, 1, 45, 11, "ok=false")
+        val rows = log.snapshot()
+        assertTrue(rows[0].reason.endsWith("failure=PARSE"))
+        assertFalse(rows[1].reason.contains("failure"))
+        assertFalse(rows[1].reason.contains("77"))
+        assertEquals("OFFLINE_FALLBACK_DONE", rows[2].kind)
+        assertEquals("ms=45,ok=false", rows[2].reason)
     }
 
     @Test fun simulatedHttpAndPreparationOverlap() = runBlocking {

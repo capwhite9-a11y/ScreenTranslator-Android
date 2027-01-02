@@ -229,7 +229,13 @@ object B3LanguageClassifier {
 
         // 4) 含汉字（无假名、无韩文）
         if (stats.hanCount > 0) {
-            if (isBalancedLatinMix(cjkCount = stats.hanCount, latinCount = stats.latinCount)) {
+            // A few isolated CJK glyphs mixed with at least as many Latin
+            // letters and digits are weak evidence of an already translated
+            // region. Keep ordinary Chinese labels and counters eligible to skip.
+            val mixedFragment = pageContext.pageHasKana && stats.hanCount in 1..4 &&
+                stats.latinCount >= 2 && stats.digitCount >= 1 &&
+                stats.latinCount + stats.digitCount >= stats.hanCount
+            if (mixedFragment || isBalancedLatinMix(cjkCount = stats.hanCount, latinCount = stats.latinCount)) {
                 return buildAssessment(
                     language = DetectedRegionLanguage.MIXED,
                     confidence = 0.78f,

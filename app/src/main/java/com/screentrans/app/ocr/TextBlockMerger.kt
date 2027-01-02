@@ -1525,7 +1525,18 @@ object TextBlockMerger {
             val consistentlyTilted = maxTilt >= 6.0 && tiltDiff <= 10.0
 
             val gap = b.top - a.bottom
-            val minGap = if (consistentlyTilted) -0.68 * height else -0.2 * height
+            // DBNet expands both edges of each row. Dense horizontal body text
+            // can overlap the neighbouring box by a third of the line height.
+            // Only relax spacing within one left-aligned column, never across a
+            // gutter or between unrelated labels or short effects.
+            val compactColumn = maxTilt < 6.0 && minOf(a.width, b.width) >= 4 * height &&
+                abs(a.left - b.left) <= 0.65 * height && maxOf(h1, h2) <= screenWidth * 0.056
+            val minGap = when {
+                consistentlyTilted -> -0.68 * height
+                compactColumn -> -0.46 * height
+                else -> -0.2 * height
+            }
+            if (compactColumn && (lineCount + next.lineCount > 5 || gap > 0.38 * height)) return null
             val shortLabels = maxOf(a.width, b.width) <= 3.5 * height
             val maxGap = height * (if (shortLabels) 0.70 else 0.95)
             if (gap < minGap || gap > maxGap) return null
@@ -1548,6 +1559,13 @@ object TextBlockMerger {
             if (offset > maxOf(1.5 * height, maxOffsetRatio * maxWidth)) return null
 
             if (image != null && hasHorizontalBarrier(image, a, b)) return null
+            // A URL must remain filtered on its own. Joining it with the preceding
+            // paragraph would incorrectly withhold the entire paragraph.
+            fun address(unit: StructuredUnit): Boolean =
+                com.screentrans.app.translator.TranslationContentFilter.classifyTextOnly(
+                    unit.rawText
+                ).category.requiresVisionExclusion
+            if (address(last) != address(next)) return null
             return (abs(gap) + 0.5 * offset) / height
         }
 

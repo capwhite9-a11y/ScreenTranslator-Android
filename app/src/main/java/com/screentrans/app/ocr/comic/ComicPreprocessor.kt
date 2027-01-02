@@ -5,8 +5,21 @@ import com.screentrans.app.model.PixelBox
 import kotlin.math.roundToInt
 
 data class DetectionWindow(
-    val cropBox: PixelBox, val inputSize: Int, val scale: Float, val padX: Float, val padY: Float
-)
+    val cropBox: PixelBox, val inputSize: Int, val scale: Float, val padX: Float, val padY: Float,
+    val inputWidth: Int = inputSize, val inputHeight: Int = inputSize
+) {
+    /** Remove only whole DBNet strides of empty padding. Keep the sampling grid,
+     * scale and an edge margin, including on the far side of a top-left image. */
+    internal fun compact(): DetectionWindow {
+        fun trim(pad: Float) = ((pad - 16f).toInt().coerceAtLeast(0) / 32) * 32
+        val left = trim(padX)
+        val top = trim(padY)
+        val right = trim(inputWidth - padX - cropBox.width * scale)
+        val bottom = trim(inputHeight - padY - cropBox.height * scale)
+        return copy(padX = padX - left, padY = padY - top, inputWidth = inputWidth - left - right,
+            inputHeight = inputHeight - top - bottom)
+    }
+}
 
 @JvmOverloads
 fun planDetectionWindows(
@@ -71,9 +84,9 @@ class DetectorWorkspace(maxInputSize: Int = 768) {
     private var buffer: FloatArray? = null
 
     @Synchronized
-    internal fun tensor(size: Int): FloatArray {
-        require(size in 1..x.low.size)
-        val length = 3 * size * size
+    internal fun tensor(width: Int, height: Int = width): FloatArray {
+        require(width in 1..x.low.size && height in 1..y.low.size)
+        val length = 3 * width * height
         return buffer?.takeIf { it.size == length } ?: FloatArray(length).also { buffer = it }
     }
 
@@ -103,26 +116,26 @@ fun fillLetterboxNchw(
     normalizationMode: String,
     channelOrder: String = "rgb"
 ): FloatArray {
-    val (box, n, scale, padX, padY) = window
+    val (box, _, scale, padX, padY, width, height) = window
     require(scale > 0 && !box.isEmpty && box.left >= 0 && box.top >= 0 &&
         box.right <= image.width && box.bottom <= image.height)
-    val out = workspace.tensor(n)
+    val out = workspace.tensor(width, height)
     val x = workspace.x
     val y = workspace.y
-    x.prepare(n, box.left, box.width, 1, padX, scale)
-    y.prepare(n, box.top, box.height, image.width, padY, scale)
+    x.prepare(width, box.left, box.width, 1, padX, scale)
+    y.prepare(height, box.top, box.height, image.width, padY, scale)
     val pixels = image.pixels
-    val plane = n * n
+    val plane = width * height
     val useImageNetNorm = normalizationMode == "imagenet"
     val useUnitNorm = normalizationMode == "unit"
     val bgr = channelOrder == "bgr"
     out.fill(0f) // Black for unit normalization, neutral for symmetric and ImageNet.
-    for (row in 0 until n) {
+    for (row in 0 until height) {
         val top = y.low[row]
         if (top < 0) continue
         val bottom = y.high[row]
         val wy = y.weight[row]
-        for (col in 0 until n) {
+        for (col in 0 until width) {
             val left = x.low[col]
             if (left < 0) continue
             val right = x.high[col]
@@ -131,7 +144,7 @@ fun fillLetterboxNchw(
             val b = pixels[top + right]
             val c = pixels[bottom + left]
             val d = pixels[bottom + right]
-            var index = row * n + col
+            var index = row * width + col
             for (outputChannel in 0..2) {
                 val channel = if (bgr) 2 - outputChannel else outputChannel
                 val shift = 16 - channel * 8
