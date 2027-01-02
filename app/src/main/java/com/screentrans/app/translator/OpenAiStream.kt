@@ -12,6 +12,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okio.BufferedSource
+import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -66,6 +67,26 @@ private const val MAX_CONTENT_CHARS = 1024 * 1024
 
 internal fun refusedResponse(): Nothing =
     throw TranslationException.ParseError("在线接口拒绝了请求", refused = true)
+
+/** Some compatible gateways return ordered text blocks even for plain text
+ * input. Never reinterpret tools, metadata, reasoning or a refusal as a translation.
+ * The concatenated payload still has to pass normal validation of every region ID. */
+internal fun chatTextContent(content: Any?): String {
+    fun invalid(): Nothing = throw TranslationException.ParseError("在线接口未返回有效的文字内容")
+    if (content is String) return content
+    if (content !is JSONArray || content.length() == 0) invalid()
+    val out = StringBuilder()
+    for (index in 0 until content.length()) {
+        val part = content.optJSONObject(index) ?: invalid()
+        val type = part.optString("type")
+        if (type == "refusal" || !part.isNull("refusal")) refusedResponse()
+        if (type != "text" && type != "output_text") invalid()
+        val text = part.opt("text") as? String ?: invalid()
+        if (text.length > MAX_CONTENT_CHARS - out.length) invalid()
+        out.append(text)
+    }
+    return out.toString()
+}
 
 private fun invalidStream(): Nothing =
     throw TranslationException.ParseError("在线流式响应不完整或格式无效")
@@ -186,7 +207,7 @@ private class OpenAiEvents(
         val delta = choice.optJSONObject("delta")
         if (delta != null) {
             if (!delta.isNull("refusal")) refusedResponse()
-            if (!delta.isNull("content")) json.append(delta.opt("content") as? String ?: invalidStream())
+            if (!delta.isNull("content")) json.append(chatTextContent(delta.opt("content")))
         } else if (!choice.isNull("delta") || choice.opt("finish_reason") != "stop") {
             invalidStream()
         }

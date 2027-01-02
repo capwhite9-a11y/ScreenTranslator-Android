@@ -326,9 +326,11 @@ class ConfigurableApiTranslator(
                     issue(AttemptIssue.PARAM_FALLBACK)
                     continue
                 }
+                val tooLong = OnlineTranslationContract.isContextLengthError(raw.code, raw.body)
                 return DetailedTranslationAttempt(
                     httpStatus = raw.code,
-                    error = buildHttpError(raw.code)
+                    error = if (tooLong) TranslationException.ApiError(raw.code, "在线请求内容过长", inputTooLong = true)
+                        else buildHttpError(raw.code)
                 )
             }
 
@@ -383,8 +385,7 @@ class ConfigurableApiTranslator(
                     val messageObj = choice?.optJSONObject("message")
                         ?: throw TranslationException.ParseError("响应中缺少 choices[0].message")
                     if (!messageObj.isNull("refusal")) refusedResponse()
-                    messageObj.opt("content") as? String
-                        ?: throw TranslationException.ParseError("响应中缺少字符串类型的 choices[0].message.content")
+                    chatTextContent(messageObj.opt("content"))
                 } catch (e: TranslationException) {
                     if (config.onlineOnlyEnabled && e is TranslationException.ParseError &&
                         !e.refused && retryPlainJson()) {

@@ -89,6 +89,15 @@ data class ContentFilterResult(
         TranslationItem(region.regionId, text, bubbleCounterText = text.takeIf { counter })
     }
 
+    /** Mask detected wordmarks on the optional vision copy, never on the display bitmap. */
+    fun visionWatermarkBoxes(): List<PixelBox> = filteredEntries.mapNotNull { entry ->
+        val r = entry.region
+        if (entry.category == ContentFilterCategory.SITE_WATERMARK_OR_PROMO ||
+            (entry.category == ContentFilterCategory.WATERMARK_OR_CHROME_NOISE &&
+                TranslationContentFilter.isStandaloneComicMark(r.mergedSourceText.ifBlank { r.rawOcrText }))
+        ) r.sourceBoundsInFrame else null
+    }
+
     fun summaryStats(): TranslationFilterStats {
         val counts = LinkedHashMap<ContentFilterCategory, Int>()
         for (entry in filteredEntries) {
@@ -259,7 +268,17 @@ object TranslationContentFilter {
         """(?i)^(?:©|copyright\s+\d{4}|all\s+rights\s+reserved|版权所有|仅供学习交流|严禁商用|严禁转载).*"""
     )
     // 只匹配整条站标或已确认的 OCR 误识，不匹配对白中提及的站名。
-    private val COMIC_WATERMARK = Regex("""(?i)(?:jm\s*comic|18comic|copymanga|manhuagui|irnc\s*参\s*mic)""")
+    private val COMIC_WATERMARK = Regex("""(?i)(?:copymanga|manhuagui|irnc\s*参\s*mic)""")
+    // OCR can split the logo into letters or read C as E, M as N/RN and I as 1.
+    // Only the complete, distinctive wordmark is safe to reject without geometry.
+    private val COMIC_LOGO = Regex("""(?i)(?:j(?:m|n|rn)|18)[ce][o0?]m[i1l][ced]""")
+    private val LOGO_SEPARATORS = Regex("""[\s·•._‐–—\-\u200B]+""")
+    private val LOGO_PART = Regex("""(?:mcmi|[?]mic|[mn][ce][o0]m[i1l][ced]|j(?:m|n|rn)[ce][o0]?|[ce]?[o0@]?m[i1l][ced]?|nic)""")
+    private fun isComicWatermark(text: String): Boolean =
+        COMIC_WATERMARK.matches(text) ||
+            (text.length in 6..32 && COMIC_LOGO.matches(text.replace(LOGO_SEPARATORS, "")))
+
+    internal fun isStandaloneComicMark(raw: String): Boolean = isComicWatermark(normalizeForMatch(raw.trim()))
     // 只匹配整框已知残片，不用英文词典反推噪声，保留语气词、游戏数值标签 HP/MP/LV 等。
     private val LATIN_FRAGMENTS = setOf("nc", "mc", "ic", "jm", "co", "cm", "cc", "jp", "cn")
     private val SITE_FRAGMENTS = setOf("nc", "mc", "ic", "jm", "co", "omic", "comic")
@@ -645,8 +664,11 @@ object TranslationContentFilter {
             return pageDecision
         }
 
-        if (COMIC_WATERMARK.matches(text)) {
+        if (isComicWatermark(text)) {
             return ContentFilterDecision(ContentFilterCategory.WATERMARK_OR_CHROME_NOISE, "独立漫站水印")
+        }
+        if (isFaintLogoPart(text, region, readingBounds, image, allRegions)) {
+            return ContentFilterDecision(ContentFilterCategory.SITE_WATERMARK_OR_PROMO, "侧边半透明站标或拆分残片")
         }
         if (text.length in 1..5 && text.all { it in 'A'..'Z' || it in 'a'..'z' }) {
             val token = text.lowercase()
@@ -748,7 +770,7 @@ object TranslationContentFilter {
         if (COMPOSITE_STATUS_BAR_REGEX.matches(normalized)) {
             return ContentFilterDecision(ContentFilterCategory.SYSTEM_BAR_OR_NAV_CONTROL, "复合系统状态栏文本")
         }
-        if (COMIC_WATERMARK.matches(normalized)) {
+        if (isComicWatermark(normalized)) {
             return ContentFilterDecision(ContentFilterCategory.WATERMARK_OR_CHROME_NOISE, "独立漫站水印")
         }
         if (normalized.length == 2 && normalized.lowercase() in LATIN_FRAGMENTS) return latinNoise()
@@ -822,7 +844,9 @@ object TranslationContentFilter {
         image: ArgbImage? = null
     ): SanitizedTranslationRequest {
         val keptTexts = ArrayList<String>(request.texts.size)
-        val alignedItems = request.items.takeIf { it.size == request.texts.size }
+        val alignedItems = request.items.takeIf { items ->
+            items.size == request.texts.size && items.indices.all { items[it].text == request.texts[it] }
+        }
         val keptItems = if (alignedItems != null) ArrayList<TranslationItem>(alignedItems.size) else null
         val keptIndices = ArrayList<Int>(request.texts.size)
         val blockedByIndex = LinkedHashMap<Int, ContentFilterDecision>()
@@ -859,6 +883,12 @@ object TranslationContentFilter {
         val sanitized = request.copy(
             texts = keptTexts,
             items = keptItems.orEmpty(),
+            // A history page is one paired user/assistant turn. Dropping the pair
+            // avoids reintroducing filtered text or misaligning its response IDs.
+            historyTurns = request.historyTurns.filter { turn ->
+                turn.items.all { classifyOutboundText(it.text, it, true).keepForTranslation } &&
+                    turn.translations.none { isStandaloneComicMark(it.text) }
+            },
             visionImageDataUrl = request.visionImageDataUrl?.takeIf { blockedByIndex.isEmpty() }
         )
         return SanitizedTranslationRequest(
@@ -1242,6 +1272,60 @@ object TranslationContentFilter {
         return false
     }
 
+    /**
+     * A clipped logo can be a real name or a short word. Require a small, flat edge
+     * box outside a speech bubble plus pixel or adjoining-logo evidence. Scrolling
+     * can put a page seam anywhere vertically. Never apply this to bare API text.
+     */
+    private fun isFaintLogoPart(
+        text: String, region: TextRegion, bounds: PixelBox, image: ArgbImage?, regions: List<TextRegion>
+    ): Boolean {
+        val box = region.sourceBoundsInFrame
+        if (text.length !in 2..12 || box.isEmpty || bounds.isEmpty || box.width < 1.4f * box.height ||
+            box.width > bounds.width * .22f || box.height > min(bounds.height * .034f, bounds.width * .055f) ||
+            min(box.left - bounds.left, bounds.right - box.right) > bounds.width * .115f
+        ) return false
+        val part = text.lowercase().replace(LOGO_SEPARATORS, "")
+        if (part != "om" && !LOGO_PART.matches(part)) return false
+        if (hasBubbleContext(region, image)) return false
+
+        val split = regions.any { other ->
+            val b = other.sourceBoundsInFrame
+            if (other === region || b.isEmpty || b.height !in (box.height / 2)..(2 * box.height) ||
+                abs(b.centerY - box.centerY) > max(b.height, box.height) * .4f ||
+                max(b.left - box.right, box.left - b.right) !in 0..max(b.height, box.height)
+            ) return@any false
+            val neighbor = normalizeForMatch(other.mergedSourceText.ifBlank { other.rawOcrText }).lowercase()
+            val pair = if (b.left < box.left) neighbor + part else part + neighbor
+            isComicWatermark(pair) || pair == "mcom" || pair == "jmconic"
+        }
+        if (split) return true
+        if (image == null || box.intersect(PixelBox(0, 0, image.width, image.height)) != box) return false
+        // Robust luminance span distinguishes translucent strokes on light and dark
+        // paper from opaque lettering, blank areas and high-contrast panel art.
+        val bins = IntArray(256)
+        var count = 0
+        for (y in box.top until box.bottom step max(1, box.height / 32)) {
+            for (x in box.left until box.right step max(1, box.width / 96)) {
+                val p = image.getPixel(x, y)
+                bins[(77 * (p ushr 16 and 255) + 150 * (p ushr 8 and 255) + 29 * (p and 255)) ushr 8]++
+                count++
+            }
+        }
+        if (count < 40) return false
+        fun percentile(rank: Int): Int {
+            var remaining = count * rank / 100
+            for (i in bins.indices) {
+                remaining -= bins[i]
+                if (remaining < 0) return i
+            }
+            return 255
+        }
+        val low = percentile(5)
+        val high = percentile(95)
+        return high - low in 28..105 && (high >= 225 || low <= 30)
+    }
+
     private fun hasBubbleContext(region: TextRegion, image: ArgbImage?): Boolean {
         if (region.bubbleMask != null && region.bubbleBoundsInFrame != null &&
             region.backgroundKind != BackgroundKind.COMPLEX_OR_UNSAFE
@@ -1360,7 +1444,7 @@ object TranslationContentFilter {
                 return@any false
             }
             val text = normalizeForMatch(other.mergedSourceText.ifBlank { other.rawOcrText })
-            !COMIC_WATERMARK.matches(text) && text.lowercase() !in SITE_FRAGMENTS &&
+            !isComicWatermark(text) && text.lowercase() !in SITE_FRAGMENTS &&
                 ENGLISH_WORD.findAll(text).any { it.value.lowercase() !in LATIN_FRAGMENTS }
         }
     }

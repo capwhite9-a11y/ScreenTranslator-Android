@@ -1190,9 +1190,24 @@ object TextBlockMerger {
         }
         val result = LinkedHashSet<StructuredUnit>()
         for (unit in units) {
-            if (isSmallNoteAgainstNeighbors(unit, anchorCandidates, image)) {
-                result.add(unit)
-            }
+            if (!isSmallNoteAgainstNeighbors(unit, anchorCandidates, image)) continue
+            // A narrow vertical subtitle wedged between two overlapping body
+            // columns belongs to that speech. Keep its text and box in reading
+            // order instead of placing a second caption outside the balloon.
+            val b = unit.box
+            val interlinear = isVerticalCandidate(unit) && b.height >= 3 * b.width &&
+                unit.rawText.any { it in 'ぁ'..'ヿ' } && listOf(false, true).all { right ->
+                    anchorCandidates.any { peer ->
+                        val a = peer.box
+                        peer !== unit && isVerticalCandidate(peer) && (a.centerX > b.centerX) == right &&
+                            a.width > b.width && a.width <= 2.2 * b.width &&
+                            horizontalOverlap(a, b) in 1..(b.width * .55).toInt() &&
+                            verticalOverlap(a, b) >= minOf(a.height, b.height) * .8 &&
+                            abs(a.top - b.top) <= b.width &&
+                            (image == null || !hasVerticalBarrier(image, a, b))
+                    }
+                }
+            if (!interlinear) result.add(unit)
         }
         return result
     }
@@ -1339,6 +1354,18 @@ object TextBlockMerger {
         if (unit.lineCount != 1 || box.width > 1.15 * box.height || unit.rawText.trim().any(Char::isWhitespace)) {
             return false
         }
+        // Two touching one-glyph crops can compete for the very same column.
+        // Do not let a lone Latin fragment win by a one-pixel center offset.
+        // It stays independent for the normal text/context filter.
+        val ch = unit.rawText.trim().singleOrNull()
+        if (ch != null && (ch in 'a'..'z' || ch in 'A'..'Z') && seeds.any { peer ->
+                val a = peer.box
+                peer.rawText.trim().singleOrNull()?.let { isCjk(it.code) } == true &&
+                    horizontalOverlap(a, box) >= .85 * minOf(a.width, box.width) &&
+                    verticalOverlap(a, box) >= .25 * minOf(a.height, box.height) &&
+                    abs(a.centerX - box.centerX) <= minOf(a.width, box.width) * .15
+            }
+        ) return false
         return seeds.any { isVerticalSliceOf(box, it.box, image) }
     }
 
@@ -1566,6 +1593,11 @@ object TextBlockMerger {
                     unit.rawText
                 ).category.requiresVisionExclusion
             if (address(last) != address(next)) return null
+            // Do not join a logo to a clean line: the combined string is no longer
+            // a standalone mark, and blocking the whole paragraph loses dialogue.
+            if (com.screentrans.app.translator.TranslationContentFilter.isStandaloneComicMark(last.rawText) ||
+                com.screentrans.app.translator.TranslationContentFilter.isStandaloneComicMark(next.rawText)
+            ) return null
             return (abs(gap) + 0.5 * offset) / height
         }
 

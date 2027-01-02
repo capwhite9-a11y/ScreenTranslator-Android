@@ -1,6 +1,9 @@
 package com.screentrans.app.translator
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import android.util.Base64
 import com.screentrans.app.model.PixelBox
 import java.io.ByteArrayOutputStream
@@ -56,11 +59,20 @@ object VisionContextEncoder {
         return VisionCropPlan(cropBox, targetW, targetH)
     }
 
+    internal fun watermarkRects(crop: PixelBox, boxes: List<PixelBox>): List<PixelBox> =
+        boxes.filterNot { it.isEmpty }.mapNotNull { box ->
+            val pad = maxOf(2, box.height / 5)
+            box.expand(pad, pad).intersect(crop)?.let {
+                PixelBox(it.left - crop.left, it.top - crop.top, it.right - crop.left, it.bottom - crop.top)
+            }
+        }
+
     fun encodeReadingAreaToDataUrl(
         bitmap: Bitmap,
         readingBounds: PixelBox?,
         maxLongSide: Int = MAX_VISION_LONG_SIDE,
-        jpegQuality: Int = DEFAULT_JPEG_QUALITY
+        jpegQuality: Int = DEFAULT_JPEG_QUALITY,
+        watermarkBoxes: List<PixelBox> = emptyList()
     ): String? {
         if (bitmap.isRecycled) return null
         val plan = computeCropAndScale(
@@ -81,7 +93,21 @@ object VisionContextEncoder {
                 plan.cropBox.right == bitmap.width &&
                 plan.cropBox.bottom == bitmap.height
 
-            val sourceForScale = if (isFullFrame) {
+            val masks = watermarkRects(plan.cropBox, watermarkBoxes)
+            val sourceForScale = if (masks.isNotEmpty()) {
+                // Scaled or full-frame createBitmap may alias the source. Always
+                // draw into a private crop before resampling and JPEG compression.
+                val crop = plan.cropBox
+                Bitmap.createBitmap(crop.width, crop.height, Bitmap.Config.ARGB_8888).also { copy ->
+                    cropped = copy
+                    val canvas = Canvas(copy)
+                    canvas.drawBitmap(bitmap, android.graphics.Rect(crop.left, crop.top, crop.right, crop.bottom),
+                        android.graphics.Rect(0, 0, crop.width, crop.height), null)
+                    val paint = Paint().apply { color = Color.WHITE }
+                    for (rect in masks) canvas.drawRect(rect.left.toFloat(), rect.top.toFloat(),
+                        rect.right.toFloat(), rect.bottom.toFloat(), paint)
+                }
+            } else if (isFullFrame) {
                 bitmap
             } else {
                 Bitmap.createBitmap(

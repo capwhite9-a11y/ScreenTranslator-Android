@@ -154,8 +154,8 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         private val _activeTriggerMode = MutableStateFlow(TranslationTriggerMode.MANUAL)
         val activeTriggerMode: StateFlow<TranslationTriggerMode> = _activeTriggerMode.asStateFlow()
 
-        private val _lastActiveEngineLabel = MutableStateFlow("")
-        val lastActiveEngineLabel: StateFlow<String> = _lastActiveEngineLabel.asStateFlow()
+        private val _lastTranslation = MutableStateFlow<TranslationStatus?>(null)
+        internal val lastTranslation: StateFlow<TranslationStatus?> = _lastTranslation.asStateFlow()
 
         private val _lastB3StatusText = MutableStateFlow("")
         val lastB3StatusText: StateFlow<String> = _lastB3StatusText.asStateFlow()
@@ -257,6 +257,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     private var acceptFastSamplesAfterNanos = 0L
     private var fastSamplingActive = false
     private var session = TranslatorSessionConfig()
+    private var appliedApiRevision = TranslatorRegistry.configurationRevision
     private var lastRenderFrame: InPlaceRenderFrame? = null
     private var lastCapturedMeta: FrameCaptureMetadata? = null
     private var streamingTaskId: Long? = null
@@ -495,10 +496,14 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
             lastTranslatedLanguageFamily = null
         }
         // The API settings live on a separate screen and can change without changing the session fields.
-        if (translationSettingsChanged || (refreshUnchangedConfig && previous == next)) {
+        val revision = TranslatorRegistry.configurationRevision
+        val apiChanged = appliedApiRevision != revision
+        appliedApiRevision = revision
+        if (translationSettingsChanged || apiChanged || (refreshUnchangedConfig && previous == next)) {
+            if (translationSettingsChanged || apiChanged) _lastTranslation.value = null
             progressController.onFinished()
             returnGuard.disarm("config_changed")
-            coordinator.onConfigChanged(clearOverlay = translationSettingsChanged)
+            coordinator.onConfigChanged(clearOverlay = translationSettingsChanged || apiChanged)
             scheduler.cancelFrame()
             syncFastSampling()
         } else if (presentationChanged) {
@@ -1185,19 +1190,21 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         // Keep the original content-to-screen transform for filtering and rendering.
         val ocrMeta = snipeFrameBox?.let { frame.meta.copy(contentBoundsInFrame = it) } ?: frame.meta
         val config = session
+        val route = TranslatorRegistry.pageRoute(this, config.providerId)
+        val apiRevision = route.revision
         lastEmptyWasAllTargetSkipped = false
         // 整帧 ARGB 像素只在后台线程提取一次，供 OCR、过滤与原位擦字全程复用，避免双份 10MB 拷贝。
         val frameArgb = withContext(Dispatchers.Default) {
             ensureActive()
             MangaInPlaceEngine.readFramePixels(frame.bitmap)
         }
-        val apiRevision = TranslatorRegistry.configurationRevision
         val isStillValid: () -> Boolean = {
             apiRevision == TranslatorRegistry.configurationRevision &&
                 coordinator.isTaskValid(generation, startGeometryVersion) && lastCleanCapturedMeta?.frameId == frame.meta.frameId
         }
         if (!isStillValid()) return null
-        val (activeEngine, activeConfig) = TranslatorRegistry.resolveActiveEngine(this, config.providerId)
+        val activeEngine = route.engine
+        val activeConfig = route.config
         val isOnlineTarget = activeEngine.id == TranslatorRegistry.PROVIDER_ONLINE
         val excludedBoxes = getFilterOverlayChromeBoxes()
         val previousFamily = lastTranslatedLanguageFamily
@@ -1400,7 +1407,8 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
                 withContext(Dispatchers.Default) {
                     VisionContextEncoder.encodeReadingAreaToDataUrl(
                         bitmap = frame.bitmap,
-                        readingBounds = visionBounds
+                        readingBounds = visionBounds,
+                        watermarkBoxes = filterResult.visionWatermarkBoxes()
                     )
                 }
             } else {
@@ -1535,7 +1543,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
                                 items = batch.items,
                                 sourceLang = batch.sourceLang,
                                 targetLang = config.targetLang,
-                                providerId = config.providerId,
+                                route = route,
                                 glossary = emptyMap(),
                                 isStillValid = isStillValid,
                                 pageSignature = pageSignature,
@@ -1543,8 +1551,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
                                 streamObserver = stream,
                                 onStageTiming = { timing ->
                                     if (timing.phase == PipelineDiagnostics.EVT_API_RESPONSE_RECEIVED &&
-                                        !timing.success && !(activeConfig.onlineOnlyEnabled &&
-                                            activeConfig.protocol == ApiProtocol.OPENAI_COMPAT)) {
+                                        !timing.success && !activeConfig.requiresOnlineTranslation) {
                                         fallbackStart = SystemClock.elapsedRealtime()
                                     }
                                     diagnostics.recordOnlineStage(timing, taskId, generation, frame.meta.frameId, startGeometryVersion)
@@ -1579,6 +1586,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         if (translationItems.isEmpty()) progressController.onStage(ScanProgressStage.TYPESETTING)
         val effectiveEngineLabel = outcome?.let { res ->
             val tags = buildList {
+                res.cacheLabel()?.let { add(it) }
                 if (res.historyPagesUsed > 0) add("历史${res.historyPagesUsed}页")
                 if (res.matchedGlossaryCount > 0) add("术语${res.matchedGlossaryCount}")
                 if (res.usedVisionContext) add("视觉")
@@ -1633,7 +1641,6 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         }
 
         val displayLabel = if (effectTerms > 0) "$effectiveEngineLabel · 效果词 $effectTerms 处" else effectiveEngineLabel
-        _lastActiveEngineLabel.value = displayLabel
         val latestConfig = session
         val renderFrame = withContext(Dispatchers.Default) {
             ensureActive()
@@ -1665,7 +1672,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
                 add(item.region.translatedText.trim())
             }
         })
-        pendingOverlayTiming = OverlayTiming(taskId, generation, startGeometryVersion, renderFrame.frameId)
+        pendingOverlayTiming = OverlayTiming(taskId, generation, startGeometryVersion, renderFrame.frameId, apiRevision)
         return OverlayRenderPayload(listOf(renderFrame), signature, displayLabel)
     }
 
@@ -1677,7 +1684,9 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         }
     }
 
-    private data class OverlayTiming(val taskId: Long, val generation: Long, val geometry: Long, val frameId: Long)
+    private data class OverlayTiming(
+        val taskId: Long, val generation: Long, val geometry: Long, val frameId: Long, val apiRevision: Long
+    )
     private var pendingOverlayTiming: OverlayTiming? = null
 
     private fun clearStreamingPreview() {
@@ -1694,6 +1703,11 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
     override fun showOverlay(payload: OverlayRenderPayload<InPlaceRenderFrame>) {
         progressController.onFinished()
         val renderFrame = payload.items.firstOrNull() ?: return
+        val timing = pendingOverlayTiming
+        pendingOverlayTiming = null
+        if (timing == null || timing.frameId != renderFrame.frameId ||
+            timing.apiRevision != TranslatorRegistry.configurationRevision
+        ) return
         val synced = renderFrame.copy(
             displayMode = session.displayMode,
             debugEnabled = session.debugOverlayEnabled
@@ -1707,19 +1721,17 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
             } + overlay.getChromeScreenBoxes())
         }
         streamingTaskId = null
-        val timing = pendingOverlayTiming
-        pendingOverlayTiming = null
-        if (timing != null && timing.frameId == synced.frameId) {
-            Choreographer.getInstance().postFrameCallback {
-                if (lastRenderFrame?.frameId == timing.frameId && overlay.isShowingOverlay() &&
-                    coordinator.isTaskValid(timing.generation, timing.geometry)
-                ) {
-                    diagnostics.recordStageTiming(
-                        PipelineDiagnostics.EVT_OVERLAY_FIRST_FRAME, timing.taskId, timing.generation,
-                        durationMs = SystemClock.elapsedRealtime() - start, itemCount = synced.items.size,
-                        frameId = timing.frameId, geometryVersion = timing.geometry
-                    )
-                }
+        // Report the engine only after the corresponding frame has actually been submitted.
+        _lastTranslation.value = TranslationStatus(timing.apiRevision, payload.engineLabel)
+        Choreographer.getInstance().postFrameCallback {
+            if (lastRenderFrame?.frameId == timing.frameId && overlay.isShowingOverlay() &&
+                coordinator.isTaskValid(timing.generation, timing.geometry)
+            ) {
+                diagnostics.recordStageTiming(
+                    PipelineDiagnostics.EVT_OVERLAY_FIRST_FRAME, timing.taskId, timing.generation,
+                    durationMs = SystemClock.elapsedRealtime() - start, itemCount = synced.items.size,
+                    frameId = timing.frameId, geometryVersion = timing.geometry
+                )
             }
         }
         // 手动模式下显示译文后自动开启轻量级换页清层监测（仅清旧层，不自动重翻）。
@@ -1753,13 +1765,16 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
 
     override fun notifyError(message: String, automatic: Boolean) {
         progressController.onFinished()
-        showScanFeedback(when (message) {
+        val safe = when (message) {
             AutoTranslateCoordinator.CAPTURE_FAILED, TRANSLATION_FAILED, getString(R.string.engine_not_ready) -> message
             else -> if (TranslationFeedback.isSafe(message)) message else PIPELINE_FAILED
-        })
+        }
+        _lastTranslation.value = TranslationStatus(appliedApiRevision, safe)
+        showScanFeedback(safe)
     }
 
     override fun notifyEmpty(automatic: Boolean) {
+        _lastTranslation.value = null
         progressController.onFinished()
         if (!automatic) {
             showScanFeedback(
@@ -1849,7 +1864,7 @@ class TranslatorForegroundService : Service(), AutoTranslateHost<CapturedFrame, 
         }
         _isRunning.value = false
         _activeTriggerMode.value = TranslationTriggerMode.MANUAL
-        _lastActiveEngineLabel.value = ""
+        _lastTranslation.value = null
         _lastB3StatusText.value = ""
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         super.onDestroy()

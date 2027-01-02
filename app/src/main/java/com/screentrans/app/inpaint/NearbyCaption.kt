@@ -58,6 +58,12 @@ internal object NearbyCaption {
             dialogue && it.intersect(box) != null && it.width <= box.width * 5 && it.height <= box.height * 5
         }
         val mask = r.bubbleMask
+        // A tall dialogue column with no reliable contour must not jump across
+        // the panel just because the distant margin is white. Keep an outlined
+        // source-anchored candidate. It never paints a background patch.
+        val anchorColumn = dialogue && box.height >= box.width * 1.6f
+        var withinBounds: InPlaceRenderItem? = null
+        var boundsCost = Float.MAX_VALUE
         // An outline does not erase the source. Check its padded rectangle, including
         // corners and holes in a non-rectangular balloon, before allowing a side caption.
         var inset: InPlaceRenderItem? = null
@@ -87,7 +93,7 @@ internal object NearbyCaption {
                 if (w > safe.width || h > safe.height) continue
                 // For a busy background, an outlined overlay stays close to the original ink.
                 // Do not erase uncertain ink. Prefer clear space inside a known balloon.
-                if ((best == null || balloon != null) && (r.confidence ?: 1f) >= 0.68f && w <= local.width && h <= local.height) {
+                if ((best == null || balloon != null || anchorColumn) && (r.confidence ?: 1f) >= 0.68f && w <= local.width && h <= local.height) {
                     val x = (box.centerX - w / 2).coerceIn(local.left, local.right - w)
                     val y = (box.centerY - h / 2).coerceIn(local.top, local.bottom - h)
                     val extra = sequence {
@@ -127,6 +133,10 @@ internal object NearbyCaption {
                                 insetScore = cost
                                 inset = candidate
                             }
+                        }
+                        if (inBox && inside != null && cost < boundsCost) {
+                            boundsCost = cost
+                            withinBounds = candidate
                         }
                         if (inside != null && cost < outlineCost) {
                             outlineCost = cost
@@ -174,13 +184,13 @@ internal object NearbyCaption {
                         }
                     )
                     if (score == 0) {
-                        if (balloon == null) return best
+                        if (balloon == null && !anchorColumn) return best
                         break
                     }
                 }
             }
         }
-        return inset ?: best ?: outline
+        return inset ?: withinBounds ?: (if (anchorColumn) outline else null) ?: best ?: outline
     }
 
     internal fun insideMask(mask: Mask2D, rect: PixelBox): Boolean {

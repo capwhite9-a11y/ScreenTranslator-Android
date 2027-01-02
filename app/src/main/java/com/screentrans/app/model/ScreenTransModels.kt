@@ -190,6 +190,10 @@ data class TranslatorConfig(
     /** Explicit opt-in for online-only screen translation and a bounded text-only recovery. */
     val onlineOnlyEnabled: Boolean = false
 ) {
+    /** The same effective policy is used by settings, frame routing and the final fallback gate. */
+    val requiresOnlineTranslation: Boolean
+        get() = enabled && protocol == ApiProtocol.OPENAI_COMPAT && onlineOnlyEnabled
+
     companion object {
         const val DEFAULT_JSON_BODY_TEMPLATE =
             """{"source":"{{source}}","target":"{{target}}","texts":{{texts_json}}}"""

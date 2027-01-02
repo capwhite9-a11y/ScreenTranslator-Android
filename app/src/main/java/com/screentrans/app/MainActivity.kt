@@ -89,9 +89,9 @@ class MainActivity : AppCompatActivity() {
 
     private val apiConfigLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
-    ) {
+    ) { result ->
         renderEngineStatus()
-        if (running) {
+        if (result.resultCode == RESULT_OK && running) {
             sendCommand(TranslatorForegroundService.ACTION_UPDATE_CONFIG, R.string.update_failed)
         }
     }
@@ -175,7 +175,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 combine(
                     TranslatorForegroundService.isRunning,
-                    TranslatorForegroundService.lastActiveEngineLabel,
+                    TranslatorForegroundService.lastTranslation,
                     TranslatorForegroundService.lastB3StatusText
                 ) { _, _, _ -> Unit }.collect {
                     renderServiceState()
@@ -514,27 +514,29 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderEngineStatus() = with(binding) {
-        val onlineActive = TranslatorRegistry.isOnlineApiActive(this@MainActivity)
-        val configuredSummary = if (onlineActive) {
-            val config = TranslatorRegistry.loadConfig(this@MainActivity, TranslatorRegistry.PROVIDER_ONLINE)
+        val route = TranslatorRegistry.pageRoute(this@MainActivity, session.providerId)
+        val config = route.config
+        val configuredSummary = if (route.engine.id == TranslatorRegistry.PROVIDER_ONLINE) {
             val host = config.endpointUrl.trim().toHttpUrlOrNull()?.host.orEmpty()
             val detail = if (config.modelOrAppId.isNotBlank()) "$host · ${config.modelOrAppId}" else host
-            engineModeText.setText(R.string.engine_badge_online)
+            engineModeText.setText(if (config.requiresOnlineTranslation) R.string.engine_badge_online_only
+                else R.string.engine_badge_online)
             engineModeBadge.setCardBackgroundColor(getColor(R.color.mode_online))
             engineModeText.setTextColor(getColor(R.color.on_mode_online))
-            getString(
-                R.string.engine_summary_online,
-                config.protocol.displayName,
-                detail
-            )
+            val policy = when {
+                !config.requiresOnlineTranslation -> R.string.engine_policy_fallback
+                !route.engine.isConfigured(config) -> R.string.engine_policy_incomplete
+                else -> R.string.engine_policy_online_only
+            }
+            getString(R.string.engine_summary_online, config.protocol.displayName, detail) + "\n" + getString(policy)
         } else {
             engineModeText.setText(R.string.engine_badge_offline)
             engineModeBadge.setCardBackgroundColor(getColor(R.color.mode_offline))
             engineModeText.setTextColor(getColor(R.color.on_mode_offline))
             getString(R.string.engine_summary_offline)
         }
-        val actualEngineLabel = TranslatorForegroundService.lastActiveEngineLabel.value
-        engineSummaryText.text = if (running && actualEngineLabel.isNotBlank()) {
+        val actualEngineLabel = TranslatorForegroundService.lastTranslation.value?.labelFor(route.revision)
+        engineSummaryText.text = if (running && actualEngineLabel != null) {
             getString(R.string.engine_summary_actual, actualEngineLabel, configuredSummary)
         } else {
             configuredSummary

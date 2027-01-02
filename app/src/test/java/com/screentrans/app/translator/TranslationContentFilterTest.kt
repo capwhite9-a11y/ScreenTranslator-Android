@@ -10,6 +10,7 @@ import com.screentrans.app.model.PixelBox
 import com.screentrans.app.model.RegionRole
 import com.screentrans.app.model.RegionStatus
 import com.screentrans.app.model.TextRegion
+import com.screentrans.app.model.TranslationHistoryTurn
 import com.screentrans.app.model.TranslationItem
 import com.screentrans.app.model.TranslationRequest
 import com.screentrans.app.model.TranslatorConfig
@@ -682,6 +683,90 @@ class TranslationContentFilterTest {
             assertFalse(body.contains("12/36"))
             assertTrue(body.contains("去 02 号房"))
         }
+    }
+
+    @Test
+    fun completeOcrVariantsAreBlockedInRequestsHistoryAndRetries() = runBlocking {
+        val marks = listOf("JMEOMIC", "ＪＭＥＯＭＩＥ", "jneomie", "J M · C 0 M 1 C", "18-comic", "jrnc0m1c", "JMC?MIC", "JME?MIC")
+        val allowed = TranslationItem("fresh", "Good morning!")
+        val stale = TranslationItem("old", marks.first())
+        val answer = stale.copy(text = "unwanted-result")
+        val turn = TranslationHistoryTurn("oldPage", listOf(stale), listOf(answer))
+        val items = marks.mapIndexed { i, s -> TranslationItem("logo$i", s) } + allowed
+        val request = TranslationRequest(
+            texts = items.map { it.text }, items = items, historyTurns = listOf(turn),
+            visionImageDataUrl = "data:image/jpeg;base64,QUJD"
+        )
+        val cleaned = TranslationContentFilter.sanitizeRequestForOnline(request)
+        assertEquals(listOf(allowed), cleaned.request.items)
+        assertEquals(listOf(marks.size), cleaned.keptIndices)
+        assertTrue(cleaned.request.historyTurns.isEmpty())
+        assertEquals(null, cleaned.request.visionImageDataUrl)
+        val misaligned = request.copy(texts = listOf(allowed.text), items = listOf(stale))
+        assertTrue(TranslationContentFilter.sanitizeRequestForOnline(misaligned).request.items.isEmpty())
+        dispatcherHandler = { _, _ ->
+            MockResponse().setBody(openAiContentReply(if (capturedBodies.size == 1) "{}" else """{"fresh":"早安"}"""))
+        }
+        val result = ConfigurableApiTranslator(defaultParseRetries = 1)
+            .translateBatch(request, apiConfig().copy(onlineOnlyEnabled = true)).getOrThrow()
+        assertEquals(List(marks.size) { "" } + "早安", result)
+        assertEquals(2, capturedBodies.size)
+        for (body in capturedBodies) {
+            assertTrue(body.contains(allowed.text))
+            assertFalse(body.contains("unwanted-result") || body.contains("base64"))
+            assertTrue(marks.none { body.contains(it) })
+        }
+    }
+
+    @Test
+    fun translucentEdgeFragmentsUsePixelsAndRespectBubbleAndTextEvidence() {
+        val box = PixelBox(985, 1190, 1065, 1230)
+        fun striped(fg: Int, bg: Int): ArgbImage {
+            val p = IntArray(defaultMeta.captureWidth * defaultMeta.captureHeight) { bg }
+            for (y in box.top until box.bottom) for (x in box.left until box.right step 3) {
+                p[y * defaultMeta.captureWidth + x] = fg
+            }
+            return ArgbImage(defaultMeta.captureWidth, defaultMeta.captureHeight, p)
+        }
+        val faint = striped(0xffc4c4c4.toInt(), -1)
+        val dark = striped(0xff4a4a4a.toInt(), 0xff000000.toInt())
+        val opaque = striped(0xff000000.toInt(), -1)
+        val parts = listOf("mcmi", "?mic", "nic", "omic", "emie", "jmco", "@mi", "om", "mcomid", "mic", "ncomic", "omi", "mi")
+        for (text in parts) {
+            val r = region("part", text, box)
+            assertTrue(text, TranslationContentFilter.classifyTextOnly(text).keepForTranslation)
+            assertTrue(text, TranslationContentFilter.classifyRegion(r, defaultMeta, image = opaque).keepForTranslation)
+            for (image in listOf(faint, dark)) {
+                val result = TranslationContentFilter.filterRegionsForTranslation(listOf(r), defaultMeta, image = image)
+                assertTrue(text, result.translationItems().isEmpty())
+                assertFalse(TranslationContentFilter.shouldEraseRegion(result.filteredEntries.single().region))
+                assertEquals(listOf(box), result.visionWatermarkBoxes())
+                val inBubble = r.copy(bubbleBoundsInFrame = box.expand(15, 15),
+                    bubbleMask = Mask2D(box.left, box.top, 1, 1, byteArrayOf(-1)),
+                    backgroundKind = BackgroundKind.SOLID_BUBBLE)
+                assertTrue(TranslationContentFilter.classifyRegion(inBubble, defaultMeta, image = image).keepForTranslation)
+            }
+        }
+        for (word in listOf("NO", "OK", "ME", "MINA", "Nico", "Jimmy", "Mic!", "Mi casa", "my comic", "ね", "好")) {
+            assertTrue(word, TranslationContentFilter.classifyRegion(region("body", word, box), defaultMeta,
+                image = faint).keepForTranslation)
+        }
+    }
+
+    @Test
+    fun joinedSideFragmentsRequireAlignedBoxesAndVisionMaskClipsToPrivateCrop() {
+        val left = region("left", "jmco", PixelBox(957, 701, 1015, 726))
+        val right = region("right", "nic", PixelBox(1020, 700, 1069, 726))
+        val blocked = TranslationContentFilter.filterRegionsForTranslation(listOf(left, right), defaultMeta)
+        assertEquals(2, blocked.filteredCount)
+        val split = TranslationContentFilter.filterRegionsForTranslation(
+            listOf(left, right.copy(sourceBoundsInFrame = PixelBox(1020, 745, 1069, 771))), defaultMeta)
+        assertEquals(2, split.translatableCount)
+        val crop = PixelBox(900, 710, 1060, 780)
+        assertEquals(listOf(PixelBox(52, 0, 120, 21), PixelBox(115, 0, 160, 21)),
+            VisionContextEncoder.watermarkRects(crop, blocked.visionWatermarkBoxes()))
+        assertTrue(VisionContextEncoder.watermarkRects(PixelBox(0, 25, 50, 70),
+            blocked.visionWatermarkBoxes()).isEmpty())
     }
 
     private fun region(id: String, text: String, box: PixelBox): TextRegion = TextRegion(

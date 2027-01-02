@@ -41,7 +41,9 @@ sealed class TranslationException(
 ) : Exception(message, cause) {
     class NotConfigured(message: String) : TranslationException(message)
     class NetworkError(message: String, cause: Throwable? = null) : TranslationException(message, cause)
-    class ApiError(val httpCode: Int, message: String) : TranslationException(message)
+    class ApiError(
+        val httpCode: Int, message: String, val inputTooLong: Boolean = httpCode == 413
+    ) : TranslationException(message)
     class ParseError(message: String, cause: Throwable? = null, val refused: Boolean = false) :
         TranslationException(message, cause)
 }

@@ -15,6 +15,9 @@ internal object TranslationFeedback {
         NETWORK("在线翻译网络连接失败"),
         PARSE("在线译文解析失败"),
         AUTH("在线接口认证失败"),
+        CONFIG("在线接口配置不完整"),
+        SERVICE("在线接口暂时不可用"),
+        TOO_LONG("在线请求内容过长"),
         REFUSED("在线接口拒绝了请求"),
         LIMIT("在线接口已限流"),
         OTHER("在线翻译失败")
@@ -37,18 +40,22 @@ internal object TranslationFeedback {
 
     private fun classify(online: Throwable?): OnlineFailure =
         when (online) {
+            is TranslationException.NotConfigured -> OnlineFailure.CONFIG
             is TranslationException.ParseError -> if (online.refused) OnlineFailure.REFUSED else OnlineFailure.PARSE
             null -> OnlineFailure.PARSE // 包括条数不匹配
             is TranslationException.NetworkError ->
                 if (online.message == ONLINE_TIMEOUT) OnlineFailure.TIMEOUT else OnlineFailure.NETWORK
-            is TranslationException.ApiError -> when (online.httpCode) {
+            is TranslationException.ApiError -> if (online.inputTooLong) OnlineFailure.TOO_LONG else when (online.httpCode) {
                 401, 403 -> OnlineFailure.AUTH
                 429 -> OnlineFailure.LIMIT
                 408, 504 -> OnlineFailure.TIMEOUT
+                500, 502, 503 -> OnlineFailure.SERVICE
                 else -> OnlineFailure.OTHER
             }
             else -> OnlineFailure.OTHER
         }
+
+    fun failureLabel(online: Throwable?): String = classify(online).label
 
     fun failureCode(online: Throwable?): String = classify(online).name
 

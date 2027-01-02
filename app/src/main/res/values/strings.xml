@@ -55,7 +55,12 @@
     <string name="engine_badge_online">在线 API</string>
     <string name="engine_summary_offline">在线 API 已关闭或配置不完整，将使用本机 Google ML Kit 离线机翻。首次使用语言对需下载约 30MB 的语言包。</string>
     <string name="engine_summary_online">当前配置：%1$s\n接口：%2$s</string>
-    <string name="engine_summary_actual">本次实际使用：%1$s\n%2$s</string>
+    <string name="engine_summary_actual">最近一次翻译：%1$s\n%2$s</string>
+    <string name="engine_badge_online_only">仅在线</string>
+    <string name="engine_policy_online_only">仅用在线翻译已生效，失败时保留原文。</string>
+    <string name="engine_policy_incomplete">仅用在线翻译已生效，请先补全接口配置。</string>
+    <string name="engine_policy_fallback">在线请求失败时允许回退到离线机翻。</string>
+    <string name="saved_api_online_only">已保存并启用仅在线翻译，失败时保留原文</string>
     <string name="configure_api_button">配置翻译 API</string>
     <string name="offline_models_title">本机离线语言包</string>
     <string name="offline_models_checking">正在检查本机已下载语言包…</string>
@@ -74,7 +79,7 @@
     <string name="service_failed">无法启动服务，请检查权限后重试。</string>
     <string name="update_failed">无法更新运行配置，请停止后重新启动。</string>
     <string name="stop_failed">无法停止服务，请从系统通知或应用设置中停止。</string>
-    <string name="engine_not_ready">在线翻译 API 配置不完整，将自动回退离线机翻。</string>
+    <string name="engine_not_ready">在线翻译 API 配置不完整，请检查接口设置。</string>
 
     <string name="api_config_title">配置翻译 API</string>
     <string name="api_enable_title">启用在线翻译 API</string>
@@ -200,7 +205,7 @@
     <string name="early_translation_title">识别时提前翻译</string>
     <string name="early_translation_detail">漫画模式下，可将初步识别、已通过过滤的正文提前发往当前接口。最终识别有变化时会重译，可能增加费用。视觉辅助或自动提取术语开启时停用。</string>
     <string name="online_only_title">仅用在线翻译</string>
-    <string name="online_only_detail">断流后可改用普通响应。超时或临时网络故障时，每个失败批次最多追加两次纯文字请求，可能增加费用。仍未完成时保留原文，不切换到离线翻译。</string>
+    <string name="online_only_detail">断流后可改用普通响应。超时、请求过长或临时网络故障时，每个失败批次最多追加两次纯文字恢复请求，可能增加费用。仍未完成时保留原文，不切换到离线翻译。</string>
     <string name="repair_translation_title">定向补译</string>
     <string name="repair_translation_detail">检查缺失编号。翻译成中文时，对疑似照抄的日韩语句或只有标点的结果，按页最多再请求一次。补译仅发送文字，可能增加费用。</string>
 </resources>

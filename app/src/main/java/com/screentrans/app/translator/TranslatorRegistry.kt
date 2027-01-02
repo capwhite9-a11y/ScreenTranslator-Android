@@ -146,8 +146,7 @@ object TranslatorRegistry {
         online: TranslationEngine
     ): Pair<TranslationEngine, TranslatorConfig> =
         if (providerId != PROVIDER_OFFLINE && (isOnlineApiActive(onlineConfig, online) ||
-                (onlineConfig.enabled && onlineConfig.onlineOnlyEnabled &&
-                    onlineConfig.protocol == ApiProtocol.OPENAI_COMPAT))) {
+                onlineConfig.requiresOnlineTranslation)) {
             // 服务层在编码前读取这份配置。只调整本次运行时开关，保留用户保存的偏好。
             val effectiveConfig = if (online is ConfigurableApiTranslator &&
                 onlineConfig.protocol == ApiProtocol.OPENAI_COMPAT && onlineConfig.visionContextEnabled &&
@@ -161,6 +160,30 @@ object TranslatorRegistry {
         } else {
             offline to TranslatorConfig(providerId = PROVIDER_OFFLINE)
         }
+
+    // Never log the route. Its config contains credentials. Keep one immutable
+    // decision from OCR through the last language batch, including early requests.
+    internal class PageRoute(
+        val revision: Long,
+        val providerId: String,
+        val engine: TranslationEngine,
+        val config: TranslatorConfig
+    ) {
+        fun allowsFallback(currentRevision: Long, saved: TranslatorConfig): Boolean =
+            revision == currentRevision && engine.id == PROVIDER_ONLINE &&
+                !config.requiresOnlineTranslation && saved.enabled &&
+                saved.protocol == config.protocol && !saved.requiresOnlineTranslation
+    }
+
+    @Synchronized
+    internal fun pageRoute(context: Context, providerId: String): PageRoute {
+        val (engine, config) = resolveActiveEngine(context, providerId)
+        return PageRoute(configurationRevision, providerId, engine, config)
+    }
+
+    @Synchronized
+    private fun fallbackAllowed(context: Context, route: PageRoute): Boolean =
+        route.allowsFallback(configurationRevision, loadConfig(context, PROVIDER_ONLINE))
 
     @Synchronized
     fun loadConfig(context: Context, providerId: String = PROVIDER_ONLINE): TranslatorConfig {
@@ -430,12 +453,12 @@ object TranslatorRegistry {
     /**
      * 按稳定区域 ID 批量翻译（带缓存与批内同文去重），切换引擎绝不修改原文坐标。
      */
-    suspend fun translateRegionsWithCache(
+    internal suspend fun translateRegionsWithCache(
         context: Context,
         items: List<TranslationItem>,
         sourceLang: LangCode,
         targetLang: LangCode,
-        providerId: String = PROVIDER_AUTO,
+        route: PageRoute,
         glossary: Map<String, String> = emptyMap(),
         isStillValid: () -> Boolean = { true },
         pageSignature: String? = null,
@@ -444,11 +467,12 @@ object TranslatorRegistry {
         streamObserver: TranslationStreamObserver? = null,
         onStageTiming: ((OnlineRequestStageTiming) -> Unit)? = null
     ): Result<RegionTranslationOutcome> {
-        val revision = configurationRevision
+        val revision = route.revision
+        if (revision != configurationRevision || !isStillValid()) throw CancellationException("stale_translation_version")
         val historyGeneration = history.currentGeneration()
-        val (engine, config) = withContext(Dispatchers.IO) {
-            resolveActiveEngine(context, providerId)
-        }
+        val engine = route.engine
+        val config = route.config
+        val providerId = route.providerId
         val cache = synchronized(this) {
             if (activeGlossary != glossary) {
                 clearCache()
@@ -469,6 +493,7 @@ object TranslatorRegistry {
             config = config,
             cache = cache,
             offline = offlineEngine,
+            fallbackAllowed = { fallbackAllowed(context, route) },
             isStillValid = { revision == configurationRevision && isStillValid() },
             pageSignature = pageSignature,
             visionImageDataUrl = visionImageDataUrl,
@@ -497,6 +522,7 @@ object TranslatorRegistry {
         visionImageDataUrl: String? = null,
         history: SlidingTranslationHistory = slidingHistory,
         draftStore: GlossaryDraftStore? = null,
+        fallbackAllowed: () -> Boolean = { !onlineConfig.requiresOnlineTranslation },
         streamObserver: TranslationStreamObserver? = null,
         onStageTiming: ((OnlineRequestStageTiming) -> Unit)? = null
     ): Result<RegionTranslationOutcome> {
@@ -512,6 +538,7 @@ object TranslatorRegistry {
             config = config,
             cache = cache,
             offline = offline,
+            fallbackAllowed = fallbackAllowed,
             isStillValid = isStillValid,
             pageSignature = pageSignature,
             visionImageDataUrl = visionImageDataUrl,
@@ -730,6 +757,7 @@ object TranslatorRegistry {
         config: TranslatorConfig,
         cache: TranslationMemoryCache,
         offline: TranslationEngine,
+        fallbackAllowed: () -> Boolean,
         isStillValid: () -> Boolean,
         pageSignature: String? = null,
         visionImageDataUrl: String? = null,
@@ -766,7 +794,7 @@ object TranslatorRegistry {
         }
 
         val isOnlineOpenAi = engine.id == PROVIDER_ONLINE && config.protocol == ApiProtocol.OPENAI_COMPAT
-        val onlineOnly = isOnlineOpenAi && config.onlineOnlyEnabled
+        val onlineOnly = engine.id == PROVIDER_ONLINE && config.requiresOnlineTranslation
         val parsedGlossary = if (config.glossaryRawText.isNotBlank()) {
             TranslationGlossary.parse(config.glossaryRawText).terms
         } else {
@@ -949,7 +977,9 @@ object TranslatorRegistry {
                             // attempt per subset, including protocol/parameter fallbacks.
                             var retried = false
                             ConfigurableApiTranslator().translateBatchWithContext(
-                                request = subset, config = config.copy(autoGlossaryExtractEnabled = false),
+                                request = subset,
+                                config = config.copy(autoGlossaryExtractEnabled = false, visionContextEnabled = false,
+                                    historyContextEnabled = false),
                                 onHttpAttempt = { count ->
                                     checkVersion()
                                     if (retried) throw TranslationException.ParseError("在线重试次数已达上限")
@@ -1014,7 +1044,12 @@ object TranslatorRegistry {
             val error = result.exceptionOrNull()
             if (error is CancellationException) throw error
             if (engine.id == PROVIDER_ONLINE && result.getOrNull()?.size != pendingItems.size) {
-                if (onlineOnly) return Result.failure(TranslationFeedback.onlineOnlyFailure(error))
+                // Recheck permission just before entering the offline cache/engine.
+                // A setting saved in the meantime must never relax the page policy.
+                if (onlineOnly || !fallbackAllowed()) {
+                    checkVersion()
+                    return Result.failure(TranslationFeedback.onlineOnlyFailure(error))
+                }
                 // 整页重译，避免混用在线缓存与离线结果。
                 val fallback = translateRegionsResolved(
                     candidates = items,
@@ -1026,6 +1061,7 @@ object TranslatorRegistry {
                     config = TranslatorConfig(providerId = PROVIDER_OFFLINE),
                     cache = cache,
                     offline = offline,
+                    fallbackAllowed = { false },
                     isStillValid = isStillValid,
                     pageSignature = effectivePageSignature,
                     visionImageDataUrl = null,
@@ -1040,7 +1076,7 @@ object TranslatorRegistry {
                 }
                 return fallback.map {
                     it.copy(
-                        engineLabel = "$engineLabel 失败，已回退至 ${it.engineLabel}",
+                        engineLabel = "$engineLabel 失败（${TranslationFeedback.failureLabel(error)}），已回退至 ${it.engineLabel}",
                         usedOfflineFallback = true,
                         blockedRegionIds = blockedIds,
                         attemptedVisionContext = attemptedVision,

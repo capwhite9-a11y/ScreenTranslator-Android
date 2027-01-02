@@ -85,7 +85,7 @@ class SlidingWindowComicDetector(
                     window, page
                 ) ?: continue
                 when (output.classIds[i]) {
-                    0 -> lineCandidates += Candidate(box, score, output.extractMask(box, window))
+                    0 -> lineCandidates += Candidate(box, score, output.extractMask(box, window), window.cropBox)
                     1 -> bubbleCandidates += Candidate(box, score)
                 }
             }
@@ -94,7 +94,16 @@ class SlidingWindowComicDetector(
         val bubbles = bubbleCandidates.suppress(config.nmsIouThreshold).mapIndexed { id, item ->
             DetectorBubbleHint(id, item.box, item.score)
         }
-        val rawLines = lineCandidates.suppress(config.nmsIouThreshold).map {
+        // A tail cut off at an internal tile edge can have a higher score but
+        // very low IoU with its complete counterpart. Remove it before NMS/OCR.
+        val wholeLines = if (windows.size < 2) lineCandidates else lineCandidates.filterNot { part ->
+            val crop = requireNotNull(part.crop)
+            lineCandidates.any { other ->
+                other.crop != crop && other.score >= part.score - .12f &&
+                    isClippedTileFragment(part.box, crop, other.box, requireNotNull(other.crop))
+            }
+        }
+        val rawLines = wholeLines.suppress(config.nmsIouThreshold).map {
             DetectorLineHint(it.box, confidence = it.score, glyphMask = it.mask)
         }
         checkOcrFrame(isStillValid)
@@ -167,7 +176,9 @@ class SlidingWindowComicDetector(
 
     private companion object { const val DETAIL_SIDE = 1024 }
 
-    private data class Candidate(val box: PixelBox, val score: Float, val mask: Mask2D? = null)
+    private data class Candidate(
+        val box: PixelBox, val score: Float, val mask: Mask2D? = null, val crop: PixelBox? = null
+    )
 
     private fun List<Candidate>.suppress(threshold: Float): List<Candidate> {
         val kept = nmsFlat(
@@ -278,5 +289,33 @@ internal object ReaderViewport {
         val bottom = trim(bounds.bottom - 1, -1, bottomInset)
         val visible = bounds.copy(top = bounds.top + top, bottom = bounds.bottom - bottom)
         return GlowLettering.pageBounds(image, visible)
+    }
+}
+
+/** Compare only across overlapping crops, never across adjacent lines of the same crop. */
+internal fun isClippedTileFragment(part: PixelBox, tile: PixelBox, full: PixelBox, other: PixelBox): Boolean {
+    val overlap = part.intersect(full) ?: return false
+    if (overlap.width < .90f * part.width || overlap.height < .90f * part.height) return false
+    val vertical = tile.top != other.top
+    if (!vertical && tile.left == other.left) return false
+    val thickness = if (vertical) full.width else full.height
+    val narrow = if (vertical) part.width else part.height
+    val length = if (vertical) full.height else full.width
+    val clipped = if (vertical) part.height else part.width
+    if (thickness <= 0 || narrow.toFloat() !in (.6f * thickness)..(1.25f * thickness) ||
+        length < thickness * 1.6f || clipped >= length * .9f
+    ) return false
+    val tolerance = maxOf(2, (thickness * .2f).roundToInt())
+    val extension = maxOf(3, (thickness * .45f).roundToInt())
+    // The opposite crop must span the cut and show the same far end.
+    fun crosses(start: Int, end: Int, from: Int, to: Int, edge: Int, otherEdge: Int): Boolean =
+        edge > otherEdge && start in (edge - tolerance)..(edge + tolerance) &&
+            from <= edge - extension && kotlin.math.abs(to - end) <= tolerance
+    return if (vertical) {
+        crosses(part.top, part.bottom, full.top, full.bottom, tile.top, other.top) ||
+            crosses(-part.bottom, -part.top, -full.bottom, -full.top, -tile.bottom, -other.bottom)
+    } else {
+        crosses(part.left, part.right, full.left, full.right, tile.left, other.left) ||
+            crosses(-part.right, -part.left, -full.right, -full.left, -tile.right, -other.right)
     }
 }

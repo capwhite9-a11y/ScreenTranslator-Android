@@ -223,6 +223,7 @@ class ApiConfigActivity : AppCompatActivity() {
         }
         clearHistoryButton.setOnClickListener {
             TranslatorRegistry.clearTranslationHistory()
+            setResult(RESULT_OK)
             updateHistoryStatus()
             Toast.makeText(this@ApiConfigActivity, R.string.history_cleared_toast, Toast.LENGTH_SHORT).show()
         }
@@ -901,7 +902,11 @@ class ApiConfigActivity : AppCompatActivity() {
     private fun saveConfig() {
         val config = buildValidatedConfig(requireComplete = false) ?: return
         TranslatorRegistry.saveConfig(this, config)
-        val message = if (config.enabled) R.string.saved_api_online else R.string.saved_api_offline
+        val message = when {
+            config.requiresOnlineTranslation -> R.string.saved_api_online_only
+            config.enabled -> R.string.saved_api_online
+            else -> R.string.saved_api_offline
+        }
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
         setResult(RESULT_OK)
         finish()

@@ -24,6 +24,25 @@ class DialogueInsetTest {
         assertTrue(tight.fontSizePx >= plain.fontSizePx * .89f)
         assertEquals("明天再见",tight.lines.joinToString(""){it.text})
     }
+    @Test fun tallSpeechStaysNearItsSourceEvenIfOnlyTheBoundingBoxIsAvailable() {
+        val screen = PixelBox(0, 0, 400, 500)
+        val meta = FrameCaptureMetadata(11, 0, 400, 500, screen)
+        val column = PixelBox(153, 132, 180, 238)
+        val bounds = PixelBox(118, 108, 216, 266)
+        val source = TextRegion("column", 11, "また明日", "また明日", text, sourceBoundsInFrame = column,
+            confidence = .95f, translationEngineId = "online_api", role = RegionRole.DIALOGUE)
+        for (bubble in listOf(bounds, null)) {
+            val item = InPlaceRenderItem(source, column, emptyList(), bubble, null, null, null, 0f, 0, emptyList())
+            val result = requireNotNull(NearbyCaption.place(item, ArgbImage(400, 500, IntArray(200000){ -1 }),
+                screen, meta, listOfNotNull(column, bubble), 1.5f, { t, s -> t.length * s }, { it * 1.25f }) { true })
+            val slot = requireNotNull(result.screenTypesetBox)
+            assertNotNull(column.intersect(slot))
+            if (bubble != null) assertEquals(slot, slot.intersect(bubble))
+            assertEquals(text, result.lines.joinToString("") { it.text })
+            assertNull(result.patchArgb)
+        }
+    }
+
     @Test fun preferInsideToEmptyMargin() {
         val screen=PixelBox(0,0,400,500)
         val meta=FrameCaptureMetadata(11,0,400,500,screen)

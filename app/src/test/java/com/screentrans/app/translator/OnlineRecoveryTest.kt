@@ -299,4 +299,76 @@ class OnlineRecoveryTest {
         }
         assertEquals(1, retryCount)
     }
+
+    @Test fun orderedTextBlocksInJsonOrSseStillRequireCorrectIds() = local { config ->
+        val blocks = JSONArray().put(JSONObject().put("type", "text").put("text", """{"BA1":"明天见","""))
+            .put(JSONObject().put("type", "output_text").put("text", """"BA0":"早上好"}"""))
+        fun envelope(key: String) = JSONObject().put("choices", JSONArray().put(JSONObject()
+            .put(key, JSONObject().put("content", blocks)))).toString()
+        enqueue(MockResponse().setBody(envelope("message")))
+        enqueue(MockResponse().setBody("data: " + envelope("delta") + "\n\ndata: [DONE]\n\n"))
+        for (i in 1..2) {
+            val answer = page(config, 1).getOrThrow()
+            assertEquals(mapOf("f26_r1" to "明天见", "f26_r0" to "早上好"), answer.translationsById)
+            assertFalse(answer.usedOfflineFallback)
+            assertEquals(i, requestCount)
+            cache.clear()
+        }
+        blocks.put(JSONObject().put("type", "refusal").put("refusal", "blocked"))
+        enqueue(MockResponse().setBody(envelope("message")))
+        assertTrue(page(config, 1).isFailure)
+        assertEquals(3, requestCount)
+        assertEquals(0, cache.size())
+    }
+
+    @Test fun unknownBlocksAndMissingIdsCannotMaskIncompleteTranslation() = local { config ->
+        for (kind in listOf("tool_call", "reasoning", "text")) {
+            val blocks = JSONArray().put(JSONObject().put("type", kind).put("text", """{"BA0":"早上好"}"""))
+            val message = JSONObject().put("content", blocks)
+            enqueue(MockResponse().setBody(JSONObject().put("choices", JSONArray().put(JSONObject()
+                .put("message", message))).toString()))
+            assertTrue(page(config).isFailure)
+        }
+        assertEquals(3, requestCount)
+        assertEquals(0, history.size())
+        assertEquals(0, cache.size())
+    }
+
+    @Test fun explicitSizeRejectionSplitsOnlyFailedInputAndRestoresOrder() = local { config ->
+        for (code in listOf(400, 413)) {
+            var count = 0
+            dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val body = request.body.readUtf8()
+                    if (body.contains("BA1") && body.contains("BA0")) {
+                        count++
+                        return MockResponse().setResponseCode(code)
+                            .setBody(if (code == 400) """{"error":{"code":"context_length_exceeded"}}""" else "")
+                    }
+                    if (body.contains("data:image") || body.contains("oldPage") || body.contains("\"stream\":true"))
+                        return MockResponse().setResponseCode(403)
+                    return if (body.contains("BA1")) reply("""{"BA1":"明天见"}""")
+                        else reply("""{"BA0":"早上好"}""")
+                }
+            }
+            val output = page(config.copy(historyContextEnabled = false), 1).getOrThrow()
+            assertEquals(1, count)
+            assertFalse(output.usedOfflineFallback)
+            assertEquals(mapOf("f26_r1" to "明天见", "f26_r0" to "早上好"), output.translationsById)
+            cache.clear()
+        }
+        assertEquals(6, requestCount)
+        assertEquals(2, stages.count { it.phase == "API_ONLINE_RECOVERY" })
+    }
+
+    @Test fun badInputAndAnUnsplittableOversizeRequestAreNotRepeated() = local { config ->
+        enqueue(MockResponse().setResponseCode(400).setBody("invalid request"))
+        assertTrue(page(config, 1).isFailure)
+        enqueue(MockResponse().setResponseCode(413))
+        val result = TranslatorRegistry.translateRegionsWithCache(items.take(1), LangCode.JA, LangCode.ZH_CN,
+            config, offline, ConfigurableApiTranslator(1), history = history)
+        assertTrue(result.isFailure)
+        assertEquals(2, requestCount)
+        assertEquals(0, history.size())
+    }
 }
